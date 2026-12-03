@@ -19,7 +19,7 @@ from transformers import Qwen3Config
 
 import gguf
 
-MODEL_PY = "/home/e-play/eklow-qwen-data/dflash-src/dflash/model.py"
+MODEL_PY = "/home/e-play/Software/eklow-data/dflash-src/dflash/model.py"
 draft_dir, target_gguf, oracle_dir, tokens_txt, out_path, B, window, ps = sys.argv[1:9]
 B, window = int(B), int(window)
 ps = [int(x) for x in ps.split(",")]

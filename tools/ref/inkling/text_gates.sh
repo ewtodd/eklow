@@ -3,16 +3,14 @@
 # output parser against llama.cpp c74c71a6 (M0's ground truth and fresh oracle runs) and Hugging Face. Prints each gate's
 # counts; exits 1 if any differs.
 #
-#   text_gates.sh [BUILD_DIR GGUF DATA_DIR]
+#   text_gates.sh BUILD_DIR GGUF DATA_DIR
 #
 # BUILD_DIR holds eklow-tok, eklow-chat-inkling and eklow-parse-inkling (ninja -C build eklow-tok eklow-chat-inkling
-# eklow-parse-inkling); DATA_DIR is ~/eklow-qwen-data/inkling-port (m0/, hf/, chat_template.jinja, py/, oracle-inkling/bin).
+# eklow-parse-inkling); DATA_DIR holds m0/ (m0.sh's output), hf/, chat_template.jinja, py/ and oracle-inkling/bin.
 # The chat gate's random requests are 10,000 and each of the parser's 14 requests gets 1,000 random outputs; the code point
 # check of the pre-tokenizer (1.1 million code points, two minutes) runs with CLASSES=1.
 set -u
-BUILD=${1:-build}
-GGUF=${2:-$HOME/eklow-qwen-data/fiona-eval/gguf/Inkling-2-Mini-UD-Q4_K_M.gguf}
-DATA=${3:-$HOME/eklow-qwen-data/inkling-port}
+BUILD=${1:?BUILD_DIR} GGUF=${2:?GGUF} DATA=${3:?DATA_DIR}
 HERE=$(dirname "$0")
 PY="$DATA/py/bin/python3 -I"
 ORACLE="$DATA/oracle-inkling/bin/eklow-chat-oracle"

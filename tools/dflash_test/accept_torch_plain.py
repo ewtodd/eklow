@@ -23,7 +23,7 @@ from transformers import Qwen3Config
 
 import gguf
 
-MODEL_PY = "/home/e-play/eklow-qwen-data/dflash-src/dflash/model.py"
+MODEL_PY = "/home/e-play/Software/eklow-data/dflash-src/dflash/model.py"
 draft_dir, target_gguf, stride, B = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 sets = [a.split("=", 1) for a in sys.argv[5:]]
 torch.set_grad_enabled(False)

@@ -146,7 +146,7 @@ def reuse(a):
 
 def accept(a):
     """z-lab's dflash benchmark prompts (GSM8K, HumanEval, MT-Bench first turn: the first N of Random(42)'s shuffle, as
-    ~/eklow-qwen-data/results/dflash/ was measured with llama.cpp), temperature 1.0 / top-p 0.95 / top-k 20, thinking on, up to
+    the llama.cpp measurements of 2026-10 were made), temperature 1.0 / top-p 0.95 / top-k 20, thinking on, up to
     4096 tokens; per dataset the mean over requests of tokens a verify block gave."""
     prompts = json.load(open(a.prompts))
     for name in a.datasets.split(","):

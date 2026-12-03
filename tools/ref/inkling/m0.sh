@@ -9,7 +9,7 @@
 # The forward runs all on the card (--ngl 99), fp32 K/V, no flash attention; the long prompts prefill in chunks and
 # dump only their last positions. llama.cpp reserves the attention scores for the whole context at the ubatch size
 # (no flash attention), so the longer the prompt the smaller the ubatch that fits beside the 16 GB of weights. Holds
-# ~/eklow-qwen-data/4090.lock for the forward passes.
+# ~/.local/state/4090.lock for the forward passes.
 set -euo pipefail
 out=$1 gguf=$2 bin=$3 names=${4:-short tools long deep}
 export LD_LIBRARY_PATH=/run/opengl-driver/lib
@@ -26,7 +26,8 @@ for s in $detail_slots; do
   for t in Qcur Kcur Vcur Rcur kqv_out ffn_moe_logits ffn_moe_situ ffn_moe_out; do detail+=",$t-$s\$"; done
 done
 
-exec 9>"$HOME/eklow-qwen-data/4090.lock"
+mkdir -p "$HOME/.local/state"
+exec 9>"$HOME/.local/state/4090.lock"
 flock 9
 run() {  # name ubatch dump_last generate tensors
   [[ " $names " == *" $1 "* ]] || return 0

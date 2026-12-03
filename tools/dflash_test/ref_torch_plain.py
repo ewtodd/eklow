@@ -18,7 +18,7 @@ import sys
 
 import numpy as np
 
-MODEL_PY = "/home/e-play/eklow-qwen-data/dflash-src/dflash/model.py"
+MODEL_PY = "/home/e-play/Software/eklow-data/dflash-src/dflash/model.py"
 
 
 def compare(outdir, host_bin, ctx, B):
