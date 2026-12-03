@@ -89,10 +89,12 @@ with its measurements); what eklow is and its numbers: `README.md`.
 
 ## Open, in order
 
-0. **The draft's end-of-turn failures, fixed in bb5b174, to deploy** (DECISIONS 2026-11-27, "the end of a turn under the
-   tool grammar"): the sandboxed replay through the fixed server passes 47 of 48 episodes with no request failing (the
-   deployed 09ddb12 failed all 8 it ran); fiona builds with it. The owner bumps the lock (`nix flake update eklow`) and
-   deploys.
+0. **Swift Inkling 2 Mini, the owner's call** (DECISIONS 2026-12-03): UkisAI's GGUFs do not load (re-quantized experts),
+   so its 97 changed tensors were spliced into unsloth's UD-Q4_K_M (`tools/ref/inkling/swift_splice.py`), which eklow runs
+   unchanged. Sandboxed replay: through eklow 45/48 (base 47/48) with 39% fewer tokens; on the 4090 109/132 at high and
+   114/132 at max against the base's 111. Left: the owner decides; then upload, `nix/models.nix` pin, /etc/nixos.
+   **The draft's end-of-turn failures** (DECISIONS 2026-11-27) are fixed in bb5b174, deployed (production runs f82a9ec
+   since 2026-11-29).
    **Inkling's speed**: the owner deploys the v2 adapter (/etc/nixos 3241a67f, `colmena apply --on fiona`). Fusing
    decode's chains (llama.cpp PR 33060), batching independent kernels and int8 K/V were measured and are not on
    (DECISIONS 2026-11-26). M6 (the DFlash 2 draft) is left to finish: the block size at temperature 1, depth, the

@@ -5118,3 +5118,57 @@ whose sampling or verify fails ends with that error alone, the step's other requ
 **The check that was missing**, now done: the sandboxed replay (real moments with son-of-anton's tools, played to their end)
 through eklow-server with production's own arguments. The deployed 09ddb12: 0 of 8 episodes (16 failed requests). bb5b174:
 47 of 48 pass (M4, without the draft: 40 of 41), 0 failed requests of 213, 3.91 tokens a verify.
+
+## 2026-12-03 — Swift Inkling 2 Mini: a GGUF eklow runs as it is, and how it compares
+
+The owner asked whether ukisai/Swift-Inkling-2-Mini (rev `b4c962b2`, Apache-2.0), UkisAI's fine-tune of Inkling 2 Mini
+that thinks less, needs changes in eklow or its GGUF drops in.
+
+**What Swift changes.** Its config, tokenizer, chat template, generation config and MTP head are the base's bytes.
+UkisAI's notes list 97 of 1,244 changed tensors: attention Q, K, V and output in all 24 blocks, and the output head. The
+two safetensors' headers are identical, and range-sampled bytes of every other tensor (all experts and their scales,
+routers, the vision tower) are identical too; every sample of the 96 attention tensors differs, and part of the head.
+
+**UkisAI's GGUFs do not load.** They dequantize the NVFP4 experts and quantize them again (their Q4_K_M: gate/up
+Q4_K/Q5_K/Q6_K, down Q5_0/Q8_0; other tiers Q5_1 and IQ types); `moe::format_for` and the CPU cold path take gate/up
+NVFP4 or Q5_K and down NVFP4 or Q8_0. No kernels were added for them: they are a second rounding of experts that Swift
+did not change and that eklow runs from their released bits.
+
+**The splice** (`tools/ref/inkling/swift_splice.py`): unsloth's UD-Q4_K_M (the production file) with the 97 changed
+tensors taken from UkisAI's Q4_K_M, where they are Q8_0 with the same shapes; nothing quantized, metadata renamed. Checked
+first: the 531 tensors both files store alike are byte-identical outside the 97 (so UkisAI's conversion lays tensors out as
+unsloth's), the 97 all differ, the 32 BF16 tensors equal UkisAI's F32 copies; read back, 744 of 744 tensors match their
+source. 16,610,544,928 bytes, sha256 `7e3617a4...811d0e`. Under llama.cpp it is a different model from the base (mean KL
+0.69 and 0.64 on M0's short and tools prompts, top-1 44/67 and 415/512). No code changed: the same expert profile,
+projector and DFlash 2 draft serve it.
+
+**Against llama.cpp CUDA on the same file** (M0's four prompts, c74c71a6 on the 4090; eklow f82a9ec on fiona, the
+production profile; prompt positions top-1 and mean KL, then the greedy continuation fed one a step):
+
+| prompt | base | Swift |
+|---|---|---|
+| short (67) | 61/67, 4.0e-2; 64/64 | 61/67, 2.4e-2; 64/64 |
+| tools (1,339) | 436/512, 0.40; 63/64 | 414/512, 0.62; 60/64 |
+| long (11,996) | 240/256, 7.1e-2; 32/32 | 237/256, 4.8e-2; 31/32 |
+| deep (32,950) | 116/128, 8.0e-2; 32/32 | 113/128, 0.11; 31/32 |
+
+The base's column reproduces M2's. llama.cpp's own CPU backend against CUDA on Swift: 66/67, 2.0e-2 (short) and 430/512,
+0.47 (tools); eklow against that CPU run: 62/67, 1.8e-2 and 425/512, 0.67. So eklow sits in Swift's band on the short
+prompt and at ~1.3x its mean KL on the tools prompt (medians alike, 8-10e-3); the code path is the base's.
+
+**The draft**, trained on the base: four GSM8K requests through production's server and arguments, greedy 4.77 -> 3.90
+tokens a verify; the sandboxed replay below (8 moments x 6, production's arguments) 3.91 -> 3.13 (191 requests, 29.5
+tok/s decode). Swift's shorter answers more than make up for it.
+
+**The private sandboxed replay** (moments not named here):
+- Through eklow-server with production's arguments, the model swapped, effort high (maitred's default), 8 moments x 6:
+  45 of 48 (the base, 2026-11-27: 47 of 48), 0 failed requests of 191; 39% fewer tokens and 32% less time than the base's
+  run.
+- On the 4090 (llama.cpp c74c71a6, 22 moments x 6): the base 111/132; Swift at high 109/132 with 49% fewer tokens, at max
+  (its card's setting) 114/132 with 35% fewer. The totals hide a trade: Swift does better on three moments and worse on
+  one, where it answers from the conversation without reading the file the answer depends on (high 6 of 6, max 2 of 6;
+  the base read it every time).
+
+The card session: eklow-inkling was stopped from 09:39:28 to 10:17:35 CST and restarted healthy.
+
+Open, the owner's: whether Swift replaces the base in production, and at which effort.
