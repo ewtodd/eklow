@@ -5171,4 +5171,12 @@ tok/s decode). Swift's shorter answers more than make up for it.
 
 The card session: eklow-inkling was stopped from 09:39:28 to 10:17:35 CST and restarted healthy.
 
-Open, the owner's: whether Swift replaces the base in production, and at which effort.
+**At max through eklow** (the same 8 moments x 6 and production's arguments, `reasoning_effort` "max" in each request as
+maitred would send it; second card session 15:59:18 to 16:34:19 CST): 43 of 48 (high 45, the base 47), 0 failed requests
+of 202, 3.10 tokens a verify; 26% fewer tokens and 23% less time than the base. The losses gather on one moment that needs
+a time-zone conversion: through eklow Swift got it 7 times of 12 (both efforts), through llama.cpp on the 4090 12 of 12;
+the base gets it 5 of 6 through eklow. That fits eklow sitting ~1.3x outside llama.cpp's own band on Swift (above), but
+at p ~ 0.04 before correcting for 8 moments it may be noise.
+
+**Not switched** (the bar set beforehand was 45 of 48 through eklow at max). The GGUF stays ready; whether to look into
+the engine-against-llama.cpp gap on Swift, and whether to upload, are the owner's.

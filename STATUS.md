@@ -91,8 +91,9 @@ with its measurements); what eklow is and its numbers: `README.md`.
 
 0. **Swift Inkling 2 Mini, the owner's call** (DECISIONS 2026-12-03): UkisAI's GGUFs do not load (re-quantized experts),
    so its 97 changed tensors were spliced into unsloth's UD-Q4_K_M (`tools/ref/inkling/swift_splice.py`), which eklow runs
-   unchanged. Sandboxed replay: through eklow 45/48 (base 47/48) with 39% fewer tokens; on the 4090 109/132 at high and
-   114/132 at max against the base's 111. Left: the owner decides; then upload, `nix/models.nix` pin, /etc/nixos.
+   unchanged. Sandboxed replay: through eklow 45/48 at high and 43/48 at max (base 47/48) with 39% / 26% fewer tokens;
+   on the 4090 109/132 at high and 114/132 at max against the base's 111. Max through eklow missed the 45/48 bar: not
+   switched. Open: whether eklow's numerics cost Swift a moment llama.cpp passes (7/12 against 12/12), and the upload.
    **The draft's end-of-turn failures** (DECISIONS 2026-11-27) are fixed in bb5b174, deployed (production runs f82a9ec
    since 2026-11-29).
    **Inkling's speed**: the owner deploys the v2 adapter (/etc/nixos 3241a67f, `colmena apply --on fiona`). Fusing
