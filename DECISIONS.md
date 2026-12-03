@@ -5178,5 +5178,6 @@ a time-zone conversion: through eklow Swift got it 7 times of 12 (both efforts),
 the base gets it 5 of 6 through eklow. That fits eklow sitting ~1.3x outside llama.cpp's own band on Swift (above), but
 at p ~ 0.04 before correcting for 8 moments it may be noise.
 
-**Not switched** (the bar set beforehand was 45 of 48 through eklow at max). The GGUF stays ready; whether to look into
-the engine-against-llama.cpp gap on Swift, and whether to upload, are the owner's.
+**Not switched** (the bar set beforehand was 45 of 48 through eklow at max). **Decision (owner, 2026-12-03):** the gap
+is likely eklow's, and not worth chasing for Swift; nothing is uploaded. The next candidate for fiona is Qwen 4 35B-A3B
+(with Engram), if it keeps Qwen3.6 35B-A3B's footprint at Qwen3.8 27B's quality.
