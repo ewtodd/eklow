@@ -492,7 +492,8 @@ void mix(sycl::queue& q, const Mixer& m, const float* x_in, const Pre* pre, int6
   note(pack_lo(q, s.down_out, rows, m.head, s, inject));
   // EKLOW_HC_EPI: 1 (default) the epilogue inside xmx's Gemm16Kernel (xmx::matmul_hcmix), 2 the scan worker's copy of the GEMM (hc_gemm.cpp, up_mix)
   static const int epi = std::getenv("EKLOW_HC_EPI") ? std::atoi(std::getenv("EKLOW_HC_EPI")) : 1;
-  if (epi == 1) xmx::matmul_hcmix(q, s.act_lo, m.up, xmx::HcMixArgs{pre ? pre->x_out : x_in, s.inv, m.gamma, mixed});
+  static const bool xn_epi = !std::getenv("EKLOW_HC_XN") || std::atoi(std::getenv("EKLOW_HC_XN")) != 0;  // the epilogue reads pack_x's fp16 xn
+  if (epi == 1) xmx::matmul_hcmix(q, s.act_lo, m.up, xmx::HcMixArgs{pre ? pre->x_out : x_in, s.inv, m.gamma, mixed, xn_epi ? s.act_x.h : nullptr});
   else {
   // the up GEMM with the gate, the product with the normed streams and the mean over the streams as its epilogue (hc_gemm.cpp)
   up_mix(q, s.act_lo, m.up, pre ? pre->x_out : x_in, m.gamma, s.inv, mixed);

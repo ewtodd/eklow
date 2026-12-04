@@ -136,6 +136,7 @@ struct HcMixArgs {
   const float* inv;
   const float* gamma;
   float* mixed;
+  const sycl::half* xn = nullptr;  // optional: pack_x's fp16 tiles of the normed streams (K 4 S); then x, inv and gamma are not read
 };
 // fp32 matrices at prefill rows on the matrix units (xmx.cpp): the router.
 struct F32Split {

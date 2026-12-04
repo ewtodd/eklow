@@ -262,6 +262,7 @@ struct Gemm16Kernel {
   const float* hinv = nullptr;
   const float* hgamma = nullptr;
   float* hmixed = nullptr;
+  const sycl::half* hxn = nullptr;  // when set: the normed streams as pack_x's fp16 tiles (K 4 S) instead of x, inv and gamma (a thirdless read)
 
   void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
     constexpr uint32_t kTable = F == WeightFormat::IQ4_XS ? fmt::kIqTableBytes : 0;  // IQ4_XS: its byte-pair table after the two buffers
@@ -382,6 +383,19 @@ struct Gemm16Kernel {
         if (row >= m) continue;
         if (hmixed) {
           const int S = n / 4, f0 = (tn * WN + wj) * 8;
+          if (hxn) {
+            const int64_t khx = n / 16;  // K16 pieces of a row of the tiles (K = 4 S = n)
+            esimd::simd<float, 8> o = 0;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+              const int64_t k = int64_t(c) * S + f0;
+              const esimd::simd<float, 8> xv = esimd::block_load<sycl::half, 8>(hxn + ((int64_t(row) / 8) * khx + k / 16) * 128 + (row % 8) * 16 + k % 16);
+              const esimd::simd<float, 8> g = acc[r][c].template select<8, 1>(i * 8);
+              o += xv * (1.0f / (1.0f + esimd::exp(-g)));
+            }
+            esimd::block_store<float, 8>(hmixed + int64_t(row) * S + f0, o * 0.25f);
+            continue;
+          }
           const esimd::simd<float, 4> iv4 = esimd::block_load<float, 4>(hinv + int64_t(row) * 4);
           esimd::simd<float, 8> o = 0;
 #pragma unroll
@@ -430,8 +444,8 @@ void gemm16_f(sycl::queue& q, const Activations& a, const Weight& w, float* out,
     if (a.m_pad % (16 * WM) || w.n % (32 * WN)) throw std::runtime_error("xmx: fp16 GEMM tile does not divide the problem");
     Gemm16Kernel<WM, WN, F> k{a.h, w.tiles, w.scales, out, int32_t(a.k / 32), int32_t(w.n / 8), int32_t(a.m), int32_t(w.n), glu};
     k.silu = silu;
-    if (hc) k.hx = hc->x, k.hinv = hc->inv, k.hgamma = hc->gamma, k.hmixed = hc->mixed;
-    if (hc) k.hx = hc->x, k.hinv = hc->inv, k.hgamma = hc->gamma, k.hmixed = hc->mixed;
+    if (hc) k.hx = hc->x, k.hinv = hc->inv, k.hgamma = hc->gamma, k.hmixed = hc->mixed, k.hxn = hc->xn;
+    if (hc) k.hx = hc->x, k.hinv = hc->inv, k.hgamma = hc->gamma, k.hmixed = hc->mixed, k.hxn = hc->xn;
     q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(a.m_pad / 16), size_t(w.n / 32)), sycl::range<2>(WM, WN)), k);
     return;
   }
@@ -439,7 +453,7 @@ void gemm16_f(sycl::queue& q, const Activations& a, const Weight& w, float* out,
   if (a.m_pad % (16 * WM) || w.n % (32 * WN)) throw std::runtime_error("xmx: fp16 GEMM tile does not divide the problem");
   Gemm16Kernel<WM, WN, F> k{a.h, w.tiles, w.scales, out, int32_t(a.k / 32), int32_t(w.n / 8), int32_t(a.m), int32_t(w.n), glu};
   k.silu = silu;
-  if (hc) k.hx = hc->x, k.hinv = hc->inv, k.hgamma = hc->gamma, k.hmixed = hc->mixed;
+  if (hc) k.hx = hc->x, k.hinv = hc->inv, k.hgamma = hc->gamma, k.hmixed = hc->mixed, k.hxn = hc->xn;
   q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(a.m_pad / 16), size_t(w.n / 32)), sycl::range<2>(WM, WN)), k);
 }
 

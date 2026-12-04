@@ -6615,3 +6615,10 @@ top-8 sets differ in **35 of 479,640 rows (0.007%) on long, 5 of 65,760 on tools
 
 Checks: eklow-hc-test all within tolerance; Q0 part 1 (qwen4-checks.sh 1): short top-1 53/64 KL 0.149, decode 60/63 0.023; tools 128/256/512 top-1 53/55/55, KL 0.171/0.195/0.160, decode 38/36/38, KL 0.034/0.043/0.035
 (the harness's usual spread, cf. opt-decode round 3: 0.184/0.196/0.149); eklow-moe-qwen4-test all ok. Engine 12k, `--chunk 4096 --profile`, staged cold: hc_mix 1.30 -> 1.23 s, prefill 10.11 -> 9.69 s (noise-level; the machine is shared).
+
+**Round 11 (qwen4/opt-qsa): the epilogue reads pack_x's fp16 xn instead of x, inv and gamma** (`HcMixArgs::xn`, `EKLOW_HC_XN=0` for the old read). The up GEMM's epilogue loads 16-byte pieces of the normed streams from act_x's tiles
+(67 MB at 4,096 rows instead of 134 MB of x plus inv and gamma): `eklow-hc-test` 4,096 rows + combine 2,928 -> 2,837 us back to back (same session; the machine was ~8% slower than round 10's 2,699), -0.09 ms a mix, ~-0.03 s a 12k prompt;
+the error rises from rms d/rms ref 2.1e-4 to 2.6e-4 (xn in fp16), within the test's tolerance. A mix at ~1.5 ms is not reachable by traffic: pack_x must read x (134 MB), write the combined stream (134 MB) and the tiles (67 MB), the epilogue
+reads the tiles (67 MB): ~400 MB, ~0.95 ms at 430 GB/s, plus the down GEMM (K 8192 x N 384: 25.8 GFLOP, 0.6 ms = 43 TFLOPS, at the kernel's SLM-bound rate) and the up GEMM (17 GFLOP): a floor of ~2.4 ms, so the mix is within ~12% of it. What would change
+that is not storing the combined stream twice (the next mix's pack_x reads it again) or fp16 streams: a numerics change. Engine 12k `--chunk 4096 --profile`: hc_mix 1.42 -> 1.28 s, prefill 10.21 -> 9.70 s (noisy). Checks: hc-test ok; Q0 short top-1 50/64 KL 0.147, decode KL 0.033;
+tools 128/256/512 top-1 59/55/56, KL 0.142/0.117/0.180, decode KL 0.023/0.039/0.029 (harness spread); moe-test all ok.
