@@ -46,8 +46,9 @@ if __name__ == "__main__":
     ap.add_argument("--kb", type=int, default=40)
     ap.add_argument("--n", type=int, default=6)
     ap.add_argument("--max-tokens", type=int, default=600)
+    ap.add_argument("--offset-kb", type=int, default=0, help="start the document slice this many KB in (another cold prompt)")
     a = ap.parse_args()
-    doc = open(a.doc).read()[: a.kb * 1000]
+    doc = open(a.doc).read()[a.offset_kb * 1000 : (a.offset_kb + a.kb) * 1000]
     system = "You are a careful assistant with access to tools. The user's reference text follows.\n\n" + doc
     for i in range(a.n):
         t = time.time()

@@ -855,7 +855,7 @@ int main(int argc, char** argv) {
       qcfg.max_batch = batch;
       qcfg.max_chunk = chunk;
       qcfg.max_group = group > 0 ? group : (qwen4 ? 16384 : 0);
-      qcfg.expert_cache = expert_cache == 1;  // --expert-cache 1 (EKLOW_EXPERT_CACHE=1): decode +4% but not deterministic (DECISIONS 2026-12-04, qwen4/opt-prefill)
+      qcfg.expert_cache = expert_cache >= 1, qcfg.expert_cache_static = expert_cache == 2;  // 1 dynamic (not deterministic), 2 static extra hot experts (DECISIONS 2026-12-04, qwen4/opt-prefill)
       qcfg.max_logits = std::max<int64_t>(slots, 4);
       qcfg.expert_profile = expert_profile;
       qcfg.card_margin_bytes = uint64_t(card_margin_mib >= 0 ? card_margin_mib : 384) << 20;

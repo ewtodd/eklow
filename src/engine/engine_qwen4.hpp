@@ -25,6 +25,7 @@
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -58,6 +59,7 @@ struct Config {
   // decode steps, up to cache_swaps experts a layer: the likeliest non-resident in place of the least likely resident, by pick counts decayed by cache_decay a step plus the
   // profile as a prior); a long prefill empties the cache first. EKLOW_EXPERT_CACHE=0/1 overrides.
   bool expert_cache = false;
+  bool expert_cache_static = false;  // with expert_cache: the extra slots hold a fixed set (the profile's next candidates), refilled after every prefill that emptied them, and never swapped (deterministic decode)
   int cache_every = 4, cache_swaps = 2;
   double cache_decay = 0.999;
   int64_t max_logits = 64;   // logits rows per step
@@ -434,6 +436,8 @@ class Engine {
   void cache_rebuild_cold_set(int l);
   int32_t* slot_of_dev(const Layer& L) { return reinterpret_cast<int32_t*>(L.experts.base + L.experts.slot_of_offset); }
   int64_t cache_slots_ = 0;
+  std::chrono::steady_clock::time_point restore_t0_;
+  bool cache_full_ = false;  // static mode: every cache slot holds its expert
   uint64_t region_bytes_ = 0;
 
   // Workspace, sized for max_batch tokens.
