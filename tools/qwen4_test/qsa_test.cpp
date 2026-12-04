@@ -286,6 +286,29 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
     std::printf(" %s %.1f", k < 8 ? names[k] : "?", m);
   }
   std::printf("  (sum %.0f)\n", tot);
+  {  // a cold cache: every pick misses
+    reset_cache(q, cache);
+    per.clear();
+    misses = 0;
+    wall = 0;
+    one(total - 1, true);
+    std::printf("  cold cache: %.0f us wall, %zu misses; resolve %.1f us, gather %.1f us\n", wall, misses, per[0][4], per[0][5]);
+  }
+  {  // staging the whole layer for a prefill chunk
+    uint8_t* st = sycl::malloc_device<uint8_t>(size_t(depth / 4) * kPageBytes, q);
+    std::vector<sycl::event> ev;
+    g_event_log = &ev;
+    for (int i = 0; i < 4; ++i) stage_from_host(q, st, rig.d_ptab, depth / 4, rig.host);
+    q.wait();
+    g_event_log = nullptr;
+    double us = 0;
+    for (size_t i = 1; i < ev.size(); ++i)
+      us += double(ev[i].get_profiling_info<sycl::info::event_profiling::command_end>() - ev[i].get_profiling_info<sycl::info::event_profiling::command_start>()) / 1000.0;
+    us /= double(ev.size() - 1);
+    std::printf("  stage_from_host of %lld blocks (%.0f MiB): %.0f us (%.1f GB/s)\n", (long long)(depth / 4), double(depth / 4) * kPageBytes / 1048576.0, us,
+                double(depth / 4) * kPageBytes / us / 1e3);
+    sycl::free(st, q);
+  }
   free_cache(q, cache);
   free_attn_scratch(q, as1);
 }
@@ -496,6 +519,20 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
     }
     std::printf("  attention (device picks, dequantized pages as reference): rms err/rms ref %.2e, max %.2e\n", std::sqrt(se / sr), worst);
     ok &= std::sqrt(se / sr) < 1e-4;
+  }
+
+  // stage_from_host: the blocks before the chunk, from the host pool into a cleared stage
+  {
+    const int nb = (pos0 + R) / 4;
+    q.memset(stage, 0, size_t(n_blocks_total) * kPageBytes).wait();
+    stage_from_host(q, stage, rig.d_ptab, nb, rig.host);
+    q.wait();
+    auto sh = host_copy(q, stage, size_t(nb) * kPageBytes);
+    size_t diff = 0;
+    for (int b = 0; b < nb; ++b)
+      if (std::memcmp(&sh[size_t(b) * kPageBytes], rig.host.data + size_t(rig.ptab[size_t(b)]) * kPageBytes, kPageBytes) != 0) ++diff;
+    std::printf("  stage_from_host: %zu of %d blocks differ from the host pool\n", diff, nb);
+    ok &= diff == 0;
   }
 
   // ---- decode steps with the cache

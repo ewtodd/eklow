@@ -5332,3 +5332,62 @@ free-running check, speed with attention, and K/V in host memory, are open. (2) 
 card for prefill (layer-major steps, the copy engine) as the Inkling engine does: here the CPU runs every cold pair at any step size. (3) Two slots with
 the pooled K/V, snapshots/rewind, verify blocks (the DeltaNet kernels have them), the MTP layer, images. (4) The routing profile is Q0's 971 rows:
 the owner's traffic should make the real one.
+## 2026-12-03 — Qwen 4's new kernels: hyper-connections, QSA, the n-gram embedding (branch qwen4/kernels)
+
+Written and run on fiona's A770M (production stopped, card jobs under `~/eklow-perf/gpu.lock`); each against a CPU reference in double on
+random data and on the file's own tensors. Tests: `eklow-hc-test`, `eklow-qsa-test`, `eklow-ple-test` (`tools/qwen4_test/`); the log of this
+run is `docs/bench/qwen4-kernels-fiona-2026-12-03.txt`. Interfaces are documented in the headers; they only enqueue on an in-order queue.
+
+**Hyper-connections** (`src/kernels/hc.*`). The mixer's weights stay the file's Q8_0 values in the engine's own Q8_0I tile layout
+(`xmx::repack_format`; down|inject padded 260 to 384 rows), one copy for both paths. `hc::mix` is the whole mix and, with `Pre`, the previous
+block's combine folded into its first kernel (so a layer's combines cost no launch). Decode (up to 16 rows, passes of 2): 2 kernels, 43-48 us
+a call at 1 row (12 + 28 us of kernel time; the first reads the Q8_0I tiles with the activations staged in local memory, the second sums the
+split partials, silu, up, the sigmoid gate and the mean over the streams in registers), 275 us at 8 rows. Prefill: 5 launches around two
+fp16 GEMMs, 3.3 ms for 4,096 rows (pack 1.1 + GEMMs 1.2 + gate/mean 0.8: about the fp32 residual's bytes, 134 MB a read), 0.53 ms at 100 rows.
+Against the double reference on blk.0/blk.3/blk.39 and the output mixer's real Q8_0 tensors: decode rms error 1e-7 of rms (fp32 rounding),
+prefill 1.2e-4 (fp16 activations; llama.cpp's own int8 activations are an order of magnitude coarser). Not covered: the MTP layer's mixers are Q5_K.
+Per token the 81 mixes cost ~3.6 ms at 1 row: the number to beat (the kernels are about 3x off the bytes they read; K2 is bound by the int8
+unpack, not memory).
+
+**N-gram embedding** (`src/model/ple.*` host, `src/kernels/ple.*` card). `PleParams`/`ple_rows`: the hash exactly as llama.cpp's set_input (EOS
+cuts the window, a missing predecessor reads as EOS, image positions pass the image token); 0 of 32,000 row ids differ from an independent
+restatement and chunked calls agree. `PleTable`: the second shard mapped read-only, 16 rows (72 B, four IQ4_NL blocks) a token paged in by a
+thread pool (madvise WILLNEED for every row's page at submit, so one flash latency, not 16), decoded to fp32; bit-exact against ggml's
+dequantize_row_iq4_nl on 4,096 random rows. Measured: 16 rows from the page cache 35-50 us; cold (cache dropped) 1.4 ms for one token (submit
+returns in 77 us: start it the moment the token is known), a 2,048-token chunk 17 ms warm and 75 ms cold (36 us a token); the table is never
+resident. Card: key/value (BF16 file weights as xmx F16 tiles; a GEMV below 8 rows, 144 us at 1 row = 42 MB at 290 GB/s, the fp16 GEMM above,
+0.46 ms), norms, gate, the dilated conv with its 9-row history (288 KiB a sequence, two buffers `State`), residual: rms error 3e-7 (GEMV) / 2e-4
+(fp16 GEMM) of the contribution, on random weights and blk.1's real tensors, and a sequence split in any chunking (1,1,1..., 3+7+2, 10+30) gives
+the single-shot result. 160-260 us a token at decode (once, at layer 1).
+
+**QSA** (`src/kernels/qsa.*`; the design of the 12-03 entry). Per (layer, sequence): the host pool (pages of 4,224 B: `[kv head][K|V][cell][256]`
+int8, then fp16 scales per 64), a page table per sequence, the indexer ring (4 raw keys), a cache of pages with `map/owner/stamp`; the pooled keys
+(fp32 [pages][128]) are the layer's, by page, so sequences share the pool. Kernels: `prep` (q/k RMS norm + IMRoPE by the float recurrence of
+llama.cpp, int8 K/V into the host page and the cache or stage), `idx_pool` (ring, mean, norm, rope, one launch at a token), `idx_scores`
+(norm+rope of the 4 query heads inside, relu sum), `select` (top 512: a radix select in one work-group; above 8,192 blocks a sampled threshold and
+a select over ~1,300 candidates, falling back to the full select when the sample misjudges), `resolve` (lookup of the 512 picks and the tail,
+least-recently-used victims by a radix select on the age), `gather` (one work-group a page from host memory), `attend` + `merge` (a lane
+a dim-group, split-K over 32 x 16 blocks and the tail, log-sum-exp merge, sigmoid gate), `stage_from_host` (prefill). Checked: K/V stores equal
+the reference quantization (3 of 210,000 bytes differ by one, 1 fp16 scale of 3,200 by an ulp), pooled keys 1e-7, scores 4e-5..1.7e-4 relative,
+selection exact up to boundary ties, attention against double over the same dequantized pages 2e-7..3e-7 (int8 K/V itself costs 6e-3 rms),
+the cache's slots hold their blocks' pages byte for byte and no two entries share a slot, over prefill chunks (2,000 at 0; 2,999 at 3,001; 4,096
+at 1,000 with layer 3's real norm weights) and 30-40 decode steps each. Decode step of one layer, kernels in us (drifting queries, so the picks persist
+as they do; 1-2 blocks missed a step in this synthetic drift, 12-21 with the unstructured test data; the real churn is 18-62 at 2,048 slots):
+
+| depth | prep | pool | scores | select | resolve | gather | attend | merge | step |
+|---|---|---|---|---|---|---|---|---|---|
+| 16k | 8 | 4 | 24-39 | 27-49 | 27-31 | 4-5 | 77-127 | 9-15 | 205-320 us |
+| 64k | 11 | 5 | 65 | 50 | 22-32 | 4 | 92-95 | 11 | 290 us |
+| 300k | 13 | 6 | 215 | 117 | 21-32 | 5 | 84-85 | 15 | 500 us |
+
+(10 layers: 2-5 ms a token, against the ~0.5 ms the plan hoped; scores read the pooled keys at ~180 GB/s, 38 MB at 300k.) A cold cache (513
+misses) costs 195 us of gather (the 193 us of the kvgather test); `stage_from_host` moves 11.8 GB/s (6 ms for a layer at 64k, 27 ms at 300k).
+Prefill, first design (stage the layer's K/V, per-query picks through the same kernels): a 256-query batch attends in ~7 ms (27 us a query,
+~1.2 TFLOPS of fp32 FMA with int8 unpacking), so ~110 ms a layer per 4,096-token chunk and ~1.1 s for the ten layers: that is the number a
+dpas design (int8 Q.K, DECISIONS 2026-11-06's plan) has to beat; the indexer's scores and the select add ~2 ms + 1 ms per 256 queries at 1,500 blocks.
+
+**Open.** (1) attend (80-230 us) and hc's second kernel are compute-bound by the int8 unpack in fp32; a dpas form (ESIMD) is the next step.
+(2) Prefill attention above. (3) `select` at 300k is 120 us; a coarse histogram from the scores kernel would drop its first pass. (4) The pooled
+keys are fp32 (a selection flip changes the attention input; fp16 halves 384 MB and the scores' bytes: untested). (5) hc's MTP-layer mixers
+(Q5_K) and the BF16 projections of the indexer are the engine's matmuls. (6) The cache policy is true LRU; the real traces (eklow-data/qwen4/picks)
+should be replayed through it for the miss counts a given slot count really gives.
