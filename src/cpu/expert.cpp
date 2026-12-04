@@ -57,6 +57,7 @@ thread_local Work t_work;
 thread_local std::vector<float> t_g, t_u;  // a task's gate and up rows
 
 inline float situ(float g, float u, float beta, float lb) {
+  if (beta <= 0) return g / (1.0f + std::exp(-g)) * u;  // SwiGLU (Qwen)
   const float a = beta * std::tanh(g / beta) * (1.0f / (1.0f + std::exp(-g)));
   return a * (lb > 0 ? lb * std::tanh(u / lb) : u);
 }
@@ -98,7 +99,7 @@ void experts_ffn(const ExpertRef* e, int ne, int64_t n_embd, int64_t n_ff, const
       t_g.resize(size_t(nx) * kGrain);
       t_u.resize(size_t(nx) * kGrain);
       gemv(ex.gu_type, ex.gu + uint64_t(r0) * rb, n_embd, cnt, a, nx, t_g.data(), kGrain);
-      gemv(ex.gu_type, ex.gu + uint64_t(n_ff + r0) * rb, n_embd, cnt, a, nx, t_u.data(), kGrain);
+      gemv(ex.gu_type, (ex.up ? ex.up + uint64_t(r0) * rb : ex.gu + uint64_t(n_ff + r0) * rb), n_embd, cnt, a, nx, t_u.data(), kGrain);
       for (int j = 0; j < nx; ++j) {
         float* h = hbase + (int64_t(i) * nx + j) * n_ff + r0;
         for (int64_t r = 0; r < cnt; ++r) h[r] = situ(ex.gu_scale * t_g[size_t(j) * kGrain + size_t(r)], ex.gu_scale * t_u[size_t(j) * kGrain + size_t(r)], beta, lb);
@@ -163,7 +164,7 @@ void experts_ffn_pairs(const ExpertRef* e, int ne, const int* off, int64_t n_emb
       t_g.resize(size_t(n) * kGrain);
       t_u.resize(size_t(n) * kGrain);
       gemv(ex.gu_type, ex.gu + uint64_t(r0) * rb, n_embd, cnt, &w.xa[size_t(off[i])], n, t_g.data(), kGrain);
-      gemv(ex.gu_type, ex.gu + uint64_t(n_ff + r0) * rb, n_embd, cnt, &w.xa[size_t(off[i])], n, t_u.data(), kGrain);
+      gemv(ex.gu_type, (ex.up ? ex.up + uint64_t(r0) * rb : ex.gu + uint64_t(n_ff + r0) * rb), n_embd, cnt, &w.xa[size_t(off[i])], n, t_u.data(), kGrain);
       for (int j = 0; j < n; ++j) {
         float* h = hbase + int64_t(off[i] + j) * n_ff + r0;
         for (int64_t r = 0; r < cnt; ++r) h[r] = situ(ex.gu_scale * t_g[size_t(j) * kGrain + size_t(r)], ex.gu_scale * t_u[size_t(j) * kGrain + size_t(r)], beta, lb);

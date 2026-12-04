@@ -5271,6 +5271,67 @@ slots and pool; Q4 the server, whose replay must reproduce the 4090's 109/126; Q
 RadixArk's DFlash 2 draft); then Nix and /etc/nixos (maitred's efforts mapped to Qwen 4's four), the owner deploys,
 Inkling's code leaves.
 
+## 2026-12-03 — Qwen 4 Q2: the engine on the A770M (branch qwen4/engine)
+
+`src/engine/engine_qwen4.{hpp,cpp}` and `eklow-engine-run-qwen4` run Qwen 4 35B-A3B's forward on the card from unsloth's UD-Q4_K_M as it is
+(the two shards, `model::GgufSet`), in steps of chunks (prefill) and decode tokens. It is the Qwen3.6 engine's shape (9548266^) on today's
+main: the dense matrices on the matrix units in their formats (Q8_0 as Q8_0I, int8 activations up to 32 rows, fp16 above), `gdn::step`
+for the 30 DeltaNet layers (the removed kernels, back, with the output gate a sigmoid), the 10 attention layers' projections, norms and
+rope (`qwenk::attn_heads`, IMRoPE), the router (`qwen4::route`: softmax, top 8, renormalised), `moe::ffn` for the hot experts, the cold ones on the
+CPU, the shared expert (`matmul_geglu` SwiGLU, under its one-row sigmoid gate), the head. What Qwen 4 adds comes in through `Extras`:
+hyper-connections and the n-gram embedding from `qwen4/kernels` (`kernels/hc.*`, `ple.*`, cherry-picked with history), the QSA attention
+not yet (the engine's default and `KernelExtras::attention` fail loudly, naming the missing piece).
+
+**The experts' formats** (`kernels/moe.*`, `cpu/qgemv.*`, `cpu/expert.*`): gate and up as tensors of their own (`moe::upload_split`),
+Q4_K (320 B a record of 8 columns x 64 K), IQ4_XS (288 B; the byte-pair table in shared local memory as the dense GEMV's), Q5_K and Q6_K
+(448 B: nibbles, then two high bits a K, an fp16 scale a K16) beside the Inkling ones; SwiGLU when `situ_beta <= 0`; the grouping over
+256 experts (ranges of 128); down's K split in 4 (8 steps). On the CPU Q4_K, Q6_K and IQ4_XS are the removed GEMVs, merged with main's Q5_K form;
+`ExpertRef::up` for a separate up tensor. `eklow-moe-qwen4-test` against fp32 arithmetic on ggml's own dequantization (`model::dequantize_row`),
+on real layers of the file, 256 experts, hot 100%, 50% (card + CPU summed, against the reference over all experts) and 0% (CPU alone):
+
+| path | relative L2 (median, max over tokens) | gate |
+|---|---|---|
+| card, IQ4_XS gate/up + Q5_K down (layers 0-7) | 7.5e-4 .. 1.0e-3, max 1.9e-3 | 3e-3 / 1e-2 |
+| card, Q4_K + Q5_K (layers 8-31) | 1.3e-3 .. 1.5e-3, max 1.9e-3 | |
+| card, Q5_K + Q6_K (layers 32-39) | 1.2e-3 .. 1.3e-3, max 2.3e-3 | |
+| card + CPU (50% cold) | 7.8e-3 .. 1.0e-2, max 1.2e-2 | 2e-2 / 3e-2 |
+| CPU alone | 1.1e-2 .. 1.2e-2, max 1.3e-2 | |
+
+The CPU's error is its int8 activations (both stages), the same for every format. A layer of 256 hot experts takes 108-128 us at one token,
+1.7-2.1 ms at 64, 4.2-5.8 ms at 512 (the GEMM above 256 tokens); the CPU, 20 us a (token, expert) pair at 64+ tokens with the experts in cache.
+The IQ4_XS GEMM first read its byte-pair table before the barrier that follows the fill (one token in 512 wrong by 0.2): fixed.
+
+**Per module on llama.cpp's own inputs** (`--teacher`: hc_mixed, hc_inject, hc_combine, attn_output and l_last replaced by Q0's, 59b71652 on the
+4090, case `short`, 75 tokens, all 40 layers, 100 experts a layer on the card): with steps of at most 32 tokens (int8 activations, as llama.cpp's
+Q8_0 matmuls) the dense matmuls agree with Q0 to rounding: z 1e-7, Q/K/V 1e-7 (K compared as Q0's `Kcur-L#1`, the rotated one), the shared expert
+2.5e-7, router logits 2e-5, expert weights 6e-5, the router's top-8 sets equal to llama.cpp's in 2,997 of 3,000 (token, layer) pairs; the DeltaNet scan output 3.8e-4 (worst layer 6.5e-4) and its layer's output (`linear_attn_out`)
+2.5e-3; the experts 6.8e-3 (worst 2.3e-2), the FFN 6.4e-3. With chunks above 32 tokens (fp16 activations, closer to exact arithmetic than
+llama.cpp's int8) z, alpha and beta differ from Q0 by 2e-3, llama.cpp's own activation rounding. llama.cpp's CPU run against its CUDA run
+(Q0 against Q0/cpu, free-running): layer 0 `linear_attn_out` 1.8e-3, `ffn_moe_out` 2.0e-2, layer 1 3.8e-2: eklow's modules sit inside that band.
+The tools prompt (1,644 tokens, Q0 dumps its last 512 positions): the same numbers for the position-wise modules at 512-token chunks (the DeltaNet
+layers cannot be checked there: their state needs the earlier positions).
+
+**Free-running with llama.cpp's attention blocks** (`--teacher-attn`: hyper-connections, n-gram embedding, DeltaNet, experts, head all eklow's;
+only the 10 attention layers' o-projection outputs are Q0's, since the QSA kernel is not in this tree): `short`, all 75 positions, logits top-1 agrees
+at 62-63 of 75 with a mean KL 1.00-1.06e-1 (it moves a little between runs: the CPU experts' threads sum in different orders); llama.cpp's CPU against CUDA on the same prompt: 63 of 75, KL 1.19e-1. The per-layer drift of every tensor is the
+same size as llama.cpp's CPU/CUDA drift (l_last median 7.9e-2 against 8.3e-2, hc_mixed 1.21e-1 against 1.22e-1, the same worst layer). The router's top-8 sets agree in 60.2% of the pairs there, llama.cpp's CPU against CUDA in 59.9%. The last 4
+positions: 4 of 4. The full free-running check (attention included) waits for QSA.
+
+**Speed**, fiona, 6,064 of 10,240 routed experts on the card (the routing profile of Q0's dumped positions, `data` not committed: `--profile-from`),
+the rest on the CPU (16 threads), 14.2 GiB of weights on the card, real hyper-connections, n-gram embedding and head, **attention layers' blocks
+replaced by Q0's rows (their cost is not in these numbers)**: decode 31.4 ms a token (median of 100; 32 tokens/s); prefill at 512-token chunks
+0.642 s a chunk, 797 tokens/s (cold experts on the CPU 329 ms, hot 127 ms, hyper-connections 68 ms, DeltaNet 59 ms of it). Decode's time by stage
+(with a host wait at each, 36 ms): DeltaNet 8.3, hot experts 8.5, shared expert 5.0, hyper-connection mixes 4.9, cold experts 4.1, router 1.5.
+Unoptimised so far: the shared expert, the grouping and the DeltaNet's input matmuls at one token, the hyper-connections' fused `pre` combine.
+
+**Open.** (1) QSA: `kernels/qsa.*` (qwen4/kernels a8ba4cb) is cherry-picked and builds, but not wired: its `prep` norms and rotates q and k itself from the raw projections
+(`[q | gate]` a head, k, v as separate arrays), where the engine's `Extras::attention` is handed the heads `attn_heads` made; the wiring is the
+host pool a layer, a cache a (layer, slot), the indexer's BF16 projections as F16 matrices, the prefill stage and the page tables, with the hook
+`Extras::attention` (or its signature changed to take `qkv_` and skip `attn_heads`). Until then the attention layers' blocks, hence the full
+free-running check, speed with attention, and K/V in host memory, are open. (2) Cold sets copied to the
+card for prefill (layer-major steps, the copy engine) as the Inkling engine does: here the CPU runs every cold pair at any step size. (3) Two slots with
+the pooled K/V, snapshots/rewind, verify blocks (the DeltaNet kernels have them), the MTP layer, images. (4) The routing profile is Q0's 971 rows:
+the owner's traffic should make the real one.
 ## 2026-12-03 — Qwen 4 35B-A3B: Q0 (llama.cpp's ground truth) and Q1 (the host reference)
 
 **Q0**, llama.cpp 59b71652 (CUDA, the 4090) on unsloth's UD-Q4_K_M, in `~/Software/eklow-data/qwen4/q0/`
@@ -5391,3 +5452,43 @@ dpas design (int8 Q.K, DECISIONS 2026-11-06's plan) has to beat; the indexer's s
 keys are fp32 (a selection flip changes the attention input; fp16 halves 384 MB and the scores' bytes: untested). (5) hc's MTP-layer mixers
 (Q5_K) and the BF16 projections of the indexer are the engine's matmuls. (6) The cache policy is true LRU; the real traces (eklow-data/qwen4/picks)
 should be replayed through it for the miss counts a given slot count really gives.
+
+## 2026-12-03 — Qwen 4 Q2: QSA wired into the engine, free-running against Q0
+
+`kernels/qsa.*` (qwen4/kernels a8ba4cb, 2e8530f cherry-picked) is the whole attention block of the ten full layers: `Extras::attention` now gets the stacked
+projection `qkv_` ([q | gate] x 16, k, v as the matmul wrote them) and the layer's input, and `qsa::prep` norms and rotates (the engine's `attn_heads`
+is out of that path; the output gate is applied inside `attend`, so the engine goes straight to the output projection). `src/engine/qsa_extras.*`: one
+host pool of pages (a page a block of 4 cells, int8 with a scale per 64, 4,224 B) a layer, one page table a slot shared by all layers (pages from one
+free list, `--kv-pool` positions: 70,000 in these runs; the owner's 300k is 316 MB a layer pinned), a card cache of 2,048 pages per (layer, slot)
+for decode (`prep`, `idx_pool`, `idx_scores`, `select`, `resolve`, `gather`, `attend`), and for a chunk of several rows the layer's stage
+(`stage_from_host` of the blocks before it, `prep` into the stage and the host, `idx_pool`, then the queries 256 at a time: `idx_scores`, `select`,
+`attend`). The indexer's BF16 projections run as F16 matrices on the matrix units (fp16 activations); the picks agree as below, so fp32 was not needed.
+
+**Free-running, no teacher** (`--qsa`, the whole prompt run, Q0's dumps compared where it has them; 5,226-5,734 experts on the card; logits over the last 64
+positions, `short` over all 75; llama.cpp's CPU against CUDA where Q0/cpu has the case):
+
+| case (tokens) | top-1 | mean KL | llama.cpp CPU vs CUDA | QSA picks vs indexer_top_k (mean overlap) | router top-8 sets |
+|---|---|---|---|---|---|
+| short (75) | 64 of 75 | 0.134 | 63 of 75, 0.119 | trivial (< 512 blocks) | 59.5% (CPU/CUDA 59.9%) |
+| tools (1,644) | 52 of 64 | 0.335 | 55 of 64, 0.100 | trivial (411 blocks) | 49.7% (51.5%) |
+| long (11,991) | 57-58 of 64 | 0.102-0.109 | not dumped | 0.947 of Q0's blocks | 52.4% |
+| deep (32,999) | 58-60 of 64 | 0.064-0.264 (chunk 2,048 / 4,096) | not dumped | 0.928 | 53.7% |
+
+The hidden states drift as llama.cpp's own CPU does against its CUDA (tools, l_last at the layers sampled: 0.017 at layer 2, 0.045 at 11, 0.28 at 23, 0.32 at 39; CPU/CUDA over all layers: median 0.13, worst 0.32 at layer 39; hc_mixed at 39 0.37 against a worst of 0.41); the KL on tools (0.335 against 0.10) is above the band on those 64 positions and moves a factor of 4 between chunk sizes on deep, so it is
+one prompt's noise or the int8 K/V (not separated: no fp16 K/V switch exists). The picks: where selection matters (long, deep) 93-95% of Q0's blocks, never
+the identical set (int8 K/V, fp16 projections, drift, ties). **Decode fed llama.cpp's greedy tokens** (`--gen`, logits_gen.f32): short 58 of 63, KL 3.1e-2;
+tools 37 of 40, 3.3e-2; long 29 of 31, 2.6e-2; deep 30 of 31, 3.3e-3.
+
+**Speed with attention** (fiona; 5,226 of 10,240 experts on the card, the rest on 16 CPU threads; real everything; 4,096-token chunks, no dumps but the last 512 positions'):
+decode **39.1 ms a token at 12k** and **40.6 ms at 33k** (about 25 tokens/s; 31.4 ms was the same engine with the attention blocks left out); prefill
+**748 tokens/s at 12k and 778 at 33k** (5.3-5.5 s a 4,096 chunk, the whole run 16.0 s and 42.4 s; the cold experts are on the CPU for every step size). Not measured:
+contexts beyond 33k (the pool here was 70,000 positions), two slots at once, 8k.
+
+**Misses of the cache** (`eklow-qsa-replay`: the 4090's decode picks, six sessions of 25-42k positions, 511 steps each, ten layers, LRU as `resolve` keeps it,
+the picks and the tail block): misses a (layer, step) at 512 / 1,024 / 2,048 / 4,096 slots: 270-312 / 67-127 / 21-59 / 8-24; a token over ten layers at 2,048 slots
+mean 209-588 blocks (0.84-2.4 MiB), p95 615-1,254, max 1,669-2,547; at 4,096 slots mean 78-238 (0.3-1.0 MiB). The live decode in the runs above, on llama.cpp's own
+tokens, missed 10.5 a (layer, step) at 1.6k depth.
+
+**Open.** Two slots and the shared pool at 300k are built but only slot 0 was run; snapshots/rewind of the QSA state (the pages are a sequence's, the pooled keys and
+ring follow them); the cold-expert copy for prefill (this prefill is CPU-bound: 329 of 642 ms a 512 chunk); K/V in fp16 to separate the int8's share of the KL; the
+indexer in fp32 to see whether any pick flips (the overlap says it is small). The MTP layer, vision, the server.

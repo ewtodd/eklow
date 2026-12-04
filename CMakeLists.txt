@@ -87,6 +87,8 @@ add_library(eklow_model STATIC
   src/kernels/fast.cpp
   src/kernels/dense.cpp
   src/kernels/gdn_seq.cpp
+  src/kernels/gdn.cpp
+  src/kernels/qwen4_fast.cpp
   src/kernels/gemma_fast.cpp
   src/kernels/qwen_fast.cpp
   src/kernels/ref.cpp
@@ -377,3 +379,21 @@ target_link_libraries(eklow_grammar_qwen4 PUBLIC eklow_text)
 
 add_executable(eklow-grammar-test-qwen4 tools/grammar_test_qwen4/main.cpp)
 target_link_libraries(eklow-grammar-test-qwen4 PRIVATE eklow_grammar_qwen4)
+
+# Qwen 4 35B-A3B (llama.cpp's qwen4exp, DECISIONS 2026-12-03): the reference's GGUF reader (shards) and ggml's dequantization,
+# and the experts' formats on the card against them.
+add_executable(eklow-moe-qwen4-test tools/moe_qwen4_test/main.cpp)
+target_link_libraries(eklow-moe-qwen4-test PRIVATE eklow_qwen4 eklow_model eklow_cpu)
+eklow_sycl(eklow-moe-qwen4-test)
+
+# Qwen 4 35B-A3B's serving engine (Q2, DECISIONS 2026-12-03) and its driver over Q0's prompts.
+add_library(eklow_qwen4_engine STATIC src/engine/engine_qwen4.cpp src/engine/extras_qwen4.cpp src/engine/qsa_extras.cpp)
+target_link_libraries(eklow_qwen4_engine PUBLIC eklow_qwen4 eklow_model eklow_cpu)
+eklow_sycl(eklow_qwen4_engine)
+add_executable(eklow-engine-run-qwen4 tools/engine_run_qwen4/main.cpp)
+target_link_libraries(eklow-engine-run-qwen4 PRIVATE eklow_qwen4_engine)
+eklow_sycl(eklow-engine-run-qwen4)
+
+# The 4090's decode picks through an LRU cache of QSA's pages: misses a step.
+add_executable(eklow-qsa-replay tools/qsa_replay/main.cpp)
+target_link_libraries(eklow-qsa-replay PRIVATE eklow_host)

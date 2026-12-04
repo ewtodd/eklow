@@ -1,0 +1,211 @@
+// The serving forward pass of Qwen 4 35B-A3B (llama.cpp's qwen4exp, DECISIONS 2026-12-03) on the A770M from unsloth's UD-Q4_K_M as it
+// is (a split GGUF, model::GgufSet): the model's computation is model/qwen4.hpp's reference forward, with the serving kernels. Per
+// layer, over four residual streams (hyper-connections):
+//   [layer 1: the n-gram embedding's rows added to the streams]
+//   cur, inject = hc_mix(x);  block = Gated DeltaNet(cur) or QSA attention(cur);  x += block * 2 sigmoid(inject)   (per stream)
+//   cur, inject = hc_mix(x);  ffn = MoE(cur) + shared expert;                      x += ffn * 2 sigmoid(inject)
+// and at the end logits = output(hc_mix_head(x)).
+//
+// What is this file's (the Qwen3.6 engine's, from 9548266^, on today's main): the dense matrices on the matrix units in their
+// formats (Q8_0 as Q8_0I, int8 activations up to 32 rows, fp16 above), the Gated DeltaNet layers through gdn::step (a recurrent
+// state a slot), the attention layers' projections, norms and rope (qwenk::attn_heads), the experts through moe::ffn (the hot ones on
+// the card, placed by a routing profile), the cold ones on the CPU (cpu::experts_ffn_pairs), the shared expert, the router and the
+// head. What is not: hyper-connections (hc_mix, hc_combine, the head's mix), the n-gram embedding (ple) and the QSA attention (the
+// indexer, the selection, the K/V in host memory with a card cache, the sparse attention), which another worker writes as kernels
+// (branch qwen4/kernels, src/kernels/hc.*, qsa.*, ple.*): they come in through `Extras`, whose default fails loudly.
+//
+// A step is a list of chunks, one per sequence slot (a prefill chunk or decode tokens); each slot's positions continue where its
+// previous step left off. Logits come back for the last `logits_rows` tokens of each chunk.
+//
+// Checks against llama.cpp's dumps (tools/engine_run_qwen4): a `Teacher` replaces what a stage computed by the dump's tensor
+// (hc_mixed-L, hc_inject-L, hc_combine-L, attn_output-L and l_last-L, with "#1" after the name for the FFN's of a layer, as
+// the oracle numbers the repeats), so that every module can be checked on llama.cpp's own inputs, with or without the Extras.
+#pragma once
+
+#include <sycl/sycl.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "cpu/expert.hpp"
+#include "kernels/gdn.hpp"
+#include "kernels/moe.hpp"
+#include "kernels/xmx.hpp"
+#include "model/dump.hpp"
+#include "model/qwen4.hpp"
+#include "rt/copy_engine.hpp"
+
+namespace eklow::engine::qwen4 {
+
+struct Config {
+  int n_slots = 2;
+  int64_t max_ctx = 262144;  // positions a slot may hold (the K/V pool is the Extras')
+  int64_t max_batch = 2048;  // tokens per step
+  int64_t max_chunk = 2048;  // tokens per chunk
+  int64_t max_logits = 64;   // logits rows per step
+  // The routing profile (JSON {"decode": [layer][expert] counts}); empty: every layer's first experts by id, evenly, as many as
+  // fit. Experts_per_layer >= 0 (without a profile) puts that many of each layer on the card (-1: as many as fit).
+  std::string expert_profile;
+  int64_t experts_per_layer = -1;
+  uint64_t card_margin_bytes = uint64_t(1) << 30;  // free card memory left after the experts
+  uint64_t card_reserve_bytes = 0;                 // and what is loaded after the engine (the Extras' K/V cache, side models)
+  int cpu_threads = 8;                             // the cold experts' pool, the calling thread included
+  int max_pending = 16;                            // DeltaNet tokens a slot may leave pending (verify blocks)
+};
+
+struct Chunk {
+  int slot;
+  int64_t start_pos;  // position of tokens[0]
+  std::vector<int32_t> tokens;
+  int64_t logits_rows = 1;
+};
+
+// A step's rows, chunk after chunk, for the Extras.
+struct Rows {
+  int64_t n = 0;
+  std::vector<int32_t> token, slot;  // per row, host
+  std::vector<int64_t> pos;          // per row: position in its slot's sequence
+  struct Span {
+    int slot;
+    int64_t row0, n, start_pos;
+  };
+  std::vector<Span> chunks;
+  const int32_t* slot_dev = nullptr;  // the same on the card (pos as int32)
+  const int32_t* pos_dev = nullptr;
+};
+
+// What Qwen 4 adds to Qwen3.6's family. Every method only enqueues on the in-order queue the engine runs on.
+class Extras {
+ public:
+  virtual ~Extras() = default;
+  // Layer `layer`'s n-gram embedding added to the streams x [n][hc][n_embd] (llama.cpp's build_ple), for the layers the GGUF lists
+  // (ple.layers). The Extras read the token history (Rows::token, and the slot's earlier tokens for the hash and the convolution).
+  virtual void ple(sycl::queue& q, int layer, const Rows& rows, float* x) = 0;
+  // The hyper-connection mixer of layer `layer`'s attention (ffn false) or FFN (true): cur [n][n_embd] = mean over streams of
+  // rmsnorm(x_s) sigmoid(gate_s), inject [n][hc] (llama.cpp's hc_mixed-L, hc_inject-L).
+  virtual void hc_mix(sycl::queue& q, int layer, bool ffn, const float* x, int64_t n, float* cur, float* inject) = 0;
+  // x[t][s][:] += block[t][:] * 2 sigmoid(inject[t][s]).
+  virtual void hc_combine(sycl::queue& q, const float* block, const float* inject, int64_t n, float* x) = 0;
+  // The output's mix (llama.cpp's result_norm): cur [n][n_embd] from the streams of the n rows given.
+  virtual void hc_head(sycl::queue& q, const float* x, int64_t n, float* cur) = 0;
+  // A QSA attention layer's whole attention from the raw projections (QSA owns the heads: its prep norms and rotates q and k): qkv [n][9216] =
+  // per row [q | gate] x 16 heads (8192), k (512), v (512) as the stacked attn_q|attn_k|attn_v matmul wrote them, and the layer's input `cur`
+  // [n][n_embd] (the indexer's projections). Stores the K/V of the rows' positions (the slots' pools) and writes att [n][16][256]: the
+  // attention over the picked cells times sigmoid(gate), ready for the output projection.
+  virtual void attention(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* qkv, float* att) = 0;
+  // A slot's sequence ended (or restarts at position 0): its K/V and histories go.
+  virtual void release(int slot) { (void)slot; }
+};
+
+// The Extras of an engine whose kernels are not wired: every call throws, naming the missing piece.
+std::unique_ptr<Extras> missing_extras();
+
+// Replaces a stage's result by llama.cpp's: returns true and fills `data` ([n][width] fp32, ggml order of the dump) to take it.
+using Teacher = std::function<bool(const std::string& name, std::vector<float>& data)>;
+
+class Engine {
+ public:
+  // The weights go to the card (cold experts stay in the GGUF's mapping, which must outlive the engine). `extras`: null for
+  // the missing ones.
+  Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, std::unique_ptr<Extras> extras = nullptr);
+  ~Engine();
+  Engine(const Engine&) = delete;
+  Engine& operator=(const Engine&) = delete;
+
+  // Logits for each chunk's last logits_rows tokens, chunk after chunk, [row][n_vocab]. `dump` receives llama.cpp's tensor names
+  // over the step's rows (a step of one chunk); `teacher` replaces stage results (see above).
+  std::vector<float> step(const std::vector<Chunk>& chunks, const model::DumpSink* dump = nullptr, const Teacher* teacher = nullptr);
+
+  // Test only: a fresh slot continues at `pos` as if that many positions were present (the DeltaNet state stays zero, the Extras' K/V empty).
+  void skip(int slot, int64_t pos) { length_[size_t(slot)] = pos; }
+  // Forgets a slot's sequence.
+  void release(int slot);
+  int64_t length(int slot) const { return length_[size_t(slot)]; }
+
+  const model::Qwen4Config& model() const { return cfg_; }
+  const Config& config() const { return c_; }
+  uint64_t weight_bytes() const { return weight_bytes_; }
+  uint64_t host_expert_bytes() const { return host_expert_bytes_; }
+  int64_t cold_experts() const { return n_cold_; }
+  int64_t hot_experts() const { return n_hot_; }
+  uint64_t free_at_placement() const { return free_at_placement_; }
+  void set_profile(std::map<std::string, double>* p) { profile_ = p; }
+  void drain() { q_.wait(); }
+  Extras& extras() { return *extras_; }
+
+ private:
+  struct Layer {
+    bool recurrent = false;
+    int gdn_index = -1;
+    // Gated DeltaNet
+    xmx::Weight qkvz;                   // attn_qkv_gate: qkv (8192) then z (4096) rows
+    const float* ba = nullptr;          // ssm_beta_alpha [64][n_embd] fp32: beta (32) then alpha (32)
+    xmx::Weight ssm_out;
+    gdn::Weights gdn_w{};
+    // attention
+    xmx::Weight qkv;                    // attn_q | attn_k | attn_v stacked
+    xmx::Weight o;
+    const float *q_norm = nullptr, *k_norm = nullptr;
+    // MoE
+    const float* router = nullptr;      // [n_expert][n_embd] fp32
+    xmx::Weight shexp_gu, shexp_dn;     // the shared expert: gate | up interleaved, down
+    const float* shexp_gate = nullptr;  // [n_embd] fp32
+    moe::Layer experts;                 // the hot experts on the card
+    std::vector<int32_t> cold_slot;     // per expert: its index in cold_ref, or -1
+    std::vector<cpu::ExpertRef> cold_ref;
+  };
+
+  float* dev(int64_t n);
+  void place_experts(const model::Qwen4Model& m);
+  static cpu::QType cpu_type(gguf::Type t);
+  // The step's cold pairs on the host (their routing and inputs in hids_, hw_, hx_ once `packed` is done), then their weighted rows
+  // added to f_.
+  void cold(const Layer& L, int64_t T, sycl::event packed);
+
+  sycl::queue& q_;
+  Config c_;
+  model::Qwen4Config cfg_;
+  const model::Qwen4Model& m_;
+  std::unique_ptr<Extras> extras_;
+  std::vector<void*> owned_;
+  uint64_t weight_bytes_ = 0, host_expert_bytes_ = 0, free_at_placement_ = 0;
+  int64_t n_cold_ = 0, n_hot_ = 0;
+  std::vector<Layer> layers_;
+  std::vector<int64_t> length_;
+
+  // The head and the embedding.
+  xmx::Weight head_w_;
+  const gguf::Tensor* embd_ = nullptr;
+  float* emb_host_ = nullptr;  // the step's embedding rows, dequantized, in pinned memory
+  int32_t* up_host_ = nullptr;
+  float* inv_freq_ = nullptr;  // the rope's, [n_rot / 2]
+  int rope_sections_[4] = {};
+
+  // The DeltaNet state.
+  gdn::Cache gcache_;
+  gdn::Scratch gscratch_;
+  std::vector<gdn::SlotBook> gbook_;
+
+  // The cold path (pinned host memory the card writes the routing and inputs to, and the cold rows come back through).
+  int32_t* hids_ = nullptr;
+  float *hw_ = nullptr, *hx_ = nullptr, *hrows_ = nullptr;
+  std::vector<float> cold_y_;
+  std::unique_ptr<cpu::Pool> pool_;
+
+  // Workspace, sized for max_batch tokens.
+  float *x_ = nullptr, *cur_ = nullptr, *inj_ = nullptr, *o_ = nullptr, *f_ = nullptr, *fm_ = nullptr, *sh_ = nullptr, *sg_ = nullptr;
+  float *qkvz_ = nullptr, *ba_ = nullptr, *qkv_ = nullptr, *Q_ = nullptr, *K_ = nullptr, *V_ = nullptr, *G_ = nullptr, *att_ = nullptr;
+  float *lg_ = nullptr, *wts_ = nullptr, *rows_ = nullptr, *logits_ = nullptr, *e0_ = nullptr, *zbuf_ = nullptr;
+  int32_t *ids_ = nullptr, *tok_ = nullptr, *slot_ = nullptr, *pos_ = nullptr, *pos3_ = nullptr, *lrows_ = nullptr;
+  xmx::Activations act_, act_ssm_, act_sh_, act_head_;
+  float* sh_gu_ = nullptr;
+  moe::Scratch* moe_scratch_ = nullptr;
+  std::map<std::string, double>* profile_ = nullptr;
+};
+
+}  // namespace eklow::engine::qwen4
