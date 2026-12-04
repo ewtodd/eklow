@@ -380,6 +380,10 @@ add_executable(eklow-engine-run-qwen4 tools/engine_run_qwen4/main.cpp)
 target_link_libraries(eklow-engine-run-qwen4 PRIVATE eklow_qwen4_engine)
 eklow_sycl(eklow-engine-run-qwen4)
 
+add_executable(eklow-engine-run-qwen4-image tools/engine_run_qwen4_image/main.cpp)
+target_link_libraries(eklow-engine-run-qwen4-image PRIVATE eklow_qwen4_engine)
+eklow_sycl(eklow-engine-run-qwen4-image)
+
 # The 4090's decode picks through an LRU cache of QSA's pages: misses a step.
 add_executable(eklow-qsa-replay tools/qsa_replay/main.cpp)
 target_link_libraries(eklow-qsa-replay PRIVATE eklow_host)
