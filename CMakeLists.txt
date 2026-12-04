@@ -323,3 +323,16 @@ target_link_libraries(eklow_cpu PUBLIC Threads::Threads)
 add_executable(eklow-cpu-expert-test tools/cpu_expert_test/main.cpp)
 target_compile_options(eklow-cpu-expert-test PRIVATE -O2 -mavx2 -mfma -mf16c)
 target_link_libraries(eklow-cpu-expert-test PRIVATE eklow_cpu eklow_host)
+
+# Qwen 4 35B-A3B's new kernels (hyper-connections, QSA, the n-gram embedding), each with a test against a CPU reference.
+# qwen4.cpp is the host reference (its GGUF set and ggml dequantization); the tests read the real file's tensors through it.
+add_library(eklow_qwen4 STATIC
+  src/kernels/hc.cpp
+  src/model/qwen4.cpp
+)
+target_link_libraries(eklow_qwen4 PUBLIC eklow_model)
+eklow_sycl(eklow_qwen4)
+
+add_executable(eklow-hc-test tools/qwen4_test/hc_test.cpp)
+target_link_libraries(eklow-hc-test PRIVATE eklow_qwen4)
+eklow_sycl(eklow-hc-test)
