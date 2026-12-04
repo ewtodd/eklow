@@ -1,4 +1,5 @@
 #include "engine/extras_qwen4.hpp"
+#include "rt/device.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -79,6 +80,7 @@ KernelExtras::KernelExtras(sycl::queue& q, const model::Qwen4Model& m, int n_slo
     mtp_ = true;
     n_trunk_ = c.n_layer;
   }
+  rt::log_free(q.get_device(), "the QSA extras and the MTP block's mixers");
   for (int l = 0; l < c.n_layer; ++l) {
     const std::string b = "blk." + std::to_string(l) + ".";
     attn_.push_back(hc::make_mixer(q, need(m, b + "hc_attn_down_inject.weight").data, need(m, b + "hc_attn_up.weight").data,
@@ -88,7 +90,9 @@ KernelExtras::KernelExtras(sycl::queue& q, const model::Qwen4Model& m, int n_slo
   }
   head_ = hc::make_mixer(q, need(m, "output_hc_down.weight").data, need(m, "output_hc_up.weight").data,
                          reinterpret_cast<const float*>(need(m, "output_hc_norm.weight").data), true);
+  rt::log_free(q.get_device(), "the 80 trunk hyper-connection mixers and the head's");
   hcs_ = hc::alloc_scratch(q, max_rows, true);
+  rt::log_free(q.get_device(), "the hyper-connection prefill scratch");
   for (int l = 0; l < c.n_layer; ++l)
     if (c.is_ple[size_t(l)]) {
       if (ple_layer_ >= 0) throw std::runtime_error("qwen4 extras: more than one layer with the n-gram embedding");
@@ -119,6 +123,7 @@ KernelExtras::KernelExtras(sycl::queue& q, const model::Qwen4Model& m, int n_slo
     emb_dev_ = sycl::malloc_device<float>(size_t(max_rows) * ple::kInDim, q);
     if (!emb_host_ || !emb_dev_) throw std::runtime_error("qwen4 extras: out of memory for the n-gram rows");
   }
+  rt::log_free(q.get_device(), "the n-gram embedding's weights, state and scratch");
   q.wait();
 }
 

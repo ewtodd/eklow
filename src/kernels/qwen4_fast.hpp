@@ -19,6 +19,12 @@ void route(sycl::queue& q, const float* logits, int64_t n_tok, int64_t n_expert,
 sycl::event route_pack(sycl::queue& q, const float* logits, int64_t n_tok, int64_t n_expert, int64_t n_used, int32_t* ids, float* weights, const float* x,
                        int64_t n_embd, int32_t* hids, float* hw, float* hx);
 
+// The router matmul, the routing and the cold path's host copies in ONE launch (qwen4/opt-decode): a work-group a logit (fp32 weight row [n_expert][k] against up to 16
+// token rows x [n_tok][k]), a counter in device memory (zeroed once, left zero) that the last group to finish reads to route every token, and copy groups as route_pack's.
+// `logits` [n_tok][n_expert] are kept. Returns the event the host waits on.
+sycl::event router_pack(sycl::queue& q, const float* w, const float* x, int64_t n_tok, int64_t n_expert, int64_t k, int64_t n_used, float* logits, int32_t* ids,
+                        float* weights, int32_t* hids, float* hw, float* hx, int32_t* counter);
+
 // x[t][s][:] = e[t][:] for the hc streams s < n_stream (the embedding, repeated into the residual streams).
 void replicate_streams(sycl::queue& q, const float* e, int64_t n_tok, int64_t n_embd, int64_t n_stream, float* x);
 

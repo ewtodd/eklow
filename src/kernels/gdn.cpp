@@ -97,7 +97,7 @@ Scratch alloc_scratch(sycl::queue& q, int64_t max_rows) {
   const int64_t per = kChannels + 64 + kInner;
   auto* p = sycl::malloc_device<float>(size_t(max_rows * per), q);
   if (!p) throw std::runtime_error("gdn::alloc_scratch: out of device memory");
-  return Scratch{p, p + max_rows * kChannels, p + max_rows * (kChannels + 64)};
+  return Scratch{max_rows, p, p + max_rows * kChannels, p + max_rows * (kChannels + 64)};
 }
 
 void free_scratch(sycl::queue& q, Scratch& s) {

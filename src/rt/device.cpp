@@ -25,6 +25,12 @@ std::optional<uint64_t> free_memory(const sycl::device& d) {
   return uint64_t(d.get_info<sycl::ext::intel::info::device::free_memory>());
 }
 
+void log_free(const sycl::device& d, const char* what) {
+  static const bool on = std::getenv("EKLOW_PLACEMENT_LOG") != nullptr;
+  if (!on) return;
+  if (const auto f = free_memory(d)) std::fprintf(stderr, "census: %.0f MB free after %s\n", double(*f) / 1e6, what);
+}
+
 sycl::device pick_device() {
   std::vector<sycl::device> gpus;
   for (auto& d : sycl::device::get_devices(sycl::info::device_type::gpu))

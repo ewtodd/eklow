@@ -123,6 +123,7 @@ struct Weights {
 // with each slot's accepted pending tokens in front of its own (prepare copies their saved inputs there), so that the scan walks
 // one run of rows: slot s's token j is row tok0 + shift + j, preceded by its `accept` replayed ones. Plan::n_rows rows are needed.
 struct Scratch {
+  int64_t max_rows = 0;  // the rows allocated
   float* in = nullptr;  // [n_rows][8192]: q | k | v after conv, silu, l2 norm (q scaled)
   float* gb = nullptr;  // [n_rows][64]: exp(g) | beta
   float* o = nullptr;   // [n_rows][4096]: the scan's output

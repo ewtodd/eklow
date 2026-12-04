@@ -6361,3 +6361,94 @@ The options' A/B (all five on against off, 4 rounds x 31 steps): 37.06 -> 36.22 
 **Margin with an image.** Production's shape with the 384 MiB default: 419 MB free after the experts; through serve_test, a 1,344 x 1,008 image (1,003 rows) and 10k-token tool prompts the
 lowest free memory was 332 MB (87 MB used after placement; the 2,048-row chunk is where it fell): the vision tower's buffers fit. Decode through the server on house-shaped
 requests: 35.9, 35.9 and 39.6 tok/s (1.82-1.97 tokens a verify).
+
+## 2026-12-04 — Qwen 4 decode, round 4: the router in one kernel, the draft's head over a prefix, the step itemized
+
+**The router in one launch** (`qwen4::router_pack`, `Opt::router_fused`): a work-group a logit (the fp32 row against up to 16 tokens' inputs), a device counter that the last group to
+finish reads to route every token (release/acquire fences, atomic loads of the logits) and copy groups for the cold path's host rows: the matmul, the routing and the pack are
+one launch instead of two. Interleaved A/B, 12k, 5 rounds x 31 steps: 36.85 -> 36.91 ms (-0.2%), top-1 and KL unchanged. No gain, so it is **off by default** (the code stays, switchable;
+it also touches the cold path's plumbing, which the QSA worker now owns). The launch it saves is hidden: the router's time is the weight read plus the dependent chain, not the launch.
+
+**The draft's head over a prefix of the vocabulary** (`EKLOW_MTP_VOCAB`; `eklow-engine-mtp-qwen4 accept`, k = 1, four prompts, 200 tokens, twice each, the card shared):
+
+| head over | tokens a verify | ms a step | tok/s |
+|---|---|---|---|
+| all 248k ids | 1.922 / 1.951 | 52.2 / 50.5 | 36.9 / 38.6 |
+| first 65,536 | 1.871 / 1.884 | 49.2 / 49.3 | 38.0 / 38.2 |
+| first 32,768 | 1.862 / 1.850 | 51.6 / 49.2 | 36.1 / 37.6 |
+
+Acceptance drops by 0.05-0.10 tokens a verify, over the 0.02 allowed, and the faster steps give it back: tok/s is the same. Off.
+
+**The step itemized** (`--profile`, the card waits at each mark, 12k, 1 row; ms a step, the profiled step 41.8 against 37 unprofiled): hc mixes 4.9, hot experts 7.4, cold experts 9.1
+(the host's wait for the routing included), DeltaNet 6.8, QSA 5.5, attention qkv projection 1.3 and o projection 0.7, router 2.0, shared expert 0.7, the n-gram embedding 1.2 (0.3 at
+2 rows), the head 1.6 (the GEMV) + 0.1 (its mix) + 0.65 (the 1 MB logits copy to the host), the first 0.25 ms (rows, uploads, plan, embeddings). The "other" 4.6 ms is the head
+2.3, the n-gram embedding 1.2, the shared expert 0.7 and the o projection 0.7: no launch overhead left in it that I could cut without touching the weight-streaming kernels (the QSA worker's now).
+The logits copy is 0.65 ms a step: the sampler reads all 248k (penalties, grammar masks); a device-side top-k with the sampler's rules would need the penalties and the
+grammar's allowed set on the card.
+
+**The hyper-connection mixes** (4.6 ms a step at 1 row, 33 us a mix alone): not changed this round. A single kernel per mix would need a grid-wide barrier between the down and up products
+(the K = 8192 reduction), i.e. a persistent kernel spinning on a counter; it would save one launch and its gap (~4 us) a mix, ~0.4 ms a step, at the risk of a hang if the
+groups are not all resident. The router's result above (a saved launch, no step gain) is the evidence to expect the same here.
+
+## 2026-12-05 — Qwen 4 decode, round 5: the card's memory census, the vision tower off the card, the logits' trip
+
+**Census** (production's shape, the server's log under `EKLOW_PLACEMENT_LOG`; 16,225 MB on the card at the process start):
+
+| piece | MB | needed by |
+|---|---|---|
+| EmbeddingGemma 2: weights + activations for 8,192 tokens | 244 | its requests |
+| EmbeddingGemma 2's image projector (1,120-row images) | 310 | its image requests |
+| the reranker (Qwen3-Reranker 0.6B, pairs of 4,096 tokens, with the driver's) | 828 | its requests |
+| QSA (pooled keys 201, decode caches 275, prefill stage 102, per-row buffers 29, scores 16, indexer weights 28, partials 8) | 700 | decode: pooled keys, caches, indexer; prefill: the stage, per-row buffers |
+| the 80 trunk hyper-connection mixers + the head's (Q8_0, 5.5 MB a mix) | 454 | decode and prefill |
+| the MTP block's mixers | 17 | the draft |
+| the hyper-connection prefill scratch (2,048 rows: fp16 tiles, gate) | 105 | prefill only |
+| the n-gram embedding's weights, state, scratch | 223 | decode and prefill |
+| dense weights: LM head 540, the trunk's DeltaNet/attention projections, shared experts, routers, the MTP block | 2,885 | decode and prefill |
+| step workspace (max_batch 2,048: streams, activations, DeltaNet scratch, MoE scratch) | 437 | prefill sizes it; decode needs a few MB |
+| the vision tower (before this round) | 283 MiB | image requests only |
+| experts | the rest: 10,023 free at placement, 420 after | |
+
+Side models total 1,382 MB (the owner keeps them on the card). What each would free, for the record: the reranker 828 MB (~390 experts, ~1.8% of a step by 4.2% a GiB), EmbeddingGemma 554 MB (~260 experts).
+
+**The vision tower off the card** (`VisionQwen3VL::use_workspace`, `Engine::idle_workspace()`): the tower's weights already streamed from pinned host memory; its activations and two staging slots (301 MiB for images of
+up to 1,024 tokens) now live in the engine's idle step buffers (the buffers of 8 MiB and more, and the DeltaNet scratch; the scheduler is held while an image encodes, as it was), checked at startup
+(`fits`). 3.2 MiB stay on the card; placement sees 10,023 MB free instead of 9,559 (the QSA's and the mixers' changes included). With a 1,344 x 1,008 image (1,003 rows) and the serve tests the lowest free
+memory was 185 MB after 420 MB at placement (235 MB used, the tower's warm-up of the driver's scratch included): the 384 MiB margin holds. `serve_test_qwen4.py` all ok, the image answered.
+
+**The logits' trip to the host** (`eklow-decode-bench logits`): 1 row of 248,320 floats copies to a pageable vector in 197 us (pinned memory: 101), 2 rows in 279 us (191); the top-16 kernels take 55 us.
+Device-side candidates (top-64 and the sampler's rules on them, the full row on demand under grammars with few allowed tokens, penalties or a banned set) would save at most the copy and
+the sampler's 0.26 ms scan a row, 0.5-0.8 ms a step, and cost a top-64 kernel (about 4x the top-16's) and an exactness argument in three places (sampler, verify, grammar): parked, not
+implemented. Copying through pinned memory into the vector adds a copy that eats what it saves (~0.05 ms): not done.
+
+**Checks on this head:** Q0 short 52/64 KL 0.144, tools 54/55/56 of 64 with KL 0.184/0.190/0.124, decode KL 2.8e-2/3.2e-2/4.0e-2; hc-test, moe-test all ok; `mtp check` 71/74; `accept` k = 1 / 2 / 3: 1.89 / 2.45 / 2.65
+tokens a verify, 48.9 / 60.9 / 72.0 ms a step, 38.7 / 40.1 / 36.8 tok/s (the decode step is 32 ms now with opt-qsa's work in; k = 2 pays since the engine step is cheaper); Q3 all passed (both runs).
+
+## 2026-12-05 — Qwen 4 prefill rows: where hc and DeltaNet's time goes (kernel timestamps), and the small cuts
+
+One 4,096-row chunk of the 12k prompt (v1 adapter, the Level Zero tracer's stamps: each line is a kernel's time since the previous command; production's placement; `EKLOW_TRACE=1`, `tools/bench/qwen4-trace.sh long 1 --chunk 4096`),
+1,621 commands:
+
+| kernel | calls | us each | ms a chunk |
+|---|---|---|---|
+| fp16 GEMMs (Gemm16, 16x4 tiles: the projections) | 202 | 1,463 | 295 |
+| QSA attention (opt-qsa's) | 40 | 4,901 | 196 |
+| DeltaNet scan (`gdn::scan`, one thread a pair of columns walking the 4,096 tokens: 1.2 us a token) | 30 | 4,738 | 142 |
+| fp32 matmul for the router (N 256) and ba (N 64), `fast::matmul_f32` | 70 | 2,013 | 141 |
+| the cold path's pack of the input rows into pinned host memory (33 MB a layer over PCIe) | 40 | 3,017 | 121 |
+| hc: the two GEMMs (Gemm16, 8x4 tiles) | 140 | 579 | 81 |
+| hc: gate_mean / pack_x / combine / pack_lo | 80 each | 830 / 807 / 731 / 87 | 66 / 65 / 59 / 7 |
+| DeltaNet prepare / gated_norm | 30 | 790 / 760 | 24 / 23 |
+
+hc at prefill rows is already at the card's bandwidth: pack_x moves 368 MB in 1.1 ms (with the combine folded), gate_mean 300 MB in 0.83 ms, combine alone 302 MB in 0.70 ms (`eklow-decode-bench hc-prefill`, device
+timestamps; 430 GB/s). What is left in hc is traffic, not the GEMM shape or EU fusion: the streams are fp32 (32 KB a row) and the gate is written and read back in fp32 (2 x 134 MB a call); ideal ~1 ms a mix against 2.7
+now would need the up-GEMM's epilogue (sigmoid, product with the normed stream, mean over the four streams; the up matrix's columns interleaved stream-minor) in `xmx::Gemm16Kernel`, a change in a shared ESIMD kernel not made here.
+The router's fp32 matmul ran at 2 TFLOPS: its token loops unrolled (the accumulators were in private memory) take it to 1.11 ms (-62 ms a chunk). The scan is a tuned sequential recurrence (DECISIONS 2026-11): a faster prefill
+scan is the chunkwise (WY) form on matrix units, a rewrite not started. The 3 ms pack is the cold experts' CPU path at prefill, the layer-major worker's (cold sets to the card).
+
+**Changes** (all in step-level opts; decode paths (R <= 16) unchanged):
+- the combine folded into the mix's first kernel at prefill rows (`hc_prefill_fuse`; the second stream buffer is the MTP draft's idle `mh_`, or its own `xalt_` without the draft): 80 combines (59 ms) become 2, pack_x +29 ms: -29 ms a chunk;
+- `fast::matmul_f32` 16 tokens a work-group and the token loops unrolled: -62 ms a chunk;
+- `hc::combine` as a flat nd_range (704 us at 4,096 rows; same time as before: it was at bandwidth).
+About 90 ms of a ~4.5 s chunk (2%); 0.27 s of the 12k prompt. Checks: Q0 short 50/64 KL 0.147, tools 57/57/55 KL 0.102/0.157/0.176 (the prefill's KL moves by +-0.04 between runs of the same code through the CPU experts' order; decode KL 3.8e-2/4.1e-2/3.8e-2 as before),
+hc-test, moe-test, Q3 (all modes, the pool) pass. Through the server with --batch 4096 --chunk 4096 a cold 12k prompt took 45 s (270 tok/s) with the card and CPU shared with other jobs: not a speed number.

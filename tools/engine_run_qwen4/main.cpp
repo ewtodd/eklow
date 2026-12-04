@@ -658,9 +658,11 @@ int main(int argc, char** argv) {
         engine::qwen4::Engine::Opt on = eng.opt(), off = on;
         for (const std::string& n : split_csv(ab_opts)) {
           if (n == "hc_fuse") on.hc_fuse = true, off.hc_fuse = false;
+          else if (n == "hc_prefill_fuse") on.hc_prefill_fuse = true, off.hc_prefill_fuse = false;
           else if (n == "shared_early") on.shared_early = true, off.shared_early = false;
           else if (n == "q8_threads") on.q8_threads = true, off.q8_threads = false;
           else if (n == "route_pack") on.route_pack = true, off.route_pack = false;
+          else if (n == "router_fused") on.router_fused = true, off.router_fused = false;
           else if (n == "up4") on.up4 = true, off.up4 = false;
           else throw std::runtime_error("--ab: unknown option " + n);
         }
@@ -672,7 +674,7 @@ int main(int argc, char** argv) {
           for (int side = 0; side < 2; ++side) {
             eng.restore(0, snap);
             eng.set_opt(side ? on : off);
-            run_gen(1);
+            run_gen(gen_chunk);  // --gen-chunk R: rows a step (2: a verify block's shape)
             auto& dst = side ? mb : ma;
             dst.insert(dst.end(), ms.begin(), ms.end());
             (side ? ag_b : ag_a) = agree, (side ? kl_b : kl_a) = klsum / double(std::max<int64_t>(done, 1));

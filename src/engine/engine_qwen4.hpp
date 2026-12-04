@@ -266,9 +266,11 @@ class Engine {
   // Decode optimizations (qwen4/opt-decode), each switchable for interleaved A/B runs (EKLOW_Q4_OPT="-name,+name" at construction, or set_opt).
   struct Opt {
     bool hc_fuse = true;       // the combine folded into the next hyper-connection mix (steps of up to 16 rows)
+    bool hc_prefill_fuse = true;  // the same at prefill rows (needs the MTP buffers)
     bool shared_early = true;  // the shared expert queued before the host waits for the cold experts' rows
     bool q8_threads = true;    // one-row Q8_0 GEMVs with 16,384 threads, not 4,096 (xmx::g_q8_threads1; process-wide)
     bool route_pack = true;    // the routing and the cold path's host copies in one launch
+    bool router_fused = false;  // (off: no gain measured, 36.85 against 36.91 ms) the router's matmul, top-k and the cold path's host copies in one launch (counter in rcount_)
     bool up4 = true;           // the hyper-connection mix's second kernel with a sub-group a stream (hc::g_up4; process-wide)
   };
   const Opt& opt() const { return opt_; }
@@ -278,6 +280,9 @@ class Engine {
     hc::g_up4 = o.up4;
   }
   void drain() { q_.wait(); }
+  // The step buffers (device memory, >= 8 MiB each, largest first): idle while no step runs (the scheduler held), for another user of the card to work in, as
+  // the vision tower does (VisionQwen3VL::use_workspace). Valid for the engine's life.
+  std::vector<std::pair<void*, size_t>> idle_workspace() const;
   Extras& extras() { return *extras_; }
 
  private:
@@ -315,6 +320,7 @@ class Engine {
   const model::Qwen4Model& m_;
   std::unique_ptr<Extras> extras_;
   std::vector<void*> owned_;
+  std::vector<std::pair<void*, size_t>> idle_regions_;
   uint64_t weight_bytes_ = 0, host_expert_bytes_ = 0, free_at_placement_ = 0;
   int64_t n_cold_ = 0, n_hot_ = 0;
   std::vector<Layer> layers_;
@@ -374,6 +380,7 @@ class Engine {
   sycl::event card_done_;
   int cold_layers_ = 0, cold_cpu_last_ = 0;
   double cold_card_late_ms_ = 0;
+  int32_t* rcount_ = nullptr;  // the fused router's counter
   float* xalt_ = nullptr;  // the second residual buffer of the fused mixes (kFuseRows rows)
   static constexpr int64_t kFuseRows = 16;
   float *x_ = nullptr, *cur_ = nullptr, *inj_ = nullptr, *o_ = nullptr, *f_ = nullptr, *fm_ = nullptr, *sh_ = nullptr, *sg_ = nullptr;
