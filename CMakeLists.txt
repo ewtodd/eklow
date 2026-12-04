@@ -64,6 +64,7 @@ target_link_libraries(eklow_text PUBLIC eklow_host)
 add_library(eklow_image STATIC
   src/image/gemma4_image.cpp
   src/image/inkling_image.cpp
+  src/image/qwen3vl_image.cpp
   src/image/stb_image.cpp
 )
 target_include_directories(eklow_image PUBLIC src third_party)
@@ -108,6 +109,8 @@ add_library(eklow_model STATIC
   src/model/vision_gemma4v.cpp
   src/model/vision_gemma4v_fast.cpp
   src/model/vision_inkling2v.cpp
+  src/model/vision_qwen3vl.cpp
+  src/model/vision_qwen3vl_fast.cpp
   src/kernels/vision_attn.cpp
   src/model/gemma4.cpp
   src/model/inkling2.cpp
@@ -127,6 +130,10 @@ eklow_sycl(eklow-embed)
 add_executable(eklow-vision tools/vision/main.cpp)
 target_link_libraries(eklow-vision PRIVATE eklow_model)
 eklow_sycl(eklow-vision)
+
+add_executable(eklow-vision-qwen tools/vision/qwen_main.cpp)
+target_link_libraries(eklow-vision-qwen PRIVATE eklow_model)
+eklow_sycl(eklow-vision-qwen)
 
 add_executable(eklow-attn-test tools/attn_test/main.cpp tools/attn_test/inkling.cpp)
 target_link_libraries(eklow-attn-test PRIVATE eklow_model)
@@ -415,3 +422,6 @@ eklow_sycl(eklow-engine-run-qwen4-image)
 # The 4090's decode picks through an LRU cache of QSA's pages: misses a step.
 add_executable(eklow-qsa-replay tools/qsa_replay/main.cpp)
 target_link_libraries(eklow-qsa-replay PRIVATE eklow_host)
+# Qwen 4 35B-A3B's image rows and M-RoPE positions (model/image_rows.hpp): constructed cases and llama.cpp's own (host code only).
+add_executable(eklow-qwen4-image-pos-test tools/qwen4_image_pos_test/main.cpp)
+target_include_directories(eklow-qwen4-image-pos-test PRIVATE src)

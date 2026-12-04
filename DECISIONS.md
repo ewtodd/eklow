@@ -5637,3 +5637,95 @@ vision branch's own build run in the same session (one: 15/16, KL 0.0496 and 14/
 snapshot after the prefill, rewind and the same greedy steps with the engine's own rope_delta: ids identical, logits bit for bit, 4 of 4. The Q3 checks run
 again on the merged build: all pass as above. Not covered: a snapshot or rollback with an image block in progress at a position that is not a multiple of 4
 (both prompts end on a block boundary, 280 and 204), so `ring_pos`'s restore and rollback paths are written but unexercised.
+## 2026-12-04 — Qwen 4 35B-A3B's vision (Q5): the Qwen3-VL tower back, checked against llama.cpp's mtmd; the engine's side as a patch
+
+Branch `qwen4/vision` (the tower) and `qwen4/vision-engine` (a patch on `qwen4/engine`'s tip `829de56`, also kept as
+`tools/vision/qwen4-engine-images.patch`).
+
+**The tower is Qwen3.6's.** unsloth's `mmproj-F16.gguf` (rev `85a51187`) is projector `qwen3vl_merger` with the same
+shapes as Ornith's (27 layers of 1,152, 16 heads of 72, FFN 4,304, 48 x 48 position table, merge 2, out 2,048, mean and
+std 0.5, no deepstack layers): `src/model/vision_qwen3vl{,_fast}.*`, `src/image/qwen3vl_image.*` and `eklow-vision-qwen`
+came back from `9548266^` byte for byte, only `CMakeLists.txt` and `tools/vision/prep_main.cpp` (its `qwen` mode) rewired.
+Nothing in them was adapted.
+
+**Ground truth.** The pinned oracle (llama.cpp `59b71652`, CUDA build) with `--mmproj mmproj-F16.gguf --image ...
+--encode-only`: mtmd's clip encoder runs on the CPU in the oracle (`use_gpu = false`), on the F16 projector; the 4090 was
+used only for the language model's logits below. Images: Inkling M5's synthetic set (60 x 44, 517 x 333, 640 x 640 shapes,
+800 x 480 gray invoice, 1,280 x 640, 240 x 488 JPEG, a 3,200 x 2,400 JPEG) and eight generated edge cases (1 x 1, 17 x 9,
+2,400 x 60, 20 x 3,000, grayscale, RGBA PNG, palette GIF, 1,600 x 1,200); no photographs.
+- **Preparation** (stb decode, mtmd's `dyn_size` resize with align 32 and the pixel limits, Pillow bicubic, normalize): the
+  token grid equals mtmd's on all 15 images at budgets 64 / 256 / 1,024 (1 x 1 -> 3 x 3 under the 8-token minimum, 2,400 x
+  60 -> 75 x 2, 20 x 3,000 -> 1 x 94, ...), and the rows below agree, so the pixels are the same.
+- **Rows** (relative L2 over all rows of an image / worst row, mean cosine >= 0.99999 throughout): fast path at 64 tokens
+  1.2e-3..4.2e-3; at 256 0.9e-3..5.5e-3 (worst row 3.2e-2); at 1,024 (the largest 972 rows, 800 rows, 400 rows) 1.7e-3..5.2e-3,
+  worst row 0.10 (cosine 0.9946, 1,280 x 640); reference path (fp32) at 64 tokens 0.7e-3..4.7e-3. The encoder is chaotic in
+  single rows (a pixel level moves them 0.5-1.0, Qwen3.6 entry of 2026-11-02), so the band is the one set then: mean cosine
+  >= 0.9993, total <= 4e-2. Time on fiona (fast, streamed weights): 96-100 ms at 12-64 rows, 130 ms at 240, 160 ms at 400, 300 at
+  800, 365 ms at 972.
+- **Card memory.** Now two modes. Own buffers (as before): 3.2 MiB at rest, reserve(64 / 256 / 1,024 / 2,048 tokens) holds
+  144 / 210 / 283 / 348 MiB (activations, the two 30.6 MiB weight slots, the rows). **In a workspace the engine owns**
+  (`VisionQwen3VL::use_workspace(regions, drain)`, as Inkling's tower, 2026-11-25): the activations, the two weight slots
+  and the rows go into idle device regions; the tower then holds 3.2 MiB (the patch kernel and small vectors), and rows
+  are bit for bit those of the own-buffer run (7 images at a 1,024 budget, same speed). It needs 151 / 220 / 301 / 378 MiB
+  of regions at 64 / 256 / 1,024 / 2,048 tokens (`workspace_bytes`, `fits`): the Qwen 4 engine at 2,048 rows a step has
+  larger buffers than that (`qkvz_` 100 MB, `qkv_` 75, `x_` 67, `att_` 33, ...; each buffer needs a region of its own, the largest
+  item is the 64 MB attention scratch). Not wired to the engine: the engine worker passes its idle buffers and a drain.
+
+**What llama.cpp does with an image** (mtmd.cpp and mtmd-helper.cpp at the oracle's revision; checked on `tokens.json` of
+three prompts): the media marker is `<|vision_start|>` (248053), the rows, `<|vision_end|>` (248054), no newlines; row i of an
+nx x ny image has rotary positions (t, y, x) = (p, p + i / nx, p + i % nx) (`mtmd_image_tokens_get_decoder_pos`), the image
+takes max(nx, ny) positions (`get_n_pos`), the text after continues at p + max(nx, ny). Qwen 4 sets `mrope_interleaved`,
+sections [11, 11, 10]: rotary pair ic of the 32 turns by component ic % 3 of the position. Its decode is causal. Two
+Qwen 4 specifics beyond Qwen3.6: (1) the n-gram embedding hashes an image row as token `qwen4exp.ple.image_token_id` =
+248056 (the image pad; the KV cell's `ext.tok` for an embedding input is `ple_embd_token`), so the caller's token ids for
+a span are the pad; (2) the QSA indexer ropes by the same M-RoPE positions: its query, and a pooled key at the position
+(t, y, x) of the block's first member (`new_pool_pos`), while block membership and visibility go by sequence order
+(`indexer_kpool_by_order = true`), as eklow's K/V cells do. llama-server renders an image part as the text marker
+(`<__media_RANDOM__>` per process, text parts joined with newlines but none around a marker; the chat oracle printed it for
+three requests) and mtmd expands it: the text worker's `<|vision_start|><|image_pad|><|vision_end|>` placeholder, expanded
+to the rows' pads, gives the same ids (`model::expand_image_pads`).
+
+**Interface for the engine** (`src/model/image_rows.hpp`, on `qwen4/vision`): `model::ImageRows {offset, n, rows (host fp32
+[n][2048]), nx, ny}`; `mrope_positions(start_pos, n, rope_delta, spans, out[3][n])` returns the rope_delta after the chunk
+(`rope_delta_after` without the positions); `expand_image_pads(ids, pad, grids, &spans)`; `check_image_spans`. A slot's
+`rope_delta` (sequence index minus rotary position) is the scheduler's, starting at 0; a prefix reuse cuts at an image's start
+and restores it. Tower side: `enc.encode_host(bytes, spec)` -> `{rows, grid_w, grid_h}` (or `encode`, rows on the card);
+the grid is known before encoding from `image::qwen3vl_size`. `eklow-qwen4-image-pos-test` checks the positions on
+constructed cases (chunks cut at spans carry rope_delta; decode continues at n - delta) and on the oracle's `tokens.json`
+(each image's sequence index, rotary start and grid equal llama.cpp's `pos`/`npos` for 1- and 2-image prompts).
+
+**The patch** (`qwen4/vision-engine`, two commits on `qwen4/engine`): `Chunk::images` and `Chunk::rope_delta`; the engine puts a
+span's rows in place of the embedding lookups and builds the rotary positions per chunk (`Rows::rpos`, `rpos_dev`, the
+engine's `pos3_`); `qsa::RPos` (`kernels/qsa.*`): q/k rope in `prep`, the indexer's query in `idx_scores`, and the pooled key's
+rope in `idx_pool`, whose ring now remembers the first member's position across chunks. With RPos equal to the sequence
+position everything is bit for bit the old path's (`eklow-qsa-mrope-test`: q 1.4e-7, pooled keys 1.2e-7, scores 1.7e-7 against a
+CPU reference with image positions over a 40-token prompt cut in 11 chunks, text RPos identical to null, image positions differ;
+`eklow-qsa-test --no-real` unchanged). A sequence that uses RPos once must use it every call (the engine always does).
+
+**The language model with an image in the prompt** (`eklow-engine-run-qwen4-image`: the oracle's prompt, its rows or
+eklow's, chunks cut at image boundaries; fiona, 4,560 of 10,240 experts on the CPU, QSA on, Q4_K_M as it is). llama.cpp's CPU
+and CUDA runs of the same prompt differ by the band below; the last 40 positions are compared (image and text after it):
+
+| prompt (rows) | llama.cpp CPU vs CUDA | eklow, oracle's rows vs CUDA | eklow, eklow's rows vs CUDA |
+|---|---|---|---|
+| one: shapes 16 x 16 (256), 280 tokens | 34/40, KL 0.175 | 35/40, 0.205 | 34/40, 0.203 |
+| two: 4 x 3 and 16 x 10 in a chat, 204 tokens | 32/40, KL 0.408 | 31/40, 0.466 | 35/40, 0.374 |
+
+Prompt two cut at its images (chunks of 19, 170 and 15 tokens, rope_delta 0 -> 8 -> 152 carried; positions 189-203 only, the last chunk's): 14/15 against CUDA, KL 0.345.
+
+(CPU vs CUDA for prompt two is the chaotic kind the 26B had, 2026-10-27; the text worker's replay is the check that
+matters.) The engine reads the pictures: for the invoice (800 x 480, 240 rows) the greedy answer to "What is the invoice
+number, the total and the due date?" is `Invoice number: 4721 / Total: 38.50 / Due date: December 3` with the oracle's rows
+and with eklow's; a 972-row JPEG in one 1,024-row chunk (989 tokens, 10.8 s the first time) is described correctly (an
+abstract gradient from warm upper-left to cool lower-right), 37/40 against llama.cpp's CPU run, KL 0.25. **Not a sharp check
+of the positions:** swapping row and column, or giving every image one row (nx = n), changes the logits within the same
+noise (KL 0.43-0.45 against 0.44, and the invoice is still read), so the positions rest on the equality of the rotary
+starts with llama.cpp's `npos` (above), the formulas from mtmd's source, and the kernel test; a shapes prompt shows the
+one-row grid worse (KL 0.35 against 0.155 and 36/40 to 33/40 top-1). A llama.cpp dump of Qcur/Kcur on an image prompt would
+settle it (the oracle's image path does not dump the language model's tensors; a rebuild of the oracle is a nix-build of
+llama.cpp).
+
+**Open.** (1) Wire the tower to the engine's buffers and the server (scheduler: rope_delta per slot, pad tokens in the
+history, prefix reuse cutting at an image's start, snapshots not inside an image, rows cached by hash). (2) The oracle's
+language-model dumps on an image prompt. (3) The chat template: the text worker's placeholder matches; a test of a request
+with images through `render_qwen4_request(allow_image)` against the chat oracle's prompt (marker replaced) is theirs.
