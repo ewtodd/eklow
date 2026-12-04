@@ -5313,7 +5313,7 @@ layers cannot be checked there: their state needs the earlier positions).
 
 **Free-running with llama.cpp's attention blocks** (`--teacher-attn`: hyper-connections, n-gram embedding, DeltaNet, experts, head all eklow's;
 only the 10 attention layers' o-projection outputs are Q0's, since the QSA kernel is not in this tree): `short`, all 75 positions, logits top-1 agrees
-at 62 of 75 with a mean KL 1.06e-1; llama.cpp's CPU against CUDA on the same prompt: 63 of 75, KL 1.19e-1. The per-layer drift of every tensor is the
+at 62-63 of 75 with a mean KL 1.00-1.06e-1 (it moves a little between runs: the CPU experts' threads sum in different orders); llama.cpp's CPU against CUDA on the same prompt: 63 of 75, KL 1.19e-1. The per-layer drift of every tensor is the
 same size as llama.cpp's CPU/CUDA drift (l_last median 7.9e-2 against 8.3e-2, hc_mixed 1.21e-1 against 1.22e-1, the same worst layer). The router's top-8 sets agree in 60.2% of the pairs there, llama.cpp's CPU against CUDA in 59.9%. The last 4
 positions: 4 of 4. The full free-running check (attention included) waits for QSA.
 
