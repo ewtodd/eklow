@@ -6053,3 +6053,10 @@ decode in groups of 1-3 rows through the page-by-page cache check). Q3 (`eklow-e
 tools chunks 128 / 256 / 512: top-1 58 / 56 / 55, KL 0.106 / 0.124 / 0.116, decode steps fed llama.cpp's tokens KL 0.034 / 0.040 / 0.048, picks overlap 1.0000; MTP `check` 71/74 (worst rel 0.14); MTP `accept` k = 1 / 2 / 3 on gsm8k-00 +
 house-01: 1.84 / 2.35 / 2.67 tokens a verify (machine under load: 54 / 67 / 76 ms a step). **Not run through the engine:** the windowed prefill (`EKLOW_QSA_STAGE_BLOCKS=2048` on the deep case; queued, the card was busy; only the kernel-level
 windowed-against-whole test ran), and the 2,000 tok/s / 50 tok/s server-level protocol.
+
+**Round 2 (same entry): host time, and the measurements finished so far.** `EKLOW_QSA_HOSTTIME=1` (`Qsa::attention`'s host time per layer call and the kernels it submitted, printed at exit, by row count;
+`eklow-engine-mtp-qwen4 rows`, ctx 8,000, machine under other workers' load): 1 row 114 us and 8.0 kernels a layer, 2 rows 150 us and 8.5, 3 rows 159 us and 8.8 (4-8 rows: 205-300 us, 16-26 kernels, the groups of 3), i.e.
+**1.1 ms a step at one row, 1.5 ms at a 2-row verify, over ten layers: ~14 us a launch, no readback, no wait.** QSA is not where ~32 ms of host time a step goes; fusing prep+pool, scores+select, resolve+gather
+would save at most ~0.3 ms a step. (The verify step times in that run, 51 / 63 / 77 ms for 1 / 2 / 3 rows against 52 plain, are under load and mostly experts.) Long case through the engine, final binary, whole 12k prompt:
+`attn` 1.84 s (5.23 s before), decode steps fed llama.cpp's tokens KL 0.0114, top-1 30/31. Base-build tools run, chunk 128: logits KL 0.149 (new 0.106), decode KL 0.0340 (new 0.0343): no shift.
+Still queued when this was written: deep (with and without `EKLOW_QSA_STAGE_BLOCKS=2048`), base tools 256 / 512. Not started: the indexer's scores on XMX, select over several work-groups, overlapping `stage_from_host`.
