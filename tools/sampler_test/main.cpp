@@ -5,7 +5,7 @@
 //   eklow-sampler-test V SEED "settings" DRAWS
 //   eklow-sampler-test --bench LOGITS.f32 V "settings" [ROWS]
 //
-// --bench: the time of sample() and distribution() a row over real logits (fp32 rows of V, as eklow-engine-run-inkling's
+// --bench: the time of sample() and distribution() a row over real logits (fp32 rows of V, as the engine's
 // logits.f32), and the candidates the chain keeps, mean over ROWS rows (64).
 #include <chrono>
 #include <cstdio>
