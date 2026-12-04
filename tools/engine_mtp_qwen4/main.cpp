@@ -120,8 +120,8 @@ int main(int argc, char** argv) {
     return 2;
   }
   const std::string cmd = argv[1];
-  std::string model_path, tokens_dir, profile, ids_arg, q0h;
-  int64_t pool = 120000, ctx = 4096, kmax = 3, maxnew = 512, reps = 20, chunk = 512;
+  std::string model_path, tokens_dir, profile, ids_arg, q0h, ks_arg = "3";
+  int64_t pool = 120000, ctx = 4096, maxnew = 512, reps = 20, chunk = 512;
   int cpu_threads = 8;
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
@@ -131,7 +131,7 @@ int main(int argc, char** argv) {
     else if (a == "--experts") profile = next();
     else if (a == "--pool") pool = std::atoll(next().c_str());
     else if (a == "--ids") ids_arg = next();
-    else if (a == "--k") kmax = std::atoll(next().c_str());
+    else if (a == "--ks") ks_arg = next();
     else if (a == "--max") maxnew = std::atoll(next().c_str());
     else if (a == "--ctx") ctx = std::atoll(next().c_str());
     else if (a == "--reps") reps = std::atoll(next().c_str());
@@ -208,68 +208,164 @@ int main(int argc, char** argv) {
       return 0;
     }
 
-    if (cmd == "accept" || cmd == "rows") {
+    if (cmd == "accept" || cmd == "rows" || cmd == "two") {
       std::vector<std::string> files;
       {
         std::stringstream ss(ids_arg);
         for (std::string s; std::getline(ss, s, ',');) files.push_back(s);
       }
       if (cmd == "accept") {
-        double tot_tok = 0, tot_steps = 0, tot_t = 0, tot_dt = 0, tot_tokens_plain = 0;
+        // per prompt: prefill all but the last chunk once, snapshot (with the draft's cells and carry), then per k: restore, the last chunk,
+        // the feed and greedy rounds of verify blocks (the anchor and k drafts) until `max` tokens or the end of the turn
+        std::vector<int64_t> ks;
+        {
+          std::stringstream ss(ks_arg);
+          for (std::string s; std::getline(ss, s, ',');) ks.push_back(std::atoll(s.c_str()));
+        }
+        struct Tot {
+          double tok = 0, steps = 0, dt = 0;
+        };
+        std::vector<Tot> tot(ks.size());
+        std::vector<std::vector<int32_t>> first_gen(ks.size());
         for (const auto& file : files) {
           const std::vector<int32_t> prompt = read_ids(file);
-          eng.release(0);
           const int64_t P = int64_t(prompt.size());
-          std::vector<float> lg;
+          eng.release(0);
+          const int64_t last0 = ((P - 1) / chunk) * chunk;  // the final chunk's first position
           const double ts = now();
-          for (int64_t p = 0; p < P; p += chunk) {
-            const int64_t n = std::min<int64_t>(chunk, P - p);
-            const bool last = p + n == P;
-            lg = eng.step({Chunk{0, p, std::vector<int32_t>(prompt.begin() + p, prompt.begin() + p + n), last ? 1 : 0}});
-            if (!last) eng.mtp_draft({{0, n, -1, 0}}, nullptr);
+          for (int64_t p = 0; p < last0; p += chunk) {
+            eng.step({Chunk{0, p, std::vector<int32_t>(prompt.begin() + p, prompt.begin() + p + chunk), 0}});
+            eng.mtp_draft({{0, chunk, -1, 0}}, nullptr);
           }
-          int32_t s = int32_t(argmax(lg.data(), V));
-          std::vector<int32_t> gen{s};
           const double tpre = now() - ts;
-          // the first feed: the final chunk's rows with the sampled token
-          const int64_t lastn = P - ((P - 1) / chunk) * chunk;
+          const auto snap = eng.snapshot(0);
+          std::printf("%s: prompt %lld (prefill %.1f s)\n", file.c_str(), (long long)P, tpre);
           auto pick = [](int, int, const int32_t*, const float*) { return 0; };
-          auto dr = eng.mtp_draft({{0, lastn, s, int(kmax)}}, pick)[0];
-          int64_t steps = 0;
-          const double tg = now();
-          bool done = false;
-          while (!done && int64_t(gen.size()) < maxnew) {
-            // verify block: the anchor (the last token, not yet run) and the drafts
-            Chunk vc{0, P + int64_t(gen.size()) - 1, {gen.back()}, 0};
-            vc.tokens.insert(vc.tokens.end(), dr.tokens.begin(), dr.tokens.end());
-            vc.logits_rows = int64_t(vc.tokens.size());
-            vc.verify = true;
-            const auto l = eng.step({vc});
-            ++steps;
-            int a = 1;  // the anchor's row is always kept
-            for (size_t i = 0; i < dr.tokens.size(); ++i) {
-              if (argmax(&l[i * size_t(V)], V) == dr.tokens[i]) ++a;
-              else break;
+          for (size_t ki = 0; ki < ks.size(); ++ki) {
+            const int64_t kmax_i = ks[ki];
+            eng.restore(0, snap);
+            const int64_t lastn = P - last0;
+            auto lg = eng.step({Chunk{0, last0, std::vector<int32_t>(prompt.begin() + last0, prompt.end()), 1}});
+            int32_t s = int32_t(argmax(lg.data(), V));
+            std::vector<int32_t> gen{s};
+            Engine::MtpDraft dr;
+            if (kmax_i > 0) dr = eng.mtp_draft({{0, lastn, s, int(kmax_i)}}, pick)[0];
+            else eng.mtp_draft({{0, lastn, s, 0}}, pick);
+            int64_t steps = 0;
+            const double tg = now();
+            bool done = false;
+            while (!done && int64_t(gen.size()) < maxnew) {
+              Chunk vc{0, P + int64_t(gen.size()) - 1, {gen.back()}, 0};
+              vc.tokens.insert(vc.tokens.end(), dr.tokens.begin(), dr.tokens.end());
+              vc.logits_rows = int64_t(vc.tokens.size());
+              vc.verify = true;
+              const auto l = eng.step({vc});
+              ++steps;
+              int a = 1;
+              for (size_t i = 0; i < dr.tokens.size(); ++i) {
+                if (argmax(&l[i * size_t(V)], V) == dr.tokens[i]) ++a;
+                else break;
+              }
+              const int32_t nxt = int32_t(argmax(&l[size_t(a - 1) * size_t(V)], V));
+              for (int i = 1; i < a; ++i) gen.push_back(vc.tokens[size_t(i)]);
+              gen.push_back(nxt);
+              eng.accept(0, a);
+              for (size_t i = gen.size() - size_t(a); i < gen.size(); ++i)
+                if (gen[i] == 248046 || gen[i] == 248044) done = true;
+              if (done) break;
+              if (kmax_i > 0) dr = eng.mtp_draft({{0, a, nxt, int(kmax_i)}}, pick)[0];
+              else eng.mtp_draft({{0, a, nxt, 0}}, pick);
             }
-            const int32_t nxt = int32_t(argmax(&l[size_t(a - 1) * size_t(V)], V));
-            for (int i = 1; i < a; ++i) gen.push_back(vc.tokens[size_t(i)]);
-            gen.push_back(nxt);
-            eng.accept(0, a);
-            for (size_t i = gen.size() - size_t(a); i < gen.size(); ++i)
-              if (gen[i] == 248046 || gen[i] == 248044) done = true;
-            if (done) break;
-            dr = eng.mtp_draft({{0, a, nxt, int(kmax)}}, pick)[0];
+            const double dt = now() - tg;
+            std::printf("  k=%lld: %lld tokens in %lld verify steps = %.2f a step, %.1f ms a step\n", (long long)kmax_i, (long long)gen.size() - 1, (long long)steps,
+                        double(gen.size() - 1) / double(std::max<int64_t>(steps, 1)), 1000.0 * dt / double(std::max<int64_t>(steps, 1)));
+            tot[ki].tok += double(gen.size() - 1), tot[ki].steps += double(steps), tot[ki].dt += dt;
+            if (first_gen[ki].empty()) first_gen[ki] = gen;
           }
-          const double dt = now() - tg;
-          std::printf("%s: prompt %lld, prefill %.1f s, %lld tokens in %lld verify steps = %.2f a step, %.1f ms a step, %.2f tok/s\n", file.c_str(), (long long)P, tpre,
-                      (long long)gen.size() - 1, (long long)steps, double(gen.size() - 1) / double(std::max<int64_t>(steps, 1)),
-                      1000.0 * dt / double(std::max<int64_t>(steps, 1)), double(gen.size() - 1) / dt);
-          tot_tok += double(gen.size() - 1), tot_steps += double(steps), tot_dt += dt;
+          eng.drop(snap);
         }
-        (void)tot_t;
-        (void)tot_tokens_plain;
-        std::printf("TOTAL: %.0f tokens in %.0f steps = %.3f tokens a verify (k=%lld), %.2f tok/s\n", tot_tok, tot_steps, tot_tok / std::max(tot_steps, 1.0), (long long)kmax,
-                    tot_tok / std::max(tot_dt, 1e-9));
+        for (size_t ki = 0; ki < ks.size(); ++ki)
+          std::printf("TOTAL k=%lld: %.0f tokens in %.0f steps = %.3f tokens a verify, %.1f ms a step, %.2f tok/s\n", (long long)ks[ki], tot[ki].tok, tot[ki].steps,
+                      tot[ki].tok / std::max(tot[ki].steps, 1.0), 1000.0 * tot[ki].dt / std::max(tot[ki].steps, 1.0), tot[ki].tok / std::max(tot[ki].dt, 1e-9));
+        return 0;
+      }
+      if (cmd == "two") {
+        // two slots at once: both prompts prefilled (each chunk fed), then rounds in which both slots' verify blocks are one step and both
+        // drafts one mtp_draft call; per slot the tokens a verify, and whether its output equals the slot's solo run (same engine, one slot)
+        const int K = int(std::atoll(ks_arg.c_str()));
+        auto run = [&](const std::vector<int>& slots, const std::vector<std::vector<int32_t>>& prompts) {
+          const size_t NS = slots.size();
+          std::vector<std::vector<int32_t>> gen(NS);
+          std::vector<Engine::MtpDraft> dr(NS);
+          std::vector<int64_t> P(NS), steps(NS, 0);
+          auto pick = [](int, int, const int32_t*, const float*) { return 0; };
+          for (size_t i = 0; i < NS; ++i) {
+            eng.release(slots[i]);
+            P[i] = int64_t(prompts[i].size());
+            std::vector<float> lg;
+            int64_t lastn = 0;
+            for (int64_t p = 0; p < P[i]; p += chunk) {
+              const int64_t n = std::min<int64_t>(chunk, P[i] - p);
+              const bool last = p + n == P[i];
+              lg = eng.step({Chunk{slots[i], p, std::vector<int32_t>(prompts[i].begin() + p, prompts[i].begin() + p + n), last ? 1 : 0}});
+              if (last) lastn = n;
+              else eng.mtp_draft({{slots[i], n, -1, 0}}, nullptr);
+            }
+            gen[i].push_back(int32_t(argmax(lg.data(), V)));
+            dr[i] = eng.mtp_draft({{slots[i], lastn, gen[i].back(), K}}, pick)[0];
+          }
+          std::vector<uint8_t> done(NS, 0);
+          for (;;) {
+            std::vector<Chunk> cs;
+            std::vector<size_t> who;
+            for (size_t i = 0; i < NS; ++i) {
+              if (done[i] || int64_t(gen[i].size()) >= maxnew) continue;
+              Chunk vc{slots[i], P[i] + int64_t(gen[i].size()) - 1, {gen[i].back()}, 0};
+              vc.tokens.insert(vc.tokens.end(), dr[i].tokens.begin(), dr[i].tokens.end());
+              vc.logits_rows = int64_t(vc.tokens.size());
+              vc.verify = true;
+              cs.push_back(vc), who.push_back(i);
+            }
+            if (cs.empty()) break;
+            const auto l = eng.step(cs);
+            std::vector<Engine::MtpFeed> feeds;
+            size_t row = 0;
+            for (size_t c = 0; c < cs.size(); ++c) {
+              const size_t i = who[c];
+              const auto& vc = cs[c];
+              int a = 1;
+              for (size_t j = 0; j < dr[i].tokens.size(); ++j) {
+                if (argmax(&l[(row + j) * size_t(V)], V) == dr[i].tokens[j]) ++a;
+                else break;
+              }
+              const int32_t nxt = int32_t(argmax(&l[(row + size_t(a) - 1) * size_t(V)], V));
+              row += vc.tokens.size();
+              for (int j = 1; j < a; ++j) gen[i].push_back(vc.tokens[size_t(j)]);
+              gen[i].push_back(nxt);
+              ++steps[i];
+              eng.accept(slots[i], a);
+              for (size_t j = gen[i].size() - size_t(a); j < gen[i].size(); ++j)
+                if (gen[i][j] == 248046 || gen[i][j] == 248044) done[i] = 1;
+              if (!done[i] && int64_t(gen[i].size()) < maxnew) feeds.push_back({slots[i], a, nxt, K});
+              else feeds.push_back({slots[i], a, nxt, 0});
+            }
+            auto out = eng.mtp_draft(feeds, pick);
+            for (size_t c = 0; c < cs.size(); ++c) dr[who[c]] = out[c];
+          }
+          return std::make_pair(gen, steps);
+        };
+        const std::vector<int32_t> A = read_ids(files[0]), Bp = read_ids(files.size() > 1 ? files[1] : files[0]);
+        auto solo0 = run({0}, {A});
+        auto solo1 = run({1}, {Bp});
+        auto both = run({0, 1}, {A, Bp});
+        auto same = [](const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+          size_t n = 0;
+          while (n < a.size() && n < b.size() && a[n] == b[n]) ++n;
+          return n;
+        };
+        std::printf("two slots, k=%d: slot 0 %lld tokens in %lld steps (solo %lld in %lld), common prefix with solo %zu; slot 1 %lld in %lld (solo %lld in %lld), prefix %zu\n", K,
+                    (long long)both.first[0].size(), (long long)both.second[0], (long long)solo0.first[0].size(), (long long)solo0.second[0], same(both.first[0], solo0.first[0]),
+                    (long long)both.first[1].size(), (long long)both.second[1], (long long)solo1.first[0].size(), (long long)solo1.second[0], same(both.first[1], solo1.first[0]));
         return 0;
       }
       // rows: the verify block time by rows
