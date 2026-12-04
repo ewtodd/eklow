@@ -6,7 +6,7 @@
 #include <cstdlib>
 #include <optional>
 
-#include "text/chat_inkling.hpp"  // llama_json, parse_llama_json: llama.cpp's JSON reader, shared
+#include "text/llama_json.hpp"  // llama_json, parse_llama_json: llama.cpp's JSON reader, shared
 #include "text/grammar_text_qwen4.hpp"
 #include "text/output_parser_qwen4.hpp"
 #include "text/pyfmt.hpp"
