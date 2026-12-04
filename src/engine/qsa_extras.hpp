@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "engine/engine_qwen4.hpp"
@@ -24,6 +25,9 @@ struct QsaConfig {
   std::function<void(int layer, int slot, int64_t pos, const int32_t* blocks, int n)> on_picks;
   // Test hook: misses a decode step's resolve counted, per layer.
   std::function<void(int layer, int slot, int64_t pos, int misses)> on_misses;
+  // Test hook (accuracy work): per call of a layer, the stage outputs on the host: "Qcur" (normed, roped q [n][16][256], with the Hadamard format
+  // rotated) and "attn_gated" (the attention times sigmoid(gate), [n][16][256]), for rows pos0 .. pos0 + n - 1 of the slot.
+  std::function<void(const std::string& name, int layer, int slot, int64_t pos0, int n, const std::vector<float>& data)> on_stage;
 };
 
 std::unique_ptr<Extras> make_qsa(sycl::queue& q, const model::Qwen4Model& m, const QsaConfig& c);

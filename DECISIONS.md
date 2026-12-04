@@ -5763,6 +5763,37 @@ own cases' logits through the server (the engine's `eklow-engine-run-qwen4-image
 
 **Speculative loop: not started.** qwen4/mtp's engine API is visible (`Config::mtp`, `Engine::mtp_draft(feeds, pick)` with `MtpFeed{slot, n, next, k}` and `MtpDraft`
 candidates, `accept`, provisional cells) but its checks and decisions entry are not final (the driver was not built, first numbers only); the loop waits for it.
+## 2026-12-04 — Qwen 4 QSA accuracy: the K/V format (branch qwen4/qsa-acc)
+
+**Question.** tools' free-running KL (0.335 against llama.cpp CPU-vs-CUDA 0.100): is it QSA's K/V int8? **Answer: mostly not; the free-running KL on one prompt is chaotic noise.**
+Q0's reference runs f32 K/V with no rotation (oracle.log: `n_rot_k = 0`, K/V f32), so llama.cpp's Hadamard only matters to reduce int8's own rounding, never to match Q0.
+
+**Free-running, tools, last 64 positions, one run each** (kv0 int8 per 64; kv1 int8 + Hadamard; kv2 fp16; kv4 K int8 / V fp16): chunk 512: 0.335 / 0.364 / 0.151 / 0.242;
+chunk 256: 0.134 / 0.369 / 0.266 / 0.110; chunk 128: kv0 0.100. The same format moves 0.10-0.34 with the chunk size alone: no ranking of formats is possible from it
+(kv1 stayed 0.36-0.37 in both runs; unexplained, 2 samples). Four prompts, chunk 512/2048 (short, tools, long, deep) KL; decode fed llama.cpp's tokens KL:
+kv0 0.130, 0.335, 0.117, 0.061; 2.7e-2, 3.3e-2, 1.2e-2, 4.3e-3. kv2 0.165, 0.151, 0.132, 0.072; 1.1e-2, 1.6e-2, 1.4e-2, 2.2e-3. kv4 0.142, 0.242, 0.100, 0.058; 1.5e-2, 4.0e-2, 1.1e-2, 2.2e-3.
+(kv1: full set not finished.) Decode-fed KL is lower with fp16/V-fp16 on short and deep, mixed on tools/long: within noise.
+
+**Teacher-forced (deterministic; `--teacher-noattn --verbose`, llama.cpp's inputs to every layer; relative L2 of attn_output against Q0; `short`, 75 tokens, all positions)**, layers 3 / 11 / 23 / 39 and the mean of the ten:
+
+| format | bytes / cell-layer | 3 | 11 | 23 | 39 | mean (attn_output) | mean (attn_gated, pre-o-proj) |
+|---|---|---|---|---|---|---|---|
+| fp32 dense attention (`EKLOW_QWEN4_DENSE_ATTN=1`) | - | 1.02e-2 | 1.67e-2 | 1.96e-2 | 1.69e-2 | 1.66e-2 | - |
+| kv0 int8 per 64 (as it was) | 1056 | 1.21e-2 | 3.07e-2 | 2.68e-2 | 1.84e-2 | 2.25e-2 | 1.20e-2 |
+| kv1 int8 + Hadamard (K 256-pt, V 64-blocks) | 1056 | 1.13e-2 | 1.96e-2 | 2.12e-2 | 1.84e-2 | 1.82e-2 | 7.4e-3 |
+| kv2 fp16 K and V | 2048 | 1.02e-2 | 1.67e-2 | 1.96e-2 | 1.69e-2 | 1.66e-2 (= dense) | 5.4e-3 |
+| kv3 K fp16, V int8 | 1568 | 1.16e-2 | 3.06e-2 | 2.62e-2 | 1.81e-2 | 2.19e-2 | 1.15e-2 |
+| kv4 K int8, V fp16 | 1568 | 1.07e-2 | 1.69e-2 | 2.03e-2 | 1.73e-2 | 1.74e-2 | 6.1e-3 |
+
+So the stage is **V's int8 rounding** (K int8 costs almost nothing; kv3 = kv0): int8 adds ~1.5e-2 in quadrature to the attention block's error against dense; the rotation halves it
+(0.75e-2) at no bytes; V in fp16 leaves 0.5e-2; fp16 pages sit exactly at the fp32 dense level. Not at fault: prep's rope/norm (fp16 pages reproduce dense to 3 digits), attend (2e-7 against double).
+On `tools` (last 512 positions, three layers' gated dumps) all five formats are the same, 5.4-5.7e-2 mean attn_output, because the error is dominated by the input projections (q/k/v relL2 4e-3 even teacher-forced), so the format cannot move tools' KL.
+
+**Landed: kv4 (K int8, V fp16)** as the default build (`-DEKLOW_QSA_KV=4`, CMake cache var; header `kernels/qsa.hpp`). Cheapest format within 5% of dense in the teacher-forced error; +49% K/V bytes (1568 B a cell-layer; 10 layers: 15.7 KB a position, 4.7 GB host at 300k instead of 3.2 GB; the card cache 2,048 pages a (layer, slot) 12.9 MB instead of 8.6; the prefill stage sized to max_ctx 262k: 430 MB instead of 277 MB; the miss gather's bytes x1.49, `stage_from_host` x1.49).
+Other formats stay a build switch: 0 (old), 1 (Hadamard int8, same bytes, free, but 18% above dense; decode +4 us prep +6 us merge a layer), 2 (fp16, +94% bytes: step at 300k 594 us against 506, cold gather 372 us against 195). If the owner prefers memory, kv1 is the zero-cost choice. `eklow-qsa-test` passes in all five builds (the test follows the format); `eklow-qsa-replay` is format-independent (picks only).
+Decode cost of kv4 (test, layer 3 real norms, 40 steps): attend 250 us against 226, step 510 against 486.
+**Interface:** `Extras` unchanged. `QsaConfig` gained an optional test hook `on_stage(name, layer, slot, pos0, n, data)` ("Qcur", "attn_gated"); `qsa.hpp` gained kKvMode/kKb/kVb/kPageBytes as format constants (kPageBytes is 6,272 now: anything sizing pages must use it). The driver's `--teacher-noattn --verbose` prints the stage errors.
+**Open:** kv1's tools KL 0.36 twice (cause unknown); free-running means over chunks 128/256/512 x four prompts per format were not completed (the card lock took ~20 min a job); a Hadamard-K + fp16-V hybrid is untested.
 ## 2026-12-04 — Qwen 4 35B-A3B's draft: the MTP head, measured against RadixArk's DFlash 2; the DFlash 2 forward
 
 **Measured** (llama.cpp 59b71652 CUDA on the 4090, UD-Q4_K_M target, `tools/bench/spec-accept-qwen4.sh`, `spec_accept.py`; 16 requests a
@@ -5939,3 +5970,14 @@ feeds of both slots one `mtp_draft` call; the only per-slot serial work on the e
 serializes the two slots. The measured pure decode steps: one slot 43-55 ms at k=1 (verify of 2 rows plus the draft 2.6-4.5 ms); two slots in a step with no prefill in it were not measured
 (the one `running 2` interval without short requests, 04:03:05, is the two-at-once test with mixed phases: 57.3 ms). To measure it, send two long cached requests together and read the
 per-step line (engine step of 4 rows in two chunks; the expected cost is the engine's rows curve, 55.5 ms for 2 rows, 69.1 ms for 4).
+## 2026-12-04 — Qwen 4: qwen4/q3 holds Q3, the images, qsa-acc's K int8 / V fp16 pages and the MTP head
+
+Merged in this order: qwen4/qsa-acc (2791bd7; one conflict, in the decode loop of `Qsa::attention`: the verify-row loop kept, `stage_hook` added after its `attend`),
+then qwen4/mtp (bf9ce68; no code conflict, it was built on the image-merged q3). Every page-size use follows `kPageBytes` (now 6,272), so the snapshots'
+tail copies and the copy-on-write follow the format. Checks on the merged tree (fiona, real profile): `eklow-qsa-test` all within tolerance (q 1.3e-7, pooled keys
+1.2e-7, attention 3e-7 against the dequantized pages); the Q3 checks (two slots, snapshots at every residue mod 4, rewind, verify rows and rollback with
+oracle drafts, full pool) all pass bit for bit as before (the 1-row against 2+-row noise vs the T=1 straight runs is 0.55-0.61 worst row, as before); image cases
+one and two through the engine's own rope_delta and snapshot: KL 0.048 / 0.040 (one, oracle / eklow rows; 15/16 both) and 0.440 / 0.485 (two, 14/16 both),
+the snapshot-rewind-regenerate check bit for bit (the numbers moved a little from the pre-merge 0.050 / 0.051 / 0.619 / 0.535 with the V fp16 format); MTP: `check` 69/74
+argmax against the host reference (worst rel 0.15, mean 0.021), `accept` on gsm8k-00..02 and house-01 at k = 1 / 2 / 3: 1.92 / 2.50 / 2.70 tokens a verify
+(gsm8k k=3 2.85 / 2.84 / 2.82 against MTP's own 2.80 / 2.84 / 2.82; house-01 2.42 against 2.45), 36.1 / 37.4 / 34.7 tokens a second.
