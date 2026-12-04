@@ -1412,6 +1412,9 @@ void attend(sycl::queue& q, const float* Q, const Tokens& tok, const TileList& l
     // layers) or, for the full layer of a plain DFlash draft, in int8.
     if (c.int8()) run<128, 4, true>(q, Q, tok, list, packed, c, n_head, scale, out, scratch);
     else run<128, 4, false>(q, Q, tok, list, packed, c, n_head, scale, out, scratch);
+  } else if (c.head_dim == 128 && group == 8 && !c.int8()) {
+    // RadixArk's Qwen 4 DFlash 2 draft (src/model/dflash2_fast.cpp): 16 query heads over 2 K/V heads of 128, a ring in fp16.
+    run<128, 8, false>(q, Q, tok, list, packed, c, n_head, scale, out, scratch);
   } else if (c.head_dim == 128 && group == 3 && !c.int8()) {
     // Inkling 2 Mini's layers without the bias (the speed reference of the Bias overload): 24 query heads over 8 K/V heads of 128.
     run<128, 3, false>(q, Q, tok, list, packed, c, n_head, scale, out, scratch);
