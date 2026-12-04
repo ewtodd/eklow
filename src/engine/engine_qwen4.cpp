@@ -282,6 +282,22 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
     for (void* p : {static_cast<void*>(hx_), static_cast<void*>(hrows_), static_cast<void*>(hids_), static_cast<void*>(hw_)}) owned_.push_back(p);
     pool_ = std::make_unique<cpu::Pool>(c_.cpu_threads, 3000);
   }
+  // EKLOW_COLD_BENCH=1: how fast the cold sets stage on an idle card (host copy + DMA + repack), layer after layer
+  if (stage_cold_ && std::getenv("EKLOW_COLD_BENCH")) {
+    for (int rep = 0; rep < 2; ++rep) {
+      double total = 0;
+      uint64_t bytes = 0;
+      const auto t0 = std::chrono::steady_clock::now();
+      for (const Layer& S : layers_) {
+        if (S.cold_set.bytes == 0) continue;
+        stager_->stage(S.cold_set, staging_[0], S.gate_w, S.down_w, S.gate_stride, S.down_stride, S.cold_src, S.cold_slot_host, sycl::event{}).wait();
+        bytes += S.cold_set.bytes;
+      }
+      total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      std::fprintf(stderr, "cold bench: %d sets, %.2f GB repacked in %.3f s (%.2f GB/s, %.1f ms a set)\n", int(std::count_if(layers_.begin(), layers_.end(), [](const Layer& l) { return l.cold_set.bytes > 0; })),
+                   double(bytes) / 1e9, total, double(bytes) / 1e9 / total, total * 1e3 / 40.0);
+    }
+  }
 }
 
 Engine::~Engine() {
