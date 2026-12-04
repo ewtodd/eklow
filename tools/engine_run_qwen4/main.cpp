@@ -456,6 +456,8 @@ int main(int argc, char** argv) {
       std::printf("Q0's dumps start at position %lld: the earlier positions are not run (the DeltaNet state of the rest starts from zero, so the DeltaNet layers' numbers below are not meaningful; everything else is per position)\n", (long long)q0.first_position);
       eng.skip(0, q0.first_position);
     }
+    std::map<std::string, double> prof_run;
+    if (profile_on) eng.set_profile(&prof_run);
     int64_t lg_agree = 0, lg_rows = 0;
     double lg_kl = 0;
     for (int64_t s = free_run ? 0 : q0.first_position, step_n = 0; s < N; s += step_n) {
@@ -486,6 +488,10 @@ int main(int argc, char** argv) {
     if (lg_rows > 0) std::printf("logits of the last %lld positions: top-1 agrees at %lld, mean KL(llama.cpp || eklow) %.3e\n", (long long)lg_rows, (long long)lg_agree, lg_kl / double(lg_rows));
     const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
     std::printf("prefill of %lld tokens with dumps: %.2f s\n", (long long)N, pf);
+    if (profile_on) {
+      for (const auto& [k, v] : prof_run) std::printf("  %-12s %8.3f s\n", k.c_str(), v);
+      eng.set_profile(nullptr);
+    }
 
     // the report: by kind, the worst layer and the median layer
     std::map<std::string, std::vector<std::pair<double, int>>> by_kind;
