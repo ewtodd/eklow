@@ -840,6 +840,7 @@ int main(int argc, char** argv) {
     const std::string a = argv[i];
     if (a == "--no-real") real = false;
     else if (a == "--bench-only") bench_only = true;
+    else if (a == "--scalar-scores") g_score_scalar = true;
     else if (a == "--bench-attend" && i + 1 < argc) { bench_attend_depth = std::atoll(argv[++i]); }
     else if (a == "--depth" && i + 1 < argc) depths.push_back(std::atoll(argv[++i]));
   }

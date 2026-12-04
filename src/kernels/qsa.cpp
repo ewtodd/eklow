@@ -17,7 +17,7 @@ namespace eklow::qsa {
 std::vector<sycl::event>* g_event_log = nullptr;
 int g_attx_dbg = 0, g_attx_var = 0, g_attx_splits = 0;
 long g_launches = 0;
-bool g_select_single = false;
+bool g_select_single = false, g_score_scalar = false;
 
 namespace {
 
@@ -323,6 +323,103 @@ sycl::event score_kernel(sycl::queue& q, const float* qn, float theta_scale, con
       }
     }
   });
+}
+
+// ---- the indexer's scores on the matrix units ---------------------------------------------------------------------------------------
+// qtile_kernel: a work-group of 128 lanes a (query, head): the query's rmsnorm and rope, as score_kernel's prologue does them, to fp16 as a
+// high part and a low part (q - high), laid out as the B operand of a dpas: [hi | lo][pair of queries][k step of 16 dims][(dim pair) * 16 +
+// (query of the pair * 4 + head) * 2 + dim % 2]. Two parts keep the scores at fp32's accuracy (the picks are compared to the reference's).
+sycl::event qtile_kernel(sycl::queue& q, const float* qn, float theta_scale, const float* qraw, int64_t pos0, int R, int pairs, sycl::half* qt, const int32_t* rp, int64_t rs) {
+  return q.submit([&](sycl::handler& h) {
+    sycl::local_accessor<float, 1> xs(sycl::range<1>(kIdxDim), h);
+    h.parallel_for(sycl::nd_range<1>(size_t(R) * kIdxHeads * kIdxDim, kIdxDim), [=](sycl::nd_item<1> it) {
+      const auto grp = it.get_group();
+      const int g = int(it.get_group(0)), r = g / kIdxHeads, hd = g % kIdxHeads, i = int(it.get_local_id(0));
+      float x = qraw[int64_t(g) * kIdxDim + i];
+      const float ss = sycl::reduce_over_group(grp, x * x, sycl::plus<float>());
+      x = x * sycl::rsqrt(ss / float(kIdxDim) + kEps) * qn[i];
+      xs[i] = x;
+      sycl::group_barrier(grp);
+      if (i < kRot) {
+        float c, s;
+        const int ic = i & 31;
+        cos_sin(rp ? float(rp[(ic % 3) * rs + r]) : float(pos0 + r), theta_scale, ic, c, s);
+        if (i < 32) x = xs[i] * c - xs[i + 32] * s;
+        else x = xs[i - 32] * s + xs[i] * c;
+      }
+      const sycl::half hi = sycl::half(x), lo = sycl::half(x - float(hi));
+      const int64_t off = ((int64_t(r >> 1) * 8 + (i >> 4)) * 128) + ((i & 15) >> 1) * 16 + ((r & 1) * 4 + hd) * 2 + (i & 1);
+      qt[off] = hi;
+      qt[int64_t(pairs) * 1024 + off] = lo;
+    });
+  });
+}
+
+// ScoreX: a thread a (group of 16 queries, tile of 8 blocks). The tile's pooled keys (8 rows of 128 fp16) are the A operand (blocks as rows,
+// loaded once), the queries' tiles the B: C[block][query of the pair * 4 + head] over 8 k steps, high and low parts. relu, the sum over a query's
+// four heads and the 1 / sqrt(128) give two queries' scores of the 8 blocks.
+struct ScoreX {
+  const sycl::half* pooled;
+  const int32_t* ptab;
+  const sycl::half* qt;
+  float* scores;
+  int64_t stride, n_max;
+  int32_t R, pairs, npp, tiles;
+  void operator()(sycl::id<1> id) const SYCL_ESIMD_KERNEL {
+    using esimd::simd;
+    const int64_t t = int64_t(id[0]);
+    const int qg = int(t / tiles), tile = int(t % tiles);
+    const int64_t b0 = int64_t(tile) * 8;
+    simd<sycl::half, 128> A[8];
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      const int64_t b = std::min<int64_t>(b0 + m, n_max - 1);
+      simd<sycl::half, 128> K = esimd::block_load<sycl::half, 128>(pooled + int64_t(ptab[b]) * kIdxDim);
+#pragma unroll
+      for (int ks = 0; ks < 8; ++ks) A[ks].select<16, 1>(m * 16) = K.select<16, 1>(ks * 16);
+    }
+    const float wgt = 0.08838834764831845f;  // 1 / sqrt(128)
+    simd<uint32_t, 16> offs;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) offs[k] = uint32_t(((k & 1) * stride + (k >> 1)) * 4);
+    simd<int32_t, 16> mrow, jq;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) mrow[k] = k >> 1, jq[k] = k & 1;
+    for (int pp = 0; pp < npp; ++pp) {
+      const int pair = std::min(qg * 8 + pp, pairs - 1);
+      simd<float, 64> C = 0;
+#pragma unroll
+      for (int ks = 0; ks < 8; ++ks) {
+        const simd<sycl::half, 128> Bh = esimd::block_load<sycl::half, 128>(qt + (int64_t(pair) * 8 + ks) * 128);
+        const simd<sycl::half, 128> Bl = esimd::block_load<sycl::half, 128>(qt + (int64_t(pairs) * 8 + int64_t(pair) * 8 + ks) * 128);
+        C = xmxd::dpas<8, 8, float>(C, Bh, A[ks]);
+        C = xmxd::dpas<8, 8, float>(C, Bl, A[ks]);
+      }
+      simd<float, 64> rl = esimd::max(C, simd<float, 64>(0.0f));
+      simd<float, 32> u = simd<float, 32>(rl.select<32, 2>(0)) + simd<float, 32>(rl.select<32, 2>(1));
+      simd<float, 16> v = simd<float, 16>(u.select<16, 2>(0)) + simd<float, 16>(u.select<16, 2>(1));
+      v *= wgt;
+      const int64_t q0 = int64_t(pair) * 2;
+      const int32_t qi0 = (qg * 8 + pp) < pairs ? int32_t(q0) : R;
+      esimd::simd_mask<16> ok = ((jq + qi0) < R) & ((mrow + int32_t(b0)) < int32_t(n_max));
+      esimd::scatter<float, 16>(scores + q0 * stride + b0, offs, v, ok);
+    }
+  }
+};
+
+sycl::event score_xmx(sycl::queue& q, const float* qn, float theta_scale, const float* qraw, int64_t pos0, int R, const int32_t* ptab, const sycl::half* pooled,
+                      float* scores, int64_t stride, int64_t n_max, const int32_t* rp, int64_t rs) {
+  static sycl::half* qt = nullptr;
+  static size_t cap = 0;
+  const int pairs = (R + 1) / 2;
+  const size_t need = size_t(pairs) * 2048;  // halves: [hi | lo][pairs][1,024]
+  if (need > cap) {  // grows to the largest call (a batch of 256 rows: 256 KiB)
+    qt = dev_alloc<sycl::half>(q, need);
+    cap = need;
+  }
+  note(qtile_kernel(q, qn, theta_scale, qraw, pos0, R, pairs, qt, rp, rs));
+  const int tiles = int((n_max + 7) / 8), groups = (pairs + 7) / 8;
+  return q.parallel_for(sycl::range<1>(size_t(tiles) * groups), ScoreX{pooled, ptab, qt, scores, stride, n_max, R, pairs, std::min(8, pairs), tiles});
 }
 
 // ---- a radix select inside one work-group ------------------------------------------------------------------------------------------
@@ -933,7 +1030,8 @@ void idx_scores(sycl::queue& q, const Weights& w, const Rope& rope, const float*
   const int64_t n_vis_max = (pos0 + R) / kBlock;
   if (n_vis_max < 1) return;
   if (n_vis_max > stride) throw std::runtime_error("qsa: score stride too small");
-  note(score_kernel(q, w.idx_q_norm, rope.theta_scale, qraw, pos0, R, ptab, idx.pooled, scores, stride, n_vis_max, rpos.p, rpos.stride));
+  if (!g_score_scalar) note(score_xmx(q, w.idx_q_norm, rope.theta_scale, qraw, pos0, R, ptab, idx.pooled, scores, stride, n_vis_max, rpos.p, rpos.stride));
+  else note(score_kernel(q, w.idx_q_norm, rope.theta_scale, qraw, pos0, R, ptab, idx.pooled, scores, stride, n_vis_max, rpos.p, rpos.stride));
 }
 
 void select(sycl::queue& q, const float* scores, int64_t stride, int64_t pos0, int R, int32_t* sel, int32_t* n_sel) {
