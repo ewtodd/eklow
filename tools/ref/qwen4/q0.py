@@ -305,10 +305,10 @@ def build_cases(out):
 
 def forward_requests():
     decisions = git_show("DECISIONS.md")
-    src = git_show("src/core/json.hpp")
-    tools_loop = [S, u("What does the JSON reader in src/core/json.hpp accept, and is there anything risky in it?"),
+    src = git_show("src/core/json_value.hpp")
+    tools_loop = [S, u("What does src/core/json_value.hpp declare, and is there anything risky in it?"),
                   a("", reasoning="I should read the header first.",
-                    calls=[call("r1", "read_file", {"file_path": "/home/u/eklow/src/core/json.hpp"})]),
+                    calls=[call("r1", "read_file", {"file_path": "/home/u/eklow/src/core/json_value.hpp"})]),
                   t("r1", "\n".join(f"{i + 1}\t{line}" for i, line in enumerate(src.splitlines())))]
     return {
         "short": ({"messages": [S, u("What is the capital of France, and why did it become the capital? Two sentences.")]}, None),
