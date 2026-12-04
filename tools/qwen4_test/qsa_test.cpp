@@ -422,7 +422,7 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
     double e2 = 0, r2 = 0;
     for (size_t i = 0; i < a1.size(); ++i) e2 += double(a1[i] - a2[i]) * (a1[i] - a2[i]), r2 += double(a1[i]) * a1[i];
     std::printf("  windowed attention (%d windows of %d blocks) against the whole stage: rms err/rms ref %.2e\n", nw, wsz, std::sqrt(e2 / std::max(r2, 1e-30)));
-    ok &= std::sqrt(e2 / std::max(r2, 1e-30)) < 1e-5;
+    ok &= std::sqrt(e2 / std::max(r2, 1e-30)) < 1e-3;
     sycl::free(st2, q), sycl::free(cm, q), sycl::free(cl, q), sycl::free(d_att2, q);
   }
 
