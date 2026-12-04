@@ -328,6 +328,50 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
     std::printf(" %s %.1f", k < 8 ? names[k] : "?", m);
   }
   std::printf("  (sum %.0f)\n", tot);
+  {  // a verify block: nr consecutive rows through one resolve_rows and one attend, against nr single steps
+    constexpr int kG = kResolveRows;
+    float *g_q = sycl::malloc_device<float>(size_t(kG) * 4096, q), *g_g = sycl::malloc_device<float>(size_t(kG) * 4096, q), *g_a = sycl::malloc_device<float>(size_t(kG) * 4096, q),
+          *g_sc = sycl::malloc_device<float>(size_t(kG) * size_t(stride), q);
+    int32_t *g_sel = sycl::malloc_device<int32_t>(size_t(kG) * kTop, q), *g_n = sycl::malloc_device<int32_t>(kG, q), *g_slots = sycl::malloc_device<int32_t>(size_t(kG) * kEntries, q),
+            *g_ts = sycl::malloc_device<int32_t>(kG, q), *g_tc = sycl::malloc_device<int32_t>(kG, q), *g_miss = sycl::malloc_device<int32_t>(size_t(2) * kG * kEntries, q);
+    sycl::half* g_qb = sycl::malloc_device<sycl::half>(size_t(kG) * 2 * 16 * 128, q);
+    AttnScratch asg = alloc_attn_scratch(q, kG);
+    int32_t gstep = 1000;
+    std::printf("  a verify block of nr rows (one resolve, one attend), kernel times summed, against nr single steps:\n");
+    for (int nr = 1; nr <= kG; ++nr) {
+      double us_sum = 0, wall_sum = 0;
+      const int reps = 12;
+      for (int rep = 0; rep < reps + 2; ++rep) {
+        const int64_t p0 = pos0 + 8 + int64_t(rep) * nr;
+        const size_t t0 = size_t(8 + rep * nr);
+        std::vector<sycl::event> ev;
+        g_event_log = &ev;
+        const double a = now_us();
+        prep(q, rig.w, rig.rope, d_qfull + t0 * 8192, d_k + t0 * 512, d_v + t0 * 512, p0, nr, rig.d_ptab, rig.host, Mirror{cache.data, cache.map}, g_q, g_g, RPos{}, g_qb);
+        idx_pool(q, rig.w, rig.rope, d_kraw + t0 * 128, p0, nr, rig.d_ptab, rig.idx);
+        idx_scores(q, rig.w, rig.rope, d_qraw + t0 * 512, p0, nr, rig.d_ptab, rig.idx, g_sc, stride);
+        select(q, g_sc, stride, p0, nr, g_sel, g_n);
+        ++gstep;
+        if (nr == 1) resolve(q, cache, g_sel, g_n, p0, gstep, g_slots, g_tc, g_miss);
+        else resolve_rows(q, cache, g_sel, g_n, p0, nr, gstep, g_slots, g_ts, g_tc, g_miss);
+        gather(q, cache, g_miss, rig.d_ptab, rig.host, nr * kEntries);
+        Picks pg{g_slots, kEntries, g_n, nr == 1 ? g_slots + kTop : g_ts, g_tc};
+        attend(q, cache.data, g_q, g_g, pg, nr, asg, g_a, g_qb, int(std::min<int64_t>(kTop, (p0 + nr) / 4)));
+        q.wait();
+        const double b = now_us();
+        g_event_log = nullptr;
+        if (rep < 2) continue;
+        double us = 0;
+        for (auto& e : ev) us += double(e.get_profiling_info<sycl::info::event_profiling::command_end>() - e.get_profiling_info<sycl::info::event_profiling::command_start>()) / 1000.0;
+        us_sum += us, wall_sum += b - a;
+      }
+      std::printf("    %d rows: %.0f us of kernels, %.0f us wall (%.0f us a row)\n", nr, us_sum / reps, wall_sum / reps, wall_sum / reps / nr);
+    }
+    for (void* p : {static_cast<void*>(g_q), static_cast<void*>(g_g), static_cast<void*>(g_a), static_cast<void*>(g_sc), static_cast<void*>(g_sel), static_cast<void*>(g_n),
+                    static_cast<void*>(g_slots), static_cast<void*>(g_ts), static_cast<void*>(g_tc), static_cast<void*>(g_miss), static_cast<void*>(g_qb)})
+      sycl::free(p, q);
+    free_attn_scratch(q, asg);
+  }
   {  // a cold cache: every pick misses
     reset_cache(q, cache);
     per.clear();
