@@ -71,9 +71,10 @@ let
           default = null;
           example = lib.literalExpression "inputs.eklow.packages.x86_64-linux.inkling-2-mini-mmproj";
           description = ''
-            The chat model's vision projector (llama.cpp's mmproj GGUF: Inkling 2 Mini's, the flake's
-            `inkling-2-mini-mmproj`, whose weights stay in host memory; or Google's Gemma 4 E4B tower, which Bolt
-            carries unchanged, `bolt-e4b-mmproj`), for image_url parts in /v1/chat/completions; null refuses them.
+            The chat model's vision projector (llama.cpp's mmproj GGUF: Qwen 4 35B-A3B's F16 tower, the flake's
+            `qwen4-35b-a3b-mmproj`; Inkling 2 Mini's, `inkling-2-mini-mmproj`, whose weights stay in host memory; or Google's
+            Gemma 4 E4B tower, which Bolt carries unchanged, `bolt-e4b-mmproj`), for image_url parts in /v1/chat/completions;
+            null refuses them.
           '';
         };
 
@@ -81,7 +82,7 @@ let
           type = lib.types.nullOr (lib.types.ints.between 1 4096);
           default = null;
           description = ''
-            Inkling 2's image budget with `mmproj` (`--image-max-tokens`, llama.cpp's image_max_tokens): a larger picture
+            The image budget with `mmproj` (`--image-max-tokens`, llama.cpp's image_max_tokens): a larger picture
             is resized down to it. null: the server's default, 1,024 tokens (~1,280 x 1,280 pixels), about the most whose
             encoder activations fit the engine's step buffers at 8,192-token steps.
           '';
@@ -103,6 +104,17 @@ let
           type = lib.types.nullOr (lib.types.ints.between 2 16);
           default = null;
           description = "Tokens of a verify block (the last sampled one and the drafted ones); null: the server's default, for Inkling's draft each request's own (2 to 8, from its acceptance so far), for Bolt's the trained 8.";
+        };
+
+        mtp = lib.mkOption {
+          type = lib.types.nullOr (lib.types.ints.between 1 7);
+          default = null;
+          example = 1;
+          description = ''
+            Qwen 4 35B-A3B's own MTP head (`blk.40` of its GGUF, no extra file) as a lossless draft (`--mtp --mtp-k K`): K drafted
+            tokens a verify; null decodes plain. At K = 1 a house reply takes ~1.9 tokens a verify, decode ~1.4-1.5x (eklow
+            DECISIONS 2026-12-04, "Qwen 4 Q6"); a request sends "speculative": false to decode plain.
+          '';
         };
 
         preserveThinking = lib.mkOption {
@@ -540,6 +552,11 @@ in
             ++ lib.optionals (inst.draftBlock != null) [
               "--draft-block"
               (toString inst.draftBlock)
+            ]
+            ++ lib.optionals (inst.mtp != null) [
+              "--mtp"
+              "--mtp-k"
+              (toString inst.mtp)
             ]
             ++ lib.optionals (inst.preserveThinking != null) [
               "--preserve-thinking"
