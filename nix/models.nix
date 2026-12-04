@@ -110,7 +110,7 @@ in
     ln -s ${qwen4Shard2} $out/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf
   '';
 
-  # Its vision projector (F16), from the same revision; seed the store as above. Not used by the server yet (--mmproj is refused for Qwen 4).
+  # Its vision projector (F16), from the same revision, for --mmproj (DECISIONS 2026-12-04, "Qwen 4 35B-A3B's vision"); seed the store as above.
   qwen4-35b-a3b-mmproj =
     hf "unsloth/Qwen4-35B-A3B-GGUF" qwen4Rev "mmproj-F16.gguf"
       "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6";

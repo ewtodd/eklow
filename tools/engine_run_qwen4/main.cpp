@@ -535,6 +535,7 @@ int main(int argc, char** argv) {
       static const std::set<std::string> kinds_forced = {"hc_mixed", "hc_inject", "hc_combine", "attn_output", "l_last", "hc_mixed#1", "hc_inject#1"};
       if (teacher_attn && kind_of(name) != "attn_output") return false;  // the hybrid: only the attention layers' blocks are llama.cpp's
       if (teacher_noattn && kind_of(name) == "attn_output") return false;  // the attention (QSA) computes its block from llama.cpp's input
+      if (bench && kind_of(name) == "attn_output" && std::getenv("EKLOW_BENCH_ATTN")) return false;  // the benches run QSA itself (EKLOW_BENCH_ATTN=1)
       if (!bench && cur_start < q0.first_position) return false;  // no dump of those positions
       if (!kinds_forced.count(kind_of(name))) return false;
       if (!q0.has(name)) return false;
@@ -549,6 +550,8 @@ int main(int argc, char** argv) {
 
     // prefill in chunks
     const auto tp0 = std::chrono::steady_clock::now();
+    std::map<std::string, double> prof_main;  // --profile: the stage times of this whole prompt prefill (what the real prompt costs, QSA included)
+    if (profile_on) eng.set_profile(&prof_main);
     const bool free_run = use_qsa && (!teacher_on || teacher_noattn);  // the whole prompt runs, the dumps compared where Q0 has them
     if (q0.first_position > 0 && !free_run) {
       std::printf("Q0's dumps start at position %lld: the earlier positions are not run (the DeltaNet state of the rest starts from zero, so the DeltaNet layers' numbers below are not meaningful; everything else is per position)\n", (long long)q0.first_position);
@@ -584,6 +587,10 @@ int main(int argc, char** argv) {
     if (lg_rows > 0) std::printf("logits of the last %lld positions: top-1 agrees at %lld, mean KL(llama.cpp || eklow) %.3e\n", (long long)lg_rows, (long long)lg_agree, lg_kl / double(lg_rows));
     const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
     std::printf("prefill of %lld tokens with dumps: %.2f s\n", (long long)N, pf);
+    if (profile_on) {
+      eng.set_profile(nullptr);
+      for (const auto& [k, v] : prof_main) std::printf("  %-12s %8.3f s over the prompt\n", k.c_str(), v);
+    }
 
     // the report: by kind, the worst layer and the median layer
     std::map<std::string, std::vector<std::pair<double, int>>> by_kind;

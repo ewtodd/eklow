@@ -21,6 +21,7 @@ struct QsaConfig {
   int cache_blocks = 2048;          // card cache a (layer, slot)
   bool mtp = false;                 // also the MTP block (layer n_layer): its K/V in the same pool's pages, its own indexer ring and cache
   int64_t max_rows = 2048;          // rows a step may carry
+  int64_t stage_blocks = 16384;     // blocks (of 4 positions) of a layer's K/V the prefill stage holds; a chunk reaching past them goes through it in windows
   // Test hook: every query's picked logical blocks (n of them, unordered) as select made them, for (layer, slot, position).
   std::function<void(int layer, int slot, int64_t pos, const int32_t* blocks, int n)> on_picks;
   // Test hook: misses a decode step's resolve counted, per layer.

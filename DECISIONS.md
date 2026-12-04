@@ -5453,6 +5453,59 @@ keys are fp32 (a selection flip changes the attention input; fp16 halves 384 MB 
 (Q5_K) and the BF16 projections of the indexer are the engine's matmuls. (6) The cache policy is true LRU; the real traces (eklow-data/qwen4/picks)
 should be replayed through it for the miss counts a given slot count really gives.
 
+## 2026-12-04 — Qwen 4 35B-A3B's text layer: tokenizer, template, parser and grammar, each equal to llama.cpp 59b71652
+
+Branch `qwen4/text`. The Qwen3.6 text layer of 9548266^ was not brought back as it was: it followed vLLM's reading of the XML dialect,
+and llama-server's is what the replay (109/126) ran through, so every piece here is a port of llama.cpp's own and is gated against its
+chat path (`eklow-chat-oracle`, `eklow-grammar-oracle` on the GGUF) and Hugging Face. Tools: `tools/ref/qwen4/text_gates.sh`.
+
+**What exists.** `QwenTokenizer` reads pre `qwen4`; `chat_qwen4.*` (the template and llama-server's request path), `peg.*` (llama.cpp's
+PEG combinators), `output_parser_qwen4.*` (common/parsers/qwen3-coder.cpp, the message mapper, the session's diffs),
+`tool_schema_qwen4.*` (common/json-schema.cpp), `grammar_text_qwen4.*` (the GBNF llama.cpp builds), `serve/tool_grammar_qwen4.*` (its grammar
+sampler); the tools `eklow-chat-qwen4`, `eklow-parse-qwen4`, `eklow-grammar-test-qwen4`.
+
+**Findings.**
+- The GGUF's template is llama.cpp's `models/templates/Qwen4-35B-A3B.jinja` (11,373 bytes, sha256 50383841...), not Qwen's
+  `tokenizer-compat/chat_template.jinja` (11,897 bytes): an assistant turn is always `<think>REASONING</think>CONTENT` there, where Qwen's writes
+  `<think></think>` for a turn without reasoning at effort off. The port is the GGUF's and refuses other templates by size and FNV-1a.
+- Efforts: llama-server finds the levels low, high, xhigh by rendering; `reasoning_effort` none or off sets `enable_thinking` false and
+  drops the kwarg; minimal, medium and max are refused by the server; any other string reaches the template, which raises. A
+  `chat_template_kwargs` value overrides what the server computed, so `reasoning_effort: off` with kwarg `enable_thinking: true` is effort high.
+  `preserve_thinking` defaults to true (reasoning kept in all turns); false drops it before the last user message.
+- Tokenizer: the qwen35 regex, no NFC (tokenizer-compat has no normalizer), `ignore_merges` (a pre-token that is a token is that token),
+  33 added tokens (all HF-special but the fim, repo and file ones). Vocabulary 248,320 with ids from 248,077 empty (never allowed by the grammar).
+- Reasoning ends at `</think>` and at the `<tool_call>` token (tokens, not text); the parser reads all tools, whatever `tool_choice` names
+  (llama.cpp's foreach_function ignores the allowed names); a parameter's value is the raw text for a string type and JSON for the rest, with
+  Python spellings and single quotes fixed; required parameters may come in any order.
+- llama.cpp quirks that eklow follows, because the gates compare with it: (1) a continued assistant message that is empty leaves the generation
+  prompt out of the prompt; (2) its partial parse of a prefix can read reasoning as content for a token, when the reasoning's closing newline is
+  followed by half a UTF-8 character (the final message is right; llama-server streams that content too; eklow's own deltas never take text back, so
+  the client would see it once: `parse_compare.py` counts those outputs); (3) its grammar sampler is fed the generation prompt's tokens first
+  (`accept_forced`); (4) a tool property name with a backslash makes it write an invalid character class: its sampler refuses the grammar,
+  and the gate checks that eklow's parser refuses the same ones; (5) `tool_choice` named or allowed tools do not narrow the parser or the grammar.
+- Tool schemas: llama.cpp refuses requests whose schema its converter cannot take (not an object, a false schema, an integer bound
+  that overflows, an unknown type, ...); the renderer raises the same, after the template, as the server does.
+
+**Gates (all 0 differences unless said).**
+- Tokenizer: llama.cpp's 71 strings in both modes, its 51 rendered prompts, 19,686 tokenizations of the corpus; Hugging Face's
+  tokenizer-compat on 9,843 strings (524 repository files, slices, edge cases, 5,000 random) and 592 decode sequences x 2; the pre-tokenizer on every
+  code point (1,112,063 x 39 contexts = 43.4 million strings).
+- Template and request path: Q0's 68 cases, 10,988 fuzzed requests (efforts, kwargs, tools, continuation, tool-result order) against the oracle:
+  prompt, generation prompt, grammar text, ids, error presence and the template's error text; 1 difference (below). 300 requests with special-token text:
+  eklow's ids are the prompt around llama.cpp's plain tokens. HF's Python Jinja2 renders 6,162 of 7,233 identical; the rest are explained
+  (integers past 64 bits, kwargs that are objects, float spelling). 972 real fiona requests (the replay's conversations, tools, 4 efforts, up to 195,905 prompt tokens): equal.
+- Parser: Q0's outputs and 1,000 random outputs under each of 19 requests, 19,042 outputs: final message and the per-token diffs equal,
+  llama.cpp's own exceptions (4,439 outputs) reproduced; 600 real assistant turns (530 calls) written as the model writes them: equal.
+- Grammar: text equal on 11,000+ requests; the engine against the grammar sampler over 233 requests (1,130 grammars, 16,950 sequences: valid, mutated, random walks),
+  789,252 steps, 156 billion ids compared, 0 set, accept or end differences; check-vocab 248,320 tokens.
+
+**Open.** (1) A float constant (enum, const) in a tool schema where nlohmann's Grisu2 writes 17 digits for a double whose shortest is 16
+(1 in 11,000 fuzzed requests; real schemas use short decimals): the grammar text then differs in that constant. (2) The grammar engine is generic
+(llama.cpp's stacks, interned and memoized): the first allowed set of a state costs a pass over the vocabulary; nothing serves it yet. (3) The parser reparses the whole
+output after each token as llama.cpp does (linear per token); fine for turns of thousands of tokens, to be made incremental if the server shows it. (4) Images:
+the media marker becomes `<|vision_start|><|image_pad|><|vision_end|>` (mtmd's chunk), untested without an mmproj; the vision worker confirms. (5) Wiring into the server
+(Nix, the scheduler) is not done.
+
 ## 2026-12-03 — Qwen 4 Q2: QSA wired into the engine, free-running against Q0
 
 `kernels/qsa.*` (qwen4/kernels a8ba4cb, 2e8530f cherry-picked) is the whole attention block of the ten full layers: `Extras::attention` now gets the stacked
@@ -5981,6 +6034,93 @@ one and two through the engine's own rope_delta and snapshot: KL 0.048 / 0.040 (
 the snapshot-rewind-regenerate check bit for bit (the numbers moved a little from the pre-merge 0.050 / 0.051 / 0.619 / 0.535 with the V fp16 format); MTP: `check` 69/74
 argmax against the host reference (worst rel 0.15, mean 0.021), `accept` on gsm8k-00..02 and house-01 at k = 1 / 2 / 3: 1.92 / 2.50 / 2.70 tokens a verify
 (gsm8k k=3 2.85 / 2.84 / 2.82 against MTP's own 2.80 / 2.84 / 2.82; house-01 2.42 against 2.45), 36.1 / 37.4 / 34.7 tokens a second.
+
+## 2026-12-04 — Qwen 4 Q4: the functional sign-off through the server (qwen4/q3 with qsa-acc and MTP merged, head 435aafd)
+
+`eklow-server` with production's arguments (two slots, pool 300,000, `profile-real.json`, EmbeddingGemma 2 with its projector and the reranker beside it) plus `--mtp --mtp-k 1` and
+`--mmproj` (images up to 1,024 tokens): 9.12 GiB of weights on the card, 6,937 experts on the CPU. Checks first: `serve_test_qwen4.py` all ok, `mtp_check_qwen4.py lossless`
+(150 requests each, temperature 1) chi-square 6.5 on 5 degrees of freedom, a picture and a second turn about it (1,002 of 1,062 prompt tokens from the slot, speculation in the usage).
+
+**The private sandboxed replay, set 1 x 6 (8 moments, effort high by default, one 45-minute session): 44 of 48 pass, no failed request** (503 requests; none ended by an error
+or a sampling, grammar or draft failure; the first attempt lost its first three episodes to my SSH tunnel, not to the server). Read by hand, the four failures are the model's, of the
+kinds the llama.cpp run showed: a reminder asked for in Eastern time set at the same hour Central (1), a workout logged in a new file of the model's own instead of the shared workout log (2),
+a recommendation edit that put a watched title first (1). Qwen 4 on llama.cpp (4090, no draft) scored 109/126 over all moments (86.5%); set 1 here is 91.7%, a sample of 48.
+Through the server: **93.4% of prompt tokens from the slot or a snapshot** (352 requests logging decode, 2.80M prompt tokens, 2.62M cached); an episode took 8-62 s by moment (median of
+medians ~22 s); **MTP at k=1: 89.3% of drafted tokens accepted = 1.89 tokens a verify** (per-request median 1.96; the engine's loop measured 1.93 on house prompts at greedy, 1.80 at
+temperature 1 on llama.cpp); decode median 27 tok/s over requests that include the tool-call grammar's turns and 10-60-token tool calls (a 500-token reply decoded at 35 tok/s);
+prefill of a cold 10-16k tail 350-380 tok/s. The rest of the replay (all 21 moments x 6, the optimized build) is later.
+
+## 2026-12-04 — Qwen 4: QSA on the matrix units, verify rows together, the card bytes QSA holds (branch qwen4/opt-qsa)
+
+From qwen4/server 435aafd, on fiona (A770M, the card shared under `~/eklow-perf/gpu.lock`, other workers' CPU load beside: step times of the whole engine were 3-4x their quiet values
+during these runs, so only GPU-side numbers are quoted; kernel numbers are medians or means of 6-40 calls, +-15% between runs of the same binary). Baseline build: 435aafd with only the
+bench switch of `eklow-engine-run-qwen4` below. All the checks pass (list at the end).
+
+**What changed.**
+- `attend` (K int8 / V fp16 pages, `EKLOW_QSA_KV` 4; the other formats keep the scalar kernels) is `AttnX` in `kernels/qsa.cpp`: a work-group of 8 ESIMD threads a (query, KV head,
+  split), thread j owning dims 32 j .. 32 j + 31. A chunk is 16 cells (4 entries: picks, then the tail block's valid cells at entry n_full); scores are `S^T[key][head] = K Q^T` with the
+  pages' int8 rows converted to fp16 as the A operand (8 keys x 16 dims) and `prep`'s q tile (`qb_out`: q / 16 as fp16 B tiles) as B, a scale per key and 64 dims applied to the group's
+  accumulator, the 8 threads' partial tiles summed through shared local memory (one barrier a chunk); every thread then does the softmax (maximum and sums over keys are element-wise over
+  the tile's rows), moves P^T to the A layout of P.V with an identity dpas, and multiplies by V (fp16 rows paired into the B operand in registers) for its 32 dims. One split: the kernel
+  finishes the head (O / l times sigmoid(gate), the gate read where the projections left it); several: (m, l, O) partials and `merge_x` (weights once a head, four lane groups, 16-byte loads).
+  The split count depends only on the call's rows (`512 / rows`, at most 65), never on the picks' count or the batch-mates, so a row's bits are what they were in any grouping.
+- `prep` takes the projections where they lie (`q_stride` / `kv_stride` 9216: no packed copies of q, k, v and the gate: -3 copies a layer) and writes the fp16 q tiles; the fp32 q only for the
+  test hook. The indexer's pooled keys are fp16 (`Indexer::pooled`): the scores kernel reads half the bytes.
+- **Verify rows together.** `Qsa::attention` passes a verify block (up to `kResolveRows` = 3 rows at a time) through one `prep`, `idx_pool`, `idx_scores`, `select`, one `resolve_rows` (one
+  step for all the rows: a block several rows pick is claimed once by the first lane that finds it missing, victims are the least recently used slots the step does not use, every row's
+  slots are read from the map after the victims are in), one `gather` and one `attend`; the picks of each row are the picks a decode run gives it.
+- **Windows.** The prefill stage holds `QsaConfig::stage_blocks` = 16,384 blocks (65k positions, 103 MiB); a chunk reaching past it goes through it a window at a time: scores and picks of all
+  its rows first, then per window `stage_from_host` and an `attend` with `AttnWindow` (entries outside the window are skipped; the running maximum, sum and the unnormalized O stay in
+  `cm`/`cl` and the output rows). `EKLOW_QSA_STAGE_BLOCKS` overrides it (a test of the windows at a depth the stage would hold).
+- The prefill batch sizes its scores buffer by the context (16 MiB of scores, rows as long as the context: 256 rows to 16k blocks, 64 at 65k blocks).
+- Tools: `eklow-qsa-test` gained groups of 1-3 decode rows, the windowed attention, `--bench-attend DEPTH` (ablation switches `g_attx_dbg`, split counts) and the verify-block timing in the
+  depth bench; `eklow-engine-run-qwen4`: `EKLOW_BENCH_ATTN=1` runs QSA in the benches (they otherwise take llama.cpp's `attn_output`: the earlier "decode bench" and "bench-prefill" numbers
+  contain no attention at all, and with `--chunk 4096` the long case's dumps hold only 256 rows, so they are 256-row chunks), and `--profile` also reports the stages of the whole prompt
+  prefill (what the real prompt costs, QSA in it).
+
+**Prefill.** `eklow-qsa-test` (layer 3's real norms, a chunk of 4,096 at position 1,000, 16 batches of 256 rows, all kernels of the chunk): 117.6 ms before, 25.6 ms after;
+attend + merge of a 256-row batch 7.4 ms -> 1.28 ms (5.8x; 512 picks each). Chunks of 2,000 at 0: 39.1 -> 11.5 ms; of 2,999 at 3,001: 92.4 -> 17.9 ms. Through the engine
+(`--chunk 4096 --profile`, the whole prompt, the `attn` stage = projections + QSA + o-projection; the GPU-bound stage, the rest of the prompt's time was CPU experts under load):
+12k prompt 5.23 s -> 1.63 s (3.2x), 33k prompt 14.95 s -> 6.29 s (2.4x). Per 4,096-token chunk that is ~0.54 s at 12k (was 1.74 s) and ~0.79 s at 33k (was 1.87 s): the 2,000+ tok/s target
+(2.05 s a chunk for everything) is not reached by QSA alone at depth: what is left in it is the indexer's scores (~8 ms a layer and chunk at 12k, ~20 at 33k, fp32 on the vector units) and the
+O(n) `stage_from_host` (1.6 ms a layer at 12k, 4.4 at 33k).
+
+**Decode** (`eklow-qsa-test --depth`, one query, 2,048 cache slots, a layer's kernels in us; before / after): at 12k prep 10.6 -> 8.4, scores 30.9 -> 21.3, select 24.5 -> 26.9, resolve 25.9 -> 28.8,
+attend 85.1 -> 44.7, merge 10.0 -> 22.3: sum 195 -> 160; at 33k sum 275 -> 206 (scores 59 -> 31, attend 97 -> 47, merge 11 -> 24); at 300k 564 -> 409 (scores 289 -> 122, select 117 -> 131,
+attend 86 -> 63). A decode token has ten of them: ~0.4-1.5 ms of ~42 ms. The new attend does not help a single row as it does a batch: with R = 1 and no K/V work at all it still takes ~50 us
+(attend + merge; 129 / 65 / 33 / 16 splits 57 / 47 / 53 / 84 us at 12k), so a decode row is bound by the chain a thread runs for one chunk (its ~1,500 instructions at a few threads an EU),
+not by bytes; the merge costs more than the old one (a loop over 65 splits against 33).
+**Verify block** (12k, 2,048 slots, the layer's kernels summed, wall in brackets): 1 row 168 (207) us, 2 rows 194 (232), 3 rows 236 (280) against 2 x 207 and 3 x 207 one after the other: the
+second row costs +25 us a layer instead of +207, i.e. ~0.25 ms a verify block over ten layers instead of ~2 ms (33k: 197 -> 225 wall; 300k: 405 -> 493). The 55.5 against 39.6 ms of a 2-row against
+a 1-row block (DECISIONS Q3) is therefore almost all the experts and the rest of the layers, not QSA: `eklow-engine-mtp-qwen4 rows` ran under 4x CPU load here (1 row 191 ms, 2 rows 262 ms,
+plain decode 184 ms; unusable as absolute numbers) and has to be repeated on a quiet machine.
+
+**Card memory QSA holds** (`qwen4 qsa extras: ...` at construction; production's shape = 2 slots, MTP layer, pool 300,000, max_ctx 262,144, `--batch` 2,048; the same formula, MiB):
+pooled keys 403 -> 201 (fp16), decode caches 276 (2,048 slots a (layer, slot): unchanged), prefill stage 392 -> 102 (16,384 blocks + the windows' buffers), attention partials 133 -> 8,
+scores 64 -> 16, per-row buffers (q, k, v, gate packed, fp32 q) 140 -> 29 (what remains: raw indexer keys and queries, q tiles, the indexer's activations), indexer weights 28:
+**~1,445 MiB -> ~662 MiB at rest, and the same at peak** (every buffer is allocated at construction; nothing is allocated in a step). The decode caches are the rest worth looking at: 1,024 slots
+would give back 138 MiB for 3x the decode misses (DECISIONS qsa-acc: 67-127 a (layer, step) against 21-59). The pinned host pool is unchanged (4.38 GiB for 300k positions).
+
+**Did not help / dropped.** (1) First `AttnX` (a thread a (query, KV head, dim quarter), 64 GRF of output a thread): 10.5 ms a 256-row batch against the old 7 ms; ablations (K work 5.4 ms, V 3.2,
+the P transposition 2.1 of 6.5) and 7 KB of spills said the thread's registers were the cost; converting the pages' int8 a 16-byte region at a time (the `A` tiles) was ~2x slower than the
+group at once but the group's 1 KB of fp16 spilled too (8.5 ms). The work-group of 8 threads (32 dims each, the scores' partials through shared local memory, no spills) took 1.2 ms.
+(2) A fixed 129 splits for one row (the first version of `merge_x` looped over all of them: 98 us; the four-lane-group version ~22). (3) Not done: batching the two slots' decode rows
+into one set of launches (rows of different slots have their own caches, rings and page tables: the kernels would need per-row descriptors; a launch is ~5-10 us and an in-order queue runs
+them one after the other, so the gain is the merge/attend latency of one of the two, ~0.1 ms a layer); the indexer's scores on dpas (the pooled keys are indexed by page, so a B tile of 8 blocks is
+a gather); select over several work-groups (a decode row's 131 us at 300k, 27 us at 12k); union-sharing of picks across a prefill batch (neighbours share ~55% of picks pairwise but a 16-query union is
+3.4-4x one query's 512 blocks on the 4090's decode picks: the attend is now near the L2's bandwidth, ~650 GB/s of K/V reads).
+
+**Rows and exactness.** A row's bits no longer depend on its batch-mates (same split count for 1-64 rows, picks' count irrelevant), but the prefill batch (256 rows, 2 splits) differs from a decode row (65 splits). The Q3
+`verify` test (verify rows against a plain chunk of the accepted tokens, bit for bit) failed 2 of 3 modes with the first version for that reason; chunks of up to 8 rows (`kDecodePathRows`) now take the decode path
+(cache, `resolve_rows`), and it passes exactly (136/136, 117/117, 83/83 exact). Verify blocks never use the stage (the 1.67 ms `stage_kernel` a layer the decode worker traced in a 2-row step is the stage path of a 2-row chunk
+that is not marked verify, or an older tree: in this tree a verify block costs the scores/select/attend of its rows and one lookup). There is no host readback per layer in `Qsa::attention` (readbacks only with the test hooks); the
+host's per-layer work is ~9 launches, `resolve`'s misses are decided and gathered on the card. A launch-free decode (one kernel for resolve+gather+attend) was not tried.
+
+**Checks.** `eklow-qsa-test`, `eklow-qsa-mrope-test`: all within tolerance (attention 5.7e-5 .. 3.6e-4 rms against the dequantized pages, pooled keys 2.1e-4 (fp16), 0 wrong picks of 15-31k, windowed against whole 1.2-1.8e-4,
+decode in groups of 1-3 rows through the page-by-page cache check). Q3 (`eklow-engine-q3-qwen4`, real profile): straight, two, snapshot, verify: all passed. Engine against Q0, `--qsa`: short top-1 51/64, KL 0.151, decode KL 0.035;
+tools chunks 128 / 256 / 512: top-1 58 / 56 / 55, KL 0.106 / 0.124 / 0.116, decode steps fed llama.cpp's tokens KL 0.034 / 0.040 / 0.048, picks overlap 1.0000; MTP `check` 71/74 (worst rel 0.14); MTP `accept` k = 1 / 2 / 3 on gsm8k-00 +
+house-01: 1.84 / 2.35 / 2.67 tokens a verify (machine under load: 54 / 67 / 76 ms a step). **Not run through the engine:** the windowed prefill (`EKLOW_QSA_STAGE_BLOCKS=2048` on the deep case; queued, the card was busy; only the kernel-level
+windowed-against-whole test ran), and the 2,000 tok/s / 50 tok/s server-level protocol.
 
 ## 2026-12-04 — Qwen 4 decode, first round (branch qwen4/opt-decode): where a token goes, and what moved it
 

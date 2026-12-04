@@ -6,7 +6,7 @@
 // What lives where (DECISIONS 2026-12-03):
 //   host (pinned)  the K/V of every cell, int8 with an fp16 scale per 64 values: one 4,224-byte PAGE a block of 4 cells,
 //                  per layer, in one pool the sequences share (a sequence's logical block b is page ptab[b])
-//   card           the pooled indexer keys (fp32 [pages][128], indexed by page, so sequences share them too), the 4 raw keys of
+//   card           the pooled indexer keys (fp16 [pages][128], indexed by page, so sequences share them too), the 4 raw keys of
 //                  the block in progress, and a CACHE of pages per (layer, sequence): the blocks a decode step picks are looked
 //                  up there and only the missing ones cross PCIe (one work-group a block, reading host memory as kvgather does)
 //
@@ -17,10 +17,13 @@
 //     select          the top 512 of them
 //     resolve         the cache lookup of the 512 picks and the tail block, victims for the misses (least recently used)
 //     gather          the misses' pages from host memory into their cache slots
-//     attend, merge   softmax over the picked cells (split over blocks, merged by log-sum-exp), times sigmoid of the gate
-// A prefill chunk runs the same kernels for R queries at once; the cache is replaced by a STAGE of the layer's whole K/V
-// (identity slots: block b at slot b) that the chunk fills with its own cells and `stage_from_host` fills with the earlier ones, and
-// `select`'s picks are the slots directly. All of them only enqueue on an in-order queue.
+//     attend, merge   softmax over the picked cells (split over the picks' blocks, merged by log-sum-exp), times sigmoid of the gate; on the
+//                     matrix units for the K int8 / V fp16 pages (see AttnX in qsa.cpp: a work-group of 8 threads a (query, KV head, split),
+//                     the scores' partials through shared local memory, the same kernel for decode and prefill)
+// A verify block's few rows go through the decode kernels together (resolve_rows: one step, a block several rows pick looked up once).
+// A prefill chunk runs the same kernels for R queries at once; the cache is replaced by a STAGE of the layer's K/V (identity slots: block b
+// at slot b) that the chunk fills with its own cells and `stage_from_host` fills with the earlier ones, and `select`'s picks are the slots
+// directly. A chunk reaching past the stage's blocks goes through it a window at a time (AttnWindow). All of them only enqueue on an in-order queue.
 #pragma once
 
 #include <sycl/sycl.hpp>
@@ -96,13 +99,13 @@ void reset_cache(sycl::queue& q, Cache& c);
 void free_cache(sycl::queue& q, Cache& c);
 
 // The card-side indexer state of one (layer, sequence): the 4 raw keys of the block in progress, by position % 4.
-// The pooled keys are the layer's, indexed by page (`pooled` of `pages` rows of 128 fp32).
+// The pooled keys are the layer's, indexed by page (`pooled` of `pages` rows of 128 fp16).
 struct Indexer {
   float* ring = nullptr;      // [4][128]
-  float* pooled = nullptr;    // [pages][128]
+  sycl::half* pooled = nullptr;  // [pages][128] fp16
   int32_t* ring_pos = nullptr;  // [3]: the M-RoPE position (t, row, column) of the first member of the block in progress (RPos calls only)
 };
-Indexer alloc_indexer(sycl::queue& q, float* pooled_shared);  // only the ring; the pooled array is the layer's, shared
+Indexer alloc_indexer(sycl::queue& q, sycl::half* pooled_shared);  // only the ring; the pooled array is the layer's, shared
 void free_indexer(sycl::queue& q, Indexer& i);
 
 // Where a call's K/V go besides the host: the cache (slot = map[block], skipped when -1) or a stage (identity slots).
@@ -113,11 +116,11 @@ struct Mirror {
 
 // ---- the kernels ------------------------------------------------------------------------------------------------------------
 
-// R tokens at positions pos0 .. pos0 + R - 1 of one sequence. qfull [R][16][512] ([q | gate] a head), k and v [R][2][256]: the
+// R tokens at positions pos0 .. pos0 + R - 1 of one sequence. qfull [R][16][512] ([q | gate] a head; rows q_stride floats apart), k and v [R][2][256] (rows kv_stride apart): the
 // projections' outputs. Writes q [R][16][256] (normed, roped), gate [R][16][256] (as projected), and the quantized K/V of each token
 // into page ptab[pos / 4] of `host` at cell pos % 4 and into `mirror`.
 void prep(sycl::queue& q, const Weights& w, const Rope& rope, const float* qfull, const float* k, const float* v, int64_t pos0, int R,
-          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out, RPos rpos = {});
+          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out, RPos rpos = {}, sycl::half* qb_out = nullptr, int64_t q_stride = 8192, int64_t kv_stride = 512);
 
 // The indexer's raw keys kraw [R][128] of the same tokens: into the ring, and for each block the call completes, its pooled key
 // into pooled[ptab[block]]. R == 1 is one launch, more are two.
@@ -140,9 +143,15 @@ void select(sycl::queue& q, const float* scores, int64_t stride, int64_t pos0, i
 // increases by one each call of a (layer, sequence).
 void resolve(sycl::queue& q, Cache& cache, const int32_t* sel, const int32_t* n_sel, int64_t pos, int32_t step, int32_t* slots,
              int32_t* tail_cells, int32_t* miss);
+// Decode for R (1 .. kResolveRows) consecutive rows of one slot at positions pos0 .. pos0 + R - 1 (a verify block), one step for all of them:
+// sel [R][kTop], n_sel [R] from select. slots [R][kEntries] (the slot of each pick, -1 past n_sel[i], and at [kTop] the tail block's), tail_slot [R],
+// tail_cells [R]; the misses (one entry a distinct block) go to `miss` [2 * R * kEntries], their count to cache.ctl[0].
+constexpr int kResolveRows = 3;
+void resolve_rows(sycl::queue& q, Cache& cache, const int32_t* sel, const int32_t* n_sel, int64_t pos0, int R, int32_t step, int32_t* slots, int32_t* tail_slot,
+                  int32_t* tail_cells, int32_t* miss);
 // Copies the missed pages from host memory into their slots, one work-group a page; launches kEntries groups, the ones past the
 // count do nothing.
-void gather(sycl::queue& q, const Cache& cache, const int32_t* miss, const int32_t* ptab, const HostPool& host);
+void gather(sycl::queue& q, const Cache& cache, const int32_t* miss, const int32_t* ptab, const HostPool& host, int max_miss = kEntries);
 
 // A prefill chunk's stage: block b's page at stage + b * kPageBytes, for the blocks before the chunk, from the host pool.
 void stage_from_host(sycl::queue& q, uint8_t* stage, const int32_t* ptab, int64_t n_blocks, const HostPool& host);
@@ -157,16 +166,30 @@ struct Picks {
   const int32_t* tail_cells;// [R]
 };
 constexpr int kPickSplits = 32, kSplits = kPickSplits + 1;  // 16 blocks a split, and one for the tail block
-struct AttnScratch {  // [R][kHeads][kSplits] m and l, [R][kHeads][kSplits][256] o
+struct AttnScratch {  // the matrix-unit kernel: partials of up to kMaxSplitRows (R x splits) rows: m and l [rows][16], o [rows][16][256]; the scalar kernel's [R][16][kSplits]
   float *m = nullptr, *l = nullptr, *o = nullptr;
 };
+constexpr int kMaxSplitRows = 512, kMaxSplits = 65;  // (R x splits) rows of partials, and the most splits a row gets (the merge reads them all; 33 to 129 measured within noise of each other, 65 a little ahead)
 AttnScratch alloc_attn_scratch(sycl::queue& q, int R);
 void free_attn_scratch(sycl::queue& q, AttnScratch& s);
 
+// A prefill chunk whose layer's K/V do not all fit the stage goes through it a window of blocks at a time (the stage holds blocks w0 ..
+// w0 + wn - 1 as slots 0 ..; entries of Picks are block ids, those outside the window are skipped). Windows run in order over the same rows, one
+// thread a (row, KV head, quarter) with no splits: the first has carry_in false, all but the last carry_out (the output rows hold the unnormalized
+// O, cm / cl [R][16] the running maximum and sum), the last finishes the heads.
+struct AttnWindow {
+  int32_t w0 = 0, wn = INT32_MAX;
+  bool carry_in = false, carry_out = false;
+  float *cm = nullptr, *cl = nullptr;
+};
 // att [R][16][256] = softmax(q . K / 16) V over each query's cells (picks, then the tail's valid cells), times sigmoid(gate).
-void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gate, const Picks& p, int R, AttnScratch& s, float* att);
+// With the K int8 / V fp16 format (kKvMode 4) this is the matrix-unit kernel: it reads `qb`, prep's qb_out (q / 16 as fp16 B tiles of the
+// scores' dpas), and `qv` is not read; `max_full` bounds the picks' count of every row (the kernel's loop length). Other formats: the scalar kernel.
+void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gate, const Picks& p, int R, AttnScratch& s, float* att,
+            const sycl::half* qb = nullptr, int max_full = kTop, int64_t gate_rs = kHeads * kDim, int64_t gate_hs = kDim, const AttnWindow* win = nullptr);
 
 // A measuring hook as hc's.
 extern std::vector<sycl::event>* g_event_log;
+extern int g_attx_dbg, g_attx_var, g_attx_splits;  // bench only: ablations, code variants and a fixed split count of the matrix-unit attend
 
 }  // namespace eklow::qsa

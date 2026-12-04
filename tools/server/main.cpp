@@ -691,8 +691,9 @@ int main(int argc, char** argv) {
     std::unique_ptr<text::InklingTokenizer> itok;
     std::unique_ptr<text::QwenTokenizer> qtok;
     if (qwen4) {
-      // Q4 of the port (DECISIONS 2026-12-03): text and tools through the ported template, parser and tool grammar. Its vision
-      // tower and the MTP head / DFlash 2 draft are later milestones; its K/V lives in the QSA pool (--kv-pool), not on a disk cache.
+      // Text and tools through the ported template, parser and tool grammar (DECISIONS 2026-12-03/04), images with --mmproj (Q5),
+      // speculative decoding with its own MTP head (--mtp, Q6; no --draft file); its K/V lives in the QSA pool (--kv-pool), with
+      // snapshots in host memory, not on a disk cache.
       if (mtp && (mtp_k < 1 || mtp_k > 7)) throw std::runtime_error("--mtp-k is 1 to 7");
       if (!prefix_dir.empty() || kv_int8 || preserve_thinking || !draft_path.empty())
         throw std::runtime_error("Qwen 4 35B-A3B is served without --prefix-cache, --kv-int8, --preserve-thinking (a request's own preserve_thinking works) and --draft (it comes later)");
