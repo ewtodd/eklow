@@ -452,19 +452,31 @@ void Engine::release(int slot) {
   extras_->release(slot);
 }
 
+namespace {
+// The engine thread has nothing else to do while it waits for the card (the routing of a layer's cold experts, the end of a step, the logits):
+// it polls the event instead of sleeping on it (a blocking wait costs a wake-up each time: 29 cold layers a step, 33.9 -> 30.9 ms a step on
+// fiona). EKLOW_COLD_SPIN=0 sleeps as before.
+bool spin_waits_on() {
+  static const bool on = [] {
+    const char* e = std::getenv("EKLOW_COLD_SPIN");
+    return !(e && e[0] == '0');
+  }();
+  return on;
+}
+void spin_wait_event(sycl::event e) {
+  if (!spin_waits_on()) return e.wait();
+  while (e.get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete) _mm_pause();
+  e.wait();  // (the completed event's bookkeeping)
+}
+}  // namespace
+
 void Engine::cold(const Layer& L, int64_t T, sycl::event packed) {
   const int64_t E = cfg_.n_embd, NU = cfg_.n_expert_used, F = cfg_.n_ff_exp;
   static const bool timing = std::getenv("EKLOW_STEP_TIMING") != nullptr;
   static const bool skip_cold = std::getenv("EKLOW_SKIP_COLD") != nullptr;  // timing only: the cold experts are not run (the output is wrong)
   if (skip_cold) return;
   const auto tc0 = std::chrono::steady_clock::now();
-  // EKLOW_COLD_SPIN=1: poll the routing kernel's event instead of sleeping on it (a blocking wait costs a wake-up; the host has nothing else to do here)
-  static const bool spin_wait = std::getenv("EKLOW_COLD_SPIN") != nullptr;
-  if (spin_wait) {
-    while (packed.get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete) _mm_pause();
-  } else {
-    packed.wait();
-  }
+  spin_wait_event(packed);
   const auto tc1 = std::chrono::steady_clock::now();
   // the step's cold pairs by expert, so that each cold expert's weights are read once for all its tokens
   std::vector<std::vector<std::pair<int32_t, int32_t>>> by(L.cold_ref.size());
@@ -834,7 +846,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   }
   if (pend) extras_->hc_combine_to(q_, xc, pend, inj_, T, x_);  // the last layer's combine, into x_ whichever buffer the streams are in
   const auto t_submitted = std::chrono::steady_clock::now();
-  q_.wait();
+  spin_wait_event(q_.ext_oneapi_submit_barrier());
   gdn::free_plan(q_, plan);
   (void)t_work0;
   // EKLOW_PLACEMENT_LOG: the card's lowest free memory after a step (what the driver and the kernels took after the experts' placement)
@@ -864,7 +876,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     xmx::matmul(q_, act_head_, head_w_, logits_ + r0 * V);
   }
   std::vector<float> out(size_t(R * V));
-  q_.memcpy(out.data(), logits_, out.size() * sizeof(float)).wait();
+  spin_wait_event(q_.memcpy(out.data(), logits_, out.size() * sizeof(float)));
   if (dump && dump->wants("result_output")) dump->put("result_output", out, {V, R});
   if (step_timing) {
     std::fprintf(stderr, "step: the layers were submitted after %.2f ms\n", std::chrono::duration<double, std::milli>(t_submitted - t_step0).count());
