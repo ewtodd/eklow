@@ -6415,7 +6415,7 @@ wait before each later sub-batch's `ple`). Before the second fix tools' KL was 0
 **Checks** (fiona, production placement, `--qsa`, EKLOW_COLD_CARD_MIN=16 so that the card path runs, group = 4 x chunk): Q0 short chunk 128: top-1 50, KL 0.1459, decode KL 0.0203 (no group
 52, 0.1410, 0.0187); tools chunks 128/256/512: KL 0.268/0.285/0.257 (top-1 54/55/55), decode KL 0.047/0.040/0.046 (no group: 0.320/0.270/0.267, 52/55/53, decode 0.042/0.047/0.031): no
 shift. `eklow-engine-q3-qwen4` all modes: 27 PASS, pool passed, 0 failed (bit for bit as before; also with the cache on, below). `eklow-engine-mtp-qwen4 check` top-1 70/74 (71/74
-before: worst rel 0.179 against 0.14, noise), `accept` k=1/2/3 1.95/2.42/2.65 tokens a verify. `serve_test_qwen4.py` with groups and the cache off: see below.
+before: worst rel 0.179 against 0.14, noise), `accept` k=1/2/3 1.95/2.42/2.65 tokens a verify. `serve_test_qwen4.py` (production arguments, groups on, cache off): all ok (tools, efforts, streaming, cached prefix 10,508 of 10,528, two at once, cancel, end of turn x8: 0 bad); the large image request answered.
 
 **Server prefill by group** (`tools/bench/qwen4-server.sh OUT 48 --batch 4096 --chunk 4096 --group N`, the cold 12,253-token prompt, production's arguments, prefill tok/s as the server logs it).
 fiona is shared: other workers' builds and tests (load 4-10) cut the numbers by up to half (decode with them 3.8-30), so read the best of several runs as the quiet figure:
