@@ -13,7 +13,7 @@
 
 namespace eklow::attn {
 
-// EKLOW speed work: when set, attend appends each of its kernels' events here (eklow-attn-test, eklow-engine-run-inkling).
+// EKLOW speed work: when set, attend appends each of its kernels' events here (eklow-attn-test).
 std::vector<sycl::event>* g_event_log = nullptr;
 
 namespace {
@@ -127,100 +127,12 @@ inline esimd::simd<sycl::half, 128> v_tile(const void* base, const sycl::half* s
 template <bool Q8>
 constexpr int kElem = Q8 ? 1 : 2;
 
-// Inkling's relative-position bias (DECISIONS 2026-11-24, M2): a score of row r (position p) against key j gains
-// R[r] . table[p - j] for p - j < extent. The 16 products of a score are one dpas (K = 16) of the row's R (A operand,
-// fp16) against 8 distances of the table (B operand), so a thread's rows get the bias of every distance their block of
-// 16 keys spans from 3 dpas of repeat count RPT, instead of 16 MACs a score on the vector units. The table is kept
-// reversed, in u = extent + 31 - d, in VNNI tiles of 8 consecutive u with 4 tiles of zeros on each side: a row's 16
-// keys then are 16 consecutive u (ascending with the key), distances past the extent read zeros, and clamping the tile
-// index into the table needs no branch. A thread's rows are RPT consecutive rows (at most 2 tokens, whose positions
-// differ by at most 1, as consecutive tokens of a chunk do): their windows start at most 1 apart, and 3 tiles (24
-// values) cover every 16-key window.
-constexpr int kBiasPad = 32;
-constexpr int kBiasRows = 4;
-struct BiasArgs {
-  const sycl::half* rt = nullptr;   // R tiles [tile][8 rows][16] fp16, the A operands
-  const sycl::half* tv = nullptr;   // the table's tiles
-  const float* sink = nullptr;      // [n_tok][n_head]
-  int32_t n_tiles = 0, extent = 0;  // tiles of tv, the table's extent
-  const float* table = nullptr;     // the table, fp32 [extent][16]
-  const sycl::half* tv8 = nullptr;  // the segment path's: the table at 8 alignments (bias_table8)
-};
-
-// out[i][k]: the bias of the thread's row i against key key0 + k. pr: the rows' positions (padding rows carry pmin),
-// pmin and pmax over the valid rows.
-template <int RPT>
-inline void row_bias(esimd::simd<float, 16>* out, const esimd::simd<sycl::half, 16 * RPT>& A, const BiasArgs& ba, const int32_t* pr,
-                     int32_t pmin, int32_t pmax, int32_t key0) SYCL_ESIMD_FUNCTION {
-  const int32_t u0 = ba.extent + kBiasPad - 1;
-  const int32_t ustart = u0 - pmax + key0, uend = u0 - pmin + key0 + 15;
-  if (uend < kBiasPad) {  // every distance is past the extent
-#pragma unroll
-    for (int i = 0; i < RPT; ++i) out[i] = 0;
-    return;
-  }
-  const int32_t tb = ustart >> 3;
-  esimd::simd<float, 8 * RPT> C[3];
-#pragma unroll
-  for (int q = 0; q < 3; ++q) {
-    const int32_t t = std::min(std::max(tb + q, 0), ba.n_tiles - 1);
-    const esimd::simd<sycl::half, 128> B = esimd::block_load<sycl::half, 128>(ba.tv + t * 128);
-    C[q] = xmxd::dpas<8, RPT, float>(esimd::simd<float, 8 * RPT>(0), B, A);
-  }
-#pragma unroll
-  for (int i = 0; i < RPT; ++i) {
-    esimd::simd<float, 24> w;
-    w.select<8, 1>(0) = C[0].template select<8, 1>(i * 8);
-    w.select<8, 1>(8) = C[1].template select<8, 1>(i * 8);
-    w.select<8, 1>(16) = C[2].template select<8, 1>(i * 8);
-    out[i] = w.select<16, 1>(u0 - pr[i] + key0 - tb * 8);
-  }
-}
-
-// The thread's softmax state for Inkling's layers (B): per row the running maximum and sum start at the sink (the sink
-// is a key of that logit and a zero value), the positions the bias needs, and the row's R as the A operand.
-template <int RPT>
-struct BiasRows {
-  const sycl::half* a_src = nullptr;  // the rows' R, loaded as the bias needs it (from the cache) rather than kept in registers
-  int32_t pr[RPT], pmin = std::numeric_limits<int32_t>::max(), pmax = -1;
-  // hi: the rows' last keys (-1 for padding rows); sink_at(i): the row's sink; first: this thread's work holds the
-  // sink (the first split).
-  template <class SinkAt>
-  void init(const int32_t* hi, const BiasArgs& ba, const sycl::half* a_src, bool first, float* m, float* l, SinkAt sink_at) SYCL_ESIMD_FUNCTION {
-#pragma unroll
-    for (int i = 0; i < RPT; ++i) {
-      pr[i] = hi[i];
-      if (hi[i] >= 0) {
-        pmin = std::min(pmin, hi[i]), pmax = std::max(pmax, hi[i]);
-        if (first) m[i] = sink_at(i), l[i] = 1;
-      }
-    }
-    if (pmax < 0) return;
-#pragma unroll
-    for (int i = 0; i < RPT; ++i)
-      if (pr[i] < 0) pr[i] = pmin;
-    this->a_src = a_src;
-    (void)ba;
-  }
-  // The bias of rows i0 .. i0 + NR - 1 against the 16 keys from key0 (zero for a thread without rows).
-  template <int NR>
-  void group(const BiasArgs& ba, int32_t key0, int i0, esimd::simd<float, 16>* out) SYCL_ESIMD_FUNCTION {
-    if (pmax < 0) {
-#pragma unroll
-      for (int i = 0; i < NR; ++i) out[i] = 0;
-      return;
-    }
-    const esimd::simd<sycl::half, 16 * NR> a = esimd::block_load<sycl::half, 16 * NR>(a_src + 16 * i0);
-    row_bias<NR>(out, a, ba, pr + i0, pmin, pmax, key0);
-  }
-};
-
 // Index arithmetic below is in 32 bits with the query group size a template parameter: DG2 has no
 // integer division, and 64-bit divisions by runtime values were library calls that cost more than
 // a decode step's whole attention.
 // R: the tokens carry their own first keys (Tokens::lo). Without, the kernel is the one decode runs, which reading
 // them cost registers (int8 global decode +6%, 2026-10-27).
-template <int D, int G, bool Q8, int S, bool R = false, bool BI = false>
+template <int D, int G, bool Q8, int S, bool R = false>
 struct Flash {
   static constexpr int P = D / S;          // threads per tile
   static constexpr int RPT = kRows / P;    // rows each thread runs the softmax for
@@ -242,7 +154,6 @@ struct Flash {
   float* out;
   float* part;
   const int32_t* lo_of = nullptr;  // Tokens::lo
-  BiasArgs ba = {};  // BI: Inkling's bias and sink
 
   // The physical page (this K/V head's part of it) holding position `key`, as a page index.
   int32_t head_page(int32_t slot, int32_t kvh, int32_t key) const SYCL_ESIMD_FUNCTION {
@@ -306,12 +217,6 @@ struct Flash {
       m[i] = kNegBig;
       l[i] = 0;
     }
-    BiasRows<RPT> br;
-    if constexpr (BI)
-      br.init(hi, ba, ba.rt + tile * 128 + j * 16 * RPT, s == 0, m, l, [&](int i) SYCL_ESIMD_FUNCTION {
-        const int32_t r = r0 + j * RPT + i;
-        return ba.sink[(base + r / G) * n_head + kvh * G + r % G];
-      });
     esimd::simd<float, 64> O[DG];
 #pragma unroll
     for (int g = 0; g < DG; ++g) O[g] = 0;
@@ -341,15 +246,11 @@ struct Flash {
           s1 += esimd::slm_block_load<float, 8 * RPT>(kScores + t * 512 + 256 + j * RPT * 32);
         }
         const esimd::simd<int, 16> key(key0, 1);
-        esimd::simd<float, 16> bg[kBiasRows];
 #pragma unroll
         for (int i = 0; i < RPT; ++i) {
           esimd::simd<float, 16> sc;
-          if constexpr (BI)
-            if (i % kBiasRows == 0) br.template group<kBiasRows>(ba, key0, i, bg);
           sc.select<8, 1>(0) = s0.template select<8, 1>(i * 8);
           sc.select<8, 1>(8) = s1.template select<8, 1>(i * 8);
-          if constexpr (BI) sc += bg[i % kBiasRows];
           sc.merge(sc, esimd::simd<float, 16>(-std::numeric_limits<float>::infinity()), (key <= hi[i]) & (key > wlo[i]));
           const float mx = std::max(m[i], esimd::hmax<float>(sc));
           const esimd::simd<float, 16> p = esimd::exp(sc - mx);
@@ -409,7 +310,7 @@ struct Flash {
 // pieces in their registers and store them while the compute threads are past the point of
 // reading the old ones. Per block, between the two barriers of the score exchange: K of block b+1
 // (block b's Q.K^T is done) and V of block b (block b-1's P.V is done).
-template <int D, int G, int QT, bool Q8, bool BI = false>
+template <int D, int G, int QT, bool Q8>
 struct FlashGroup {
   static constexpr int P = D / kSlice, NC = QT * P, L = 16, NT = NC + L;
   static constexpr int RPT = kRows / P, DC = kSlice / 16, DG = kSlice / 8;
@@ -430,7 +331,6 @@ struct FlashGroup {
   int32_t pages, window, n_head_kv, n_head;
   float* out;
   const int32_t* lo_of = nullptr;
-  BiasArgs ba = {};
 
   int32_t head_page(int32_t slot, int32_t kvh, int32_t key) const SYCL_ESIMD_FUNCTION {
     const int32_t logical = key / int32_t(kPage);
@@ -547,12 +447,6 @@ struct FlashGroup {
       m[i] = kNegBig;
       l_[i] = 0;
     }
-    BiasRows<RPT> br;
-    if constexpr (BI)
-      br.init(hi, ba, ba.rt + tile * 128 + j * 16 * RPT, true, m, l_, [&](int i) SYCL_ESIMD_FUNCTION {
-        const int32_t r = r0 + j * RPT + i;
-        return ba.sink[(base + r / G) * n_head + kvh * G + r % G];
-      });
     esimd::simd<float, 64> O[DG];
 #pragma unroll
     for (int g = 0; g < DG; ++g) O[g] = 0;
@@ -582,15 +476,11 @@ struct FlashGroup {
           s1 += esimd::slm_block_load<float, 8 * RPT>(kScores + (qi * P + t) * 512 + 256 + j * RPT * 32);
         }
         const esimd::simd<int, 16> key(b * kKeys, 1);
-        esimd::simd<float, 16> bg[kBiasRows];
 #pragma unroll
         for (int i = 0; i < RPT; ++i) {
           esimd::simd<float, 16> sc;
-          if constexpr (BI)
-            if (i % kBiasRows == 0) br.template group<kBiasRows>(ba, b * kKeys, i, bg);
           sc.select<8, 1>(0) = s0.template select<8, 1>(i * 8);
           sc.select<8, 1>(8) = s1.template select<8, 1>(i * 8);
-          if constexpr (BI) sc += bg[i % kBiasRows];
           sc.merge(sc, esimd::simd<float, 16>(-std::numeric_limits<float>::infinity()), (key <= hi[i]) & (key > wlo[i]));
           const float mx = std::max(m[i], esimd::hmax<float>(sc));
           const esimd::simd<float, 16> p = esimd::exp(sc - mx);
@@ -662,16 +552,12 @@ constexpr int64_t kSegMinTokens = 64;
 // Statistics of one K/V head's segments over a chunk, per row of R (padded to 256): tile maxima and sums and the
 // tiles' factors [tile][row], the output's factor, running maximum and sum [row], and the running output [row][D].
 // A chunk's K/V heads run one after the other on the same buffers, so that they do not grow with the heads.
-// The tiles are of TS keys (the template's of SegQK): 128, or 32 (each thread's own, for head 128). With TS 32 there is no beta:
-// SegPV computes each tile's factor from its maximum and the row's new one (beta_tiles 0), so that the statistics of all 8 of
-// Inkling's K/V heads fit the lent memory beside their probabilities.
+// The tiles are of 128 keys (SegQK's).
 struct SegStats {
   float *mt, *lt, *beta, *alpha, *mrun, *lrun, *orun;
-  static size_t floats(int64_t R, int64_t D, int64_t tiles = kSegTiles, int64_t beta_tiles = kSegTiles) {
-    return size_t(R * (2 * tiles + beta_tiles + 3 + D));
-  }
-  SegStats(float* s, int64_t R, int64_t tiles = kSegTiles, int64_t beta_tiles = kSegTiles) {
-    mt = s, lt = mt + tiles * R, beta = lt + tiles * R, alpha = beta + beta_tiles * R;
+  static size_t floats(int64_t R, int64_t D) { return size_t(R * (3 * kSegTiles + 3 + D)); }
+  SegStats(float* s, int64_t R) {
+    mt = s, lt = mt + kSegTiles * R, beta = lt + kSegTiles * R, alpha = beta + kSegTiles * R;
     mrun = alpha + R, lrun = mrun + R, orun = lrun + R;
   }
 };
@@ -852,181 +738,7 @@ struct SegQK {
   }
 };
 
-// SegQK for head 128 (Inkling's full layers, DECISIONS 2026-11-26). Its K is 4 blocks of 32, so the general kernel's pipeline
-// of staged blocks, four barriers and one work-group a core was latency without work to hide it. Here:
-// - the work-group's 128 keys x 128 dimensions are staged once (32 KB: 16 key tiles x 8 depth tiles of 256 bytes, two a
-//   thread) behind one barrier, so that two work-groups share a core, and each thread loads its Q pieces from global memory
-//   (L1 serves the 4 threads of a row tile, and answers sooner than shared memory);
-// - no dpas sits under control flow on loaded values (that turns EU fusion off for the whole kernel: half the threads), and
-//   the epilogue works on 8-lane slices a row (64-lane temporaries beside the 64 accumulator registers spilled 1.9-9 KB);
-// - BAND: the work-groups whose keys come within the bias's extent of the chunk's rows (the host launches them apart): the
-//   bias is added on the matrix units straight into the scores, one dpas a distinct position among a tile's 8 rows (at
-//   most 4: 3 heads a token) with R's other rows zeroed, against the table's 8 consecutive distances from that position,
-//   which `tv8` (the table at each of the 8 alignments) gives as one load; then keys past each row's position are masked.
-//   Without BAND every key of the work-group is before every row's extent, so neither the bias nor a mask applies.
-// Rows, keys, P's layout and the statistics (each thread's 32 keys, TS 32) are SegQK's; tn0 offsets the key tiles.
-template <int G, bool Q8, bool BAND>
-struct SegQK128 {
-  static constexpr int D = 128, WM = 16, WN = 4;
-  static constexpr uint32_t kSlm = 16 * 8 * 256;
-  const sycl::half* qt;
-  const int32_t *slot_of, *pos_of, *table;
-  const void* kc;
-  const sycl::half* ks;
-  sycl::half* p;
-  float *mt, *lt;
-  int32_t pages, n_head_kv, base, rows, tph, R, seg0, kend, h0, tn0;
-  int32_t p_stride = 0, st_stride = 0;
-  const sycl::half* rt = nullptr;   // BAND: the chunk's R tiles, K/V head h's at + h * tph tiles
-  const sycl::half* tv8 = nullptr;  // BAND: the table's tiles at alignment o at + o * n_tiles tiles
-  int32_t n_tiles = 0, extent = 0;
-
-  void operator()(sycl::nd_item<3> it) const SYCL_ESIMD_KERNEL {
-    esimd::slm_init<kSlm>();
-    const int wi = int(it.get_local_id(1)), wj = int(it.get_local_id(2)), tid = wi * WN + wj;
-    const int32_t tm = int32_t(it.get_group(1)), tn = tn0 + int32_t(it.get_group(2)), hh = int32_t(it.get_group(0)), h = h0 + hh;
-    sycl::half* const p = this->p + hh * p_stride;
-    float* const mt = this->mt + hh * st_stride;
-    float* const lt = this->lt + hh * st_stride;
-    // Stage pieces tid * 2 and tid * 2 + 1: key tile j / 8 (8 keys), depth tile j % 8 (16 dimensions).
-    const int32_t slot = slot_of[base];
-#pragma unroll
-    for (int e = 0; e < 2; ++e) {
-      const int32_t j = tid * 2 + e, kt = j >> 3, dc = j & 7, key0 = seg0 + tn * 128 + kt * 8;
-      esimd::simd<sycl::half, 128> B = 0;
-      if (key0 < kend) {
-        const int32_t in_page = key0 % int32_t(kPage), hp = table[slot * pages + key0 / int32_t(kPage)] * n_head_kv + h;
-        const int32_t at = hp * int32_t(kPage * D) + ((in_page / 8) * (D / 16) + dc) * 128;
-        if constexpr (Q8) {
-          const esimd::simd<sycl::half, 8> sc = esimd::block_load<sycl::half, 8>(ks + hp * int32_t(kPage * D / 16) + ((in_page / 8) * (D / 16) + dc) * 8);
-          esimd::simd<sycl::half, 16> pat;
-          pat.select<8, 2>(0) = sc;
-          pat.select<8, 2>(1) = sc;
-          const esimd::simd<int8_t, 128> q8 = esimd::block_load<int8_t, 128>(static_cast<const int8_t*>(kc) + at);
-          B = esimd::simd<sycl::half, 128>(q8) * pat.replicate<8>();
-        } else {
-          B = esimd::block_load<sycl::half, 128>(static_cast<const sycl::half*>(kc) + at);
-        }
-      }
-      esimd::slm_block_store<sycl::half, 128>(uint32_t(kt * 8 + dc) * 256, B);
-    }
-    esimd::simd<float, 64> acc[2][4];
-#pragma unroll
-    for (int r = 0; r < 2; ++r)
-#pragma unroll
-      for (int c = 0; c < 4; ++c) acc[r][c] = 0;
-    const int32_t rt0 = tm * 32 + wi * 2;
-    // Row tiles past the head's (padding) read the head's last tile: their rows are past `rows` and never kept.
-    const int32_t ta = std::min(rt0, tph - 1), tb = std::min(rt0 + 1, tph - 1);
-    const sycl::half* a0 = qt + (h * tph + ta) * (kRows * D);
-    const sycl::half* a1 = qt + (h * tph + tb) * (kRows * D);
-    esimd::barrier();
-#pragma unroll
-    for (int dc = 0; dc < 8; ++dc) {
-      esimd::simd<sycl::half, 128> A[2];
-      A[0] = esimd::block_load<sycl::half, 128>(a0 + dc * 128);
-      A[1] = esimd::block_load<sycl::half, 128>(a1 + dc * 128);
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const esimd::simd<sycl::half, 128> B = esimd::slm_block_load<sycl::half, 128>(uint32_t((wj * 4 + c) * 8 + dc) * 256);
-#pragma unroll
-        for (int r = 0; r < 2; ++r) acc[r][c] = xmxd::dpas<8, 8, float>(acc[r][c], B, A[r]);
-      }
-    }
-
-    // Epilogue: this thread's rows are (rt0 + r)*8 + i, its keys key_t + c*8 + n.
-    const int32_t key_t = seg0 + tn * 128 + wj * 32;
-#pragma unroll
-    for (int r = 0; r < 2; ++r) {
-      const int32_t row0 = (rt0 + r) * 8;
-      if constexpr (BAND) {
-        int32_t pr[8], pmin = std::numeric_limits<int32_t>::max();
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          const int32_t row = row0 + i;
-          pr[i] = row < rows ? pos_of[base + row / G] : -1;
-          pmin = pr[i] >= 0 ? std::min(pmin, pr[i]) : pmin;
-        }
-        pmin = pmin == std::numeric_limits<int32_t>::max() ? 0 : pmin;
-        esimd::simd<sycl::half, 128> A = esimd::block_load<sycl::half, 128>(rt + (h * tph + (r ? tb : ta)) * 128);
-        const int32_t u0 = extent + kBiasPad - 1;
-        // Rolled (a constant trip count keeps EU fusion): unrolled, the 16 table loads were all issued ahead and spilled 9.6 KB.
-#pragma unroll 1
-        for (int sft = 0; sft < 4; ++sft) {
-          const int32_t ps = pmin + sft;
-          esimd::simd<sycl::half, 128> As;
-#pragma unroll
-          for (int i = 0; i < 8; ++i) As.select<16, 1>(i * 16) = A.select<16, 1>(i * 16) * sycl::half(pr[i] == ps ? 1.0f : 0.0f);
-#pragma unroll
-          for (int c = 0; c < 4; ++c) {
-            const int32_t U = u0 - ps + key_t + c * 8;  // the table position of key key_t + c*8 for a row at ps
-            const int32_t t = std::min(std::max(U >> 3, 0), n_tiles - 1);
-            const esimd::simd<sycl::half, 128> Bt = esimd::block_load<sycl::half, 128>(tv8 + ((U & 7) * n_tiles + t) * 128);
-            acc[r][c] = xmxd::dpas<8, 8, float>(acc[r][c], Bt, As);
-          }
-        }
-        // keys past the row's position (and past the last written one) are out; padding rows (-1) lose every key
-        const esimd::simd<int32_t, 8> kio(0, 1);
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-          const esimd::simd<int32_t, 8> key = kio + (key_t + c * 8);
-#pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            esimd::simd<float, 8> v = acc[r][c].template select<8, 1>(i * 8);
-            v.merge(esimd::simd<float, 8>(-std::numeric_limits<float>::infinity()), key > std::min(pr[i], kend - 1));
-            acc[r][c].template select<8, 1>(i * 8) = v;
-          }
-        }
-      }
-      esimd::simd<float, 8> m, l;
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const esimd::simd<float, 8> a0 = acc[r][0].template select<8, 1>(i * 8), a1 = acc[r][1].template select<8, 1>(i * 8),
-                                    a2 = acc[r][2].template select<8, 1>(i * 8), a3 = acc[r][3].template select<8, 1>(i * 8);
-        esimd::simd<float, 8> t = esimd::max(esimd::max(a0, a1), esimd::max(a2, a3));
-        m[i] = std::max(esimd::hmax<float>(t), kNegBig);
-      }
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const float mi = m[i];
-        esimd::simd<float, 8> sum = 0;
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-          const esimd::simd<float, 8> e = esimd::exp(esimd::simd<float, 8>(acc[r][c].template select<8, 1>(i * 8)) - mi);
-          acc[r][c].template select<8, 1>(i * 8) = e;
-          sum += e;
-        }
-        l[i] = esimd::reduce<float>(sum, std::plus<>());
-      }
-#pragma unroll
-      for (int q2 = 0; q2 < 2; ++q2) {
-        esimd::simd<sycl::half, 128> pt;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          pt.select<8, 1>(i * 16) = esimd::simd<sycl::half, 8>(acc[r][2 * q2].template select<8, 1>(i * 8));
-          pt.select<8, 1>(i * 16 + 8) = esimd::simd<sycl::half, 8>(acc[r][2 * q2 + 1].template select<8, 1>(i * 8));
-        }
-        esimd::block_store<sycl::half, 128>(p + ((rt0 + r) * (kSeg / 16) + tn * 8 + wj * 2 + q2) * 128, pt);
-      }
-      esimd::block_store<float, 8>(mt + (tn * 4 + wj) * R + row0, m);
-      esimd::block_store<float, 8>(lt + (tn * 4 + wj) * R + row0, l);
-    }
-  }
-};
-
-// The table [extent][16] fp32 at each of the 8 alignments, for SegQK128's bias: copy o's tile t holds u = 8 t + o + n, n < 8
-// (u as bias_table's: d = extent + kBiasPad - 1 - u, zero past the table), in the B layout (k / 2) * 16 + n * 2 + k % 2.
-size_t bias_table8_halves(int64_t extent) { return 8 * bias_table_halves(extent); }
-void bias_table8(sycl::queue& q, const float* table, int64_t extent, sycl::half* out) {
-  const int32_t ext = int32_t(extent), nt = int32_t((extent + 2 * kBiasPad) / 8);
-  log_ev(q.parallel_for(sycl::range<1>(bias_table8_halves(extent)), [=](sycl::id<1> id) {
-    const int32_t e = int32_t(id[0]), o = e / (nt * 128), t = (e / 128) % nt, w = e % 128, k = (w / 16) * 2 + w % 2, n = (w % 16) / 2;
-    const int32_t d = ext + kBiasPad - 1 - (t * 8 + o + n);
-    out[e] = sycl::half(d >= 0 && d < ext ? table[d * 16 + k] : 0.0f);
-  }));
-}
-
-template <int D, bool Q8, int TS = 128>
+template <int D, bool Q8>
 struct SegPV {
   static constexpr int WM = 16, WN = 4;
   // Per 32-key block: B pieces (16 dimension tiles x 2 key halves) then A pieces (32 row tiles x 2 key halves).
@@ -1039,7 +751,6 @@ struct SegPV {
   const sycl::half* vs;
   int32_t pages, n_head_kv, base, rows, R, seg0, kend, nb, first, h0;
   int32_t p_stride = 0, st_stride = 0;  // as SegQK's
-  const float *mt = nullptr, *mrun = nullptr;  // TS 32
 
   void operator()(sycl::nd_item<3> it) const SYCL_ESIMD_KERNEL {
     esimd::slm_init<kSlm>();
@@ -1049,16 +760,12 @@ struct SegPV {
     const float* const beta = this->beta + hh * st_stride;
     const float* const alpha = this->alpha + hh * st_stride;
     float* const orun = this->orun + hh * st_stride;
-    const float* const mt = this->mt + hh * st_stride;
-    const float* const mrun = this->mrun + hh * st_stride;
     const int32_t slot = slot_of[base];
     // Every thread stages one A piece (row tile tid / 2, keys 16 * (tid % 2) of the block) and threads below
     // 32 one B piece (dimension tile tn*16 + tid / 2, keys 16 * (tid % 2) of the block).
     const int32_t a_tile = tm * 32 + tid / 2;
     const sycl::half* a_src = p + (a_tile * (kSeg / 16) + tid % 2) * 128;
-    const float* a_beta = (TS == 32 ? mt : beta) + a_tile * 8;  // TS 32: the tiles' maxima, beta = exp(mt - mrun)
-    esimd::simd<float, 8> m_new = 0;
-    if constexpr (TS == 32) m_new = esimd::block_load<float, 8>(mrun + a_tile * 8);
+    const float* a_beta = beta + a_tile * 8;
     const int32_t dt = tn * 16 + tid / 2;
     esimd::simd<sycl::half, 128> Araw;
     esimd::simd<float, 8> Abeta;
@@ -1067,8 +774,7 @@ struct SegPV {
     int32_t nv = 0;  // positions of the B piece before kend
     auto load = [&](int b) SYCL_ESIMD_FUNCTION {
       Araw = esimd::block_load<sycl::half, 128>(a_src + b * 256);
-      Abeta = esimd::block_load<float, 8>(a_beta + (b / (TS / 32)) * R);
-      if constexpr (TS == 32) Abeta = esimd::exp(Abeta - m_new);
+      Abeta = esimd::block_load<float, 8>(a_beta + (b / 4) * R);
       const int32_t key0 = seg0 + b * 32 + (tid % 2) * 16;
       nv = tid < 32 ? std::clamp(kend - key0, 0, 16) : 0;
       if (nv > 0) {
@@ -1160,93 +866,60 @@ struct SegPV {
 };
 
 // One chunk's attention over the global cache in segments; qt holds its Q tiles (K/V head h's at + h * tph). The K/V heads
-// run one after the other on the scratch's buffers, or, when the scratch has lent memory that holds several heads' (Inkling's
-// full layers: their P.V alone would be 12 work-groups a head at 1,024-token chunks), that many in each launch. BI: Inkling's
-// bias (ba: the chunk's R tiles) and sink, which starts each row's softmax (m = sink, l = 1).
-template <int D, int G, bool Q8, bool BI = false>
+// run one after the other on the scratch's buffers.
+template <int D, int G, bool Q8>
 void run_segments(sycl::queue& q, const sycl::half* qt, const Tokens& tok, const Cache& c, int64_t n_head, const int64_t* ch, float* out,
-                  Scratch& scratch, const BiasArgs& ba = {}) {
+                  Scratch& scratch) {
   const int32_t base = int32_t(ch[0]), rows = int32_t(ch[2]), kend = int32_t(ch[4] + 1), kfirst = int32_t(ch[5]) / 32 * 32;
   const int32_t H2 = int32_t(c.n_head_kv), tph = (rows + 7) / 8, R = (rows + 255) / 256 * 256, H = int32_t(n_head);
   const int32_t* last = tok.hi ? tok.hi : tok.pos;
-  const int32_t first_pos = int32_t(ch[4] - ch[1] + 1);  // the chunk's tokens are consecutive positions (BI)
-  const sycl::half* tv8 = ba.tv8;
-  constexpr int TS = D == 128 ? 32 : 128, NT = kSeg / TS, NB = TS == 32 ? 0 : NT;  // the statistics' tiles: keys, count, betas
-  const size_t p_halves = size_t(R) * kSeg, st_floats = SegStats::floats(R, D, NT, NB);
+  const size_t p_halves = size_t(R) * kSeg, st_floats = SegStats::floats(R, D);
   const size_t head_bytes = p_halves * sizeof(sycl::half) + st_floats * sizeof(float);
-  int32_t NH = 1;
-  sycl::half* P;
-  float* stat;
-  if (scratch.lent && scratch.lent_bytes >= head_bytes) {
-    NH = int32_t(std::min<size_t>(size_t(H2), scratch.lent_bytes / head_bytes));
-    P = static_cast<sycl::half*>(scratch.lent);
-    stat = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch.lent) + size_t(NH) * p_halves * sizeof(sycl::half));
-  } else {
-    P = grow(q, scratch.p, scratch.p_halves, p_halves, "attention segment probabilities");
-    stat = grow(q, scratch.stat, scratch.stat_floats, st_floats, "attention segment statistics");
-  }
-  const SegStats st(stat, R, NT, NB);
+  sycl::half* P = grow(q, scratch.p, scratch.p_halves, p_halves, "attention segment probabilities");
+  float* stat = grow(q, scratch.stat, scratch.stat_floats, st_floats, "attention segment statistics");
+  const SegStats st(stat, R);
   const int32_t ps = int32_t(p_halves), ss = int32_t(st_floats);
-  const float* sink = ba.sink;
-  for (int32_t h0 = 0; h0 < H2; h0 += NH) {
-    const int32_t nh = std::min(NH, H2 - h0);
+  for (int32_t h0 = 0; h0 < H2; ++h0) {
+    const int32_t nh = 1;
     for (int32_t s0 = kfirst; s0 < kend; s0 += kSeg) {
       const int32_t kseg = std::min(kSeg, kend - s0), nk = (kseg + 127) / 128, nb = (kseg + 31) / 32, first = s0 == kfirst;
-      const int32_t nt = (kseg + TS - 1) / TS;
+      const int32_t nt = (kseg + 127) / 128;
       const sycl::nd_range<3> qk_range(sycl::range<3>(size_t(nh), size_t(R / 16), size_t(nk * 4)), sycl::range<3>(1, 16, 4));
-      if constexpr (D == 128) {
-        // Key tiles [0, band) are before every row's extent (no bias, no mask); [band, nk) come within it (BAND).
-        const int64_t x = int64_t(first_pos) - ba.extent + 1 - s0 - 127;
-        const int32_t band = int32_t(std::min<int64_t>(nk, x <= 0 ? 0 : (x + 127) / 128));
-        auto go = [&](auto qk, int32_t t0, int32_t t1) {
-          if (t1 <= t0) return;
-          qk.tn0 = t0;
-          qk.p_stride = ps, qk.st_stride = ss;
-          qk.rt = ba.rt, qk.tv8 = tv8, qk.n_tiles = ba.n_tiles, qk.extent = ba.extent;
-          log_ev(q.parallel_for(sycl::nd_range<3>(sycl::range<3>(size_t(nh), size_t(R / 16), size_t((t1 - t0) * 4)), sycl::range<3>(1, 16, 4)), qk));
-        };
-        go(SegQK128<G, Q8, false>{qt, tok.slot, last, c.table, c.k, c.ks, P, st.mt, st.lt, int32_t(c.pages), H2, base, rows, tph, R, s0, kend, h0, 0}, 0, band);
-        go(SegQK128<G, Q8, true>{qt, tok.slot, last, c.table, c.k, c.ks, P, st.mt, st.lt, int32_t(c.pages), H2, base, rows, tph, R, s0, kend, h0, 0}, band, nk);
-      } else {
-        SegQK<D, G, Q8> qk{qt, tok.slot, last, c.table, c.k, c.ks, P, st.mt, st.lt, st.mrun, int32_t(c.pages),
+      SegQK<D, G, Q8> qk{qt, tok.slot, last, c.table, c.k, c.ks, P, st.mt, st.lt, st.mrun, int32_t(c.pages),
                                    H2, base,     rows,    tph,     R,   s0,   kend, first, h0};
-        qk.lo_of = tok.lo;
-        qk.p_stride = ps, qk.st_stride = ss;
-        log_ev(q.parallel_for(qk_range, qk));
-      }
+      qk.lo_of = tok.lo;
+      qk.p_stride = ps, qk.st_stride = ss;
+      log_ev(q.parallel_for(qk_range, qk));
       log_ev(q.parallel_for(sycl::range<2>(size_t(nh), size_t(R)), [=](sycl::id<2> id) {
         const int32_t hh = int32_t(id[0]), row = int32_t(id[1]);
-        const SegStats sh(st.mt + hh * ss, R, NT, NB);
-        float m_old = first ? kNegBig : sh.mrun[row], l_old = first ? 0.0f : sh.lrun[row];
-        if constexpr (BI)
-          if (first && row < rows) m_old = sink[(base + row / G) * H + (h0 + hh) * G + row % G], l_old = 1.0f;
+        const SegStats sh(st.mt + hh * ss, R);
+        const float m_old = first ? kNegBig : sh.mrun[row], l_old = first ? 0.0f : sh.lrun[row];
         float mn = m_old;
         for (int32_t t = 0; t < nt; ++t) mn = sycl::fmax(mn, sh.mt[t * R + row]);
         const float a = sycl::exp(m_old - mn);
         float l = a * l_old;
         for (int32_t t = 0; t < nt; ++t) {
           const float b = sycl::exp(sh.mt[t * R + row] - mn);
-          if constexpr (NB > 0) sh.beta[t * R + row] = b;
+          sh.beta[t * R + row] = b;
           l += b * sh.lt[t * R + row];
         }
         sh.mrun[row] = mn, sh.lrun[row] = l, sh.alpha[row] = a;
       }));
-      SegPV<D, Q8, TS> pv{P, st.beta, st.alpha, st.orun, tok.slot, c.table, c.v, c.vs, int32_t(c.pages), H2, base, rows, R, s0, kend, nb, first, h0};
+      SegPV<D, Q8> pv{P, st.beta, st.alpha, st.orun, tok.slot, c.table, c.v, c.vs, int32_t(c.pages), H2, base, rows, R, s0, kend, nb, first, h0};
       pv.p_stride = ps, pv.st_stride = ss;
-      pv.mt = st.mt, pv.mrun = st.mrun;
       log_ev(q.parallel_for(sycl::nd_range<3>(sycl::range<3>(size_t(nh), size_t(R / 16), size_t(D / 32)), sycl::range<3>(1, 16, 4)), pv));
     }
     log_ev(q.parallel_for(sycl::range<3>(size_t(nh), size_t(rows), size_t(D)), [=](sycl::id<3> id) {
       const int32_t hh = int32_t(id[0]), row = int32_t(id[1]), d = int32_t(id[2]);
-      const SegStats sh(st.mt + hh * ss, R, NT, NB);
+      const SegStats sh(st.mt + hh * ss, R);
       out[((base + row / G) * H + (h0 + hh) * G + row % G) * D + d] = sh.orun[row * D + d] / sh.lrun[row];
     }));
   }
 }
 
-template <int D, int G, bool Q8, bool BI = false>
+template <int D, int G, bool Q8>
 void run(sycl::queue& q, const float* Q, const Tokens& tok, const TileList& list, const int32_t* tiles, const Cache& c,
-         int64_t n_head, float scale, float* out, Scratch& scratch, const Bias* bias = nullptr) {
+         int64_t n_head, float scale, float* out, Scratch& scratch) {
   // The 256-dim decode slices 32 dims per thread: at 64, Flash's P.V output (8 x 64 floats)
   // spilled 928 B; at 32 it fits the 128-register budget and the tile gets twice the threads.
   constexpr int S = D == 256 ? 32 : kSlice;
@@ -1264,25 +937,6 @@ void run(sycl::queue& q, const float* Q, const Tokens& tok, const TileList& list
     if (r < rows) v = Q[((base + r / G) * H + kvh * G + r % G) * D + d] * scale;
     qt[tile * kRows * D + (d / 16) * 128 + i * 16 + d % 16] = sycl::half(v);
   }));
-  BiasArgs ba = {};
-  if constexpr (BI) {
-    if (tok.lo || tok.hi) throw std::runtime_error("attention: the bias takes causal tokens only");
-    // R as the A operands of the bias dpas: [tile][8 rows][16] fp16.
-    sycl::half* rt = grow(q, scratch.rt, scratch.rt_halves, size_t(n_tiles * kRows * 16), "attention R tiles");
-    const float* R = bias->R;
-    log_ev(q.parallel_for(sycl::range<3>(size_t(n_tiles), kRows, 16), [=](sycl::id<3> id) {
-      const int32_t tile = int32_t(id[0]), i = int32_t(id[1]), k = int32_t(id[2]);
-      const int32_t base = tiles[tile * 4], rows = tiles[tile * 4 + 1], r = tiles[tile * 4 + 2] + i, kvh = tiles[tile * 4 + 3];
-      rt[(tile * kRows + i) * 16 + k] = sycl::half(r < rows ? R[((base + r / G) * H + kvh * G + r % G) * 16 + k] : 0.0f);
-    }));
-    const sycl::half* tv = bias->table_tiles;
-    if (!tv) {
-      tv = grow(q, scratch.tv, scratch.tv_halves, bias_table_halves(bias->extent), "attention bias table");
-      bias_table(q, bias->table, bias->extent, scratch.tv);
-    }
-    ba = BiasArgs{rt, tv, bias->sink, int32_t((bias->extent + 2 * kBiasPad) / 8), int32_t(bias->extent)};
-    ba.table = bias->table;
-  }
   // Enough threads to fill the card: when there are few tiles (decode), split each tile's keys.
   // Each block costs a thread several microseconds of load latency, so short splits win, but every
   // split adds partials to merge. Up to 4k keys the splits are as measured on 2026-10-24 (at least
@@ -1294,12 +948,7 @@ void run(sycl::queue& q, const float* Q, const Tokens& tok, const TileList& list
     float* part = splits > 1 ? grow(q, scratch.part, scratch.part_floats, size_t(n_tiles * splits * part_stride(D)), "attention split partials") : nullptr;
     float* const part_in = part;
     const sycl::nd_range<2> nd(sycl::range<2>(size_t(splits), size_t(n_tiles * P)), sycl::range<2>(1, P));
-    if constexpr (BI) {
-      Flash<D, G, Q8, S, false, true> k{qt, tiles, tok.slot, last, c.k, c.v, c.ks, c.vs, c.table, int32_t(c.pages), int32_t(c.window),
-                                        int32_t(c.n_head_kv), H, sp, out, part};
-      k.ba = ba;
-      log_ev(q.parallel_for(nd, k));
-    } else if (tok.lo) {
+    if (tok.lo) {
       Flash<D, G, Q8, S, true> k{qt, tiles, tok.slot, last, c.k, c.v, c.ks, c.vs, c.table, int32_t(c.pages), int32_t(c.window),
                                  int32_t(c.n_head_kv), H, sp, out, part};
       k.lo_of = tok.lo;
@@ -1363,34 +1012,24 @@ void run(sycl::queue& q, const float* Q, const Tokens& tok, const TileList& list
   };
   // The global layers' long chunks: attention in segments, each chunk on its own; the step's other chunks
   // (decode tokens beside a prefill) each through the split kernel, their tiles being a contiguous run.
-  // Inkling's full layers (BI) the same way (DECISIONS 2026-11-26), the bias in Q.K^T's epilogue and the sink in the combining.
-  if constexpr (D == 512 || (D == 256 && G == 8) || (D == 128 && G == 3 && BI)) {
+  if constexpr (D == 512 || (D == 256 && G == 8)) {
     bool any = false;
     for (size_t i = 0; i < list.chunks.size(); i += 6) any |= list.chunks[i + 1] >= kSegMinTokens;
-    static const bool no_segments = BI && std::getenv("EKLOW_ATTN_NO_SEGMENTS");  // Inkling's full layers on FlashGroup, to compare
-    if (any && c.window == 0 && c.table && !no_segments) {
-      if constexpr (BI && D == 128) {
-        sycl::half* t8 = grow(q, scratch.tv8, scratch.tv8_halves, bias_table8_halves(ba.extent), "attention bias table at 8 alignments");
-        bias_table8(q, ba.table, ba.extent, t8);
-        ba.tv8 = t8;
-      }
+    if (any && c.window == 0 && c.table) {
       for (size_t i = 0; i < list.chunks.size(); i += 6) {
         const int64_t* ch = &list.chunks[i];
-        BiasArgs bc = ba;
-        if constexpr (BI) bc.rt = ba.rt + ch[3] * kRows * 16;
-        if (ch[1] >= kSegMinTokens) run_segments<D, G, Q8, BI>(q, qt + ch[3] * kRows * D, tok, c, n_head, ch, out, scratch, bc);
+        if (ch[1] >= kSegMinTokens) run_segments<D, G, Q8>(q, qt + ch[3] * kRows * D, tok, c, n_head, ch, out, scratch);
         else split(qt + ch[3] * kRows * D, tiles + 4 * ch[3], c.n_head_kv * ((ch[2] + 7) / 8), ch[4] - ch[5] + 1);
       }
       return;
     }
   }
   // Enough groups to fill the card (a prefill chunk): the group kernel, one pass over the keys.
-  if (list.n_groups() * FlashGroup<D, G, QT, Q8, BI>::NT >= 8192) {
-    FlashGroup<D, G, QT, Q8, BI> k{qt,   tiles, tiles + 4 * n_tiles, tok.slot, last, c.k, c.v, c.ks, c.vs, c.table, int32_t(c.pages),
+  if (list.n_groups() * FlashGroup<D, G, QT, Q8>::NT >= 8192) {
+    FlashGroup<D, G, QT, Q8> k{qt,   tiles, tiles + 4 * n_tiles, tok.slot, last, c.k, c.v, c.ks, c.vs, c.table, int32_t(c.pages),
                                    int32_t(c.window), int32_t(c.n_head_kv), H, out};
     k.lo_of = tok.lo;
-    k.ba = ba;
-    constexpr int NT = FlashGroup<D, G, QT, Q8, BI>::NT;
+    constexpr int NT = FlashGroup<D, G, QT, Q8>::NT;
     q.parallel_for(sycl::nd_range<1>(size_t(list.n_groups() * NT), NT), k);
     return;
   }
@@ -1415,9 +1054,6 @@ void attend(sycl::queue& q, const float* Q, const Tokens& tok, const TileList& l
   } else if (c.head_dim == 128 && group == 8 && !c.int8()) {
     // RadixArk's Qwen 4 DFlash 2 draft (src/model/dflash2_fast.cpp): 16 query heads over 2 K/V heads of 128, a ring in fp16.
     run<128, 8, false>(q, Q, tok, list, packed, c, n_head, scale, out, scratch);
-  } else if (c.head_dim == 128 && group == 3 && !c.int8()) {
-    // Inkling 2 Mini's layers without the bias (the speed reference of the Bias overload): 24 query heads over 8 K/V heads of 128.
-    run<128, 3, false>(q, Q, tok, list, packed, c, n_head, scale, out, scratch);
   } else if (c.head_dim == 128 && group == 2 && !c.int8()) {
     // Qwen3-Reranker-0.6B's (src/model/rerank_qwen3.hpp): 16 query heads over 8 K/V heads of 128, an fp16 cache of one pass.
     run<128, 2, false>(q, Q, tok, list, packed, c, n_head, scale, out, scratch);
@@ -1440,44 +1076,14 @@ void attend(sycl::queue& q, const float* Q, const Tokens& tok, const TileList& l
   } else throw std::runtime_error("attention: no kernel for head_dim " + std::to_string(c.head_dim) + ", group " + std::to_string(group));
 }
 
-size_t bias_table_halves(int64_t extent) { return size_t((extent + 2 * kBiasPad) * 16); }
-
-void bias_table(sycl::queue& q, const float* table, int64_t extent, sycl::half* out) {
-  if (extent % 8) throw std::runtime_error("attention: the bias table's extent is not a multiple of 8");
-  const int32_t ext = int32_t(extent);
-  // Tile t holds u = 8 t + n, d = extent + 31 - u; element (k, n) at (k / 2) * 16 + n * 2 + k % 2.
-  q.parallel_for(sycl::range<1>(bias_table_halves(extent)), [=](sycl::id<1> id) {
-    const int32_t e = int32_t(id[0]), t = e / 128, w = e % 128, k = (w / 16) * 2 + w % 2, n = (w % 16) / 2, u = t * 8 + n;
-    const int32_t d = ext + kBiasPad - 1 - u;
-    out[e] = sycl::half(d >= 0 && d < ext ? table[d * 16 + k] : 0.0f);
-  });
-}
-
-void attend(sycl::queue& q, const float* Q, const Tokens& tok, const TileList& list, const int32_t* packed, const Cache& c,
-            int64_t n_head, float scale, const Bias& bias, float* out, Scratch& scratch) {
-  if (list.size() == 0) return;
-  if (c.head_dim != 128 || n_head != 3 * c.n_head_kv || bias.n_rel != 16)
-    throw std::runtime_error("attention: the bias is written for head 128, group 3, 16 values a head");
-  if (c.int8()) run<128, 3, true, true>(q, Q, tok, list, packed, c, n_head, scale, out, scratch, &bias);
-  else run<128, 3, false, true>(q, Q, tok, list, packed, c, n_head, scale, out, scratch, &bias);
-}
-
 void reserve(sycl::queue& q, Scratch& s, int64_t max_tiles, int64_t max_chunk_rows, int64_t n_head_kv, int64_t head_dim, int64_t group,
-             int64_t max_keys, int64_t bias_extent) {
+             int64_t max_keys) {
   // Every buffer is written once (zeroed) so that the driver has committed it before anyone reads the card's free memory.
   auto fill = [&](auto* p, size_t n) {
     if (p && n) q.memset(p, 0, n * sizeof(*p));
   };
   grow(q, s.q, s.q_halves, size_t(max_tiles * kRows * head_dim));
   fill(s.q, s.q_halves);
-  if (bias_extent > 0) {
-    grow(q, s.rt, s.rt_halves, size_t(max_tiles * kRows * 16));
-    grow(q, s.tv, s.tv_halves, bias_table_halves(bias_extent));
-    grow(q, s.tv8, s.tv8_halves, bias_table8_halves(bias_extent));
-    fill(s.tv8, s.tv8_halves);
-    fill(s.rt, s.rt_halves);
-    fill(s.tv, s.tv_halves);
-  }
   if (max_keys > 0) {
     // The split launch's partials at the largest shape it can see: any tile count up to max_tiles, keys up to max_keys. P is the
     // threads a tile takes (head 256: 8, else D / 64); the first fold level goes to part2, later ones back to part.
