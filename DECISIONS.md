@@ -6595,3 +6595,23 @@ and the tool grammar (a clone of the grammar per row, a sampler row each) and te
 Not done this round: the chunkwise scan on the matrix units and the up-GEMM's hc epilogue. The scan needs a new kernel pair (a per-chunk precompute parallel over heads and chunks: the cumulative decays, the lower-triangular
 solve (I + tril(beta K K^T .* decay))^-1, W and U; then the state carried chunk to chunk, parallel over the 128 value columns of each head), validated against the sequential scan's outputs and final state; the epilogue needs
 a copy of `Gemm16Kernel` with the output stage replaced (the up matrix's rows interleaved stream-minor so that a tile holds a feature's four streams). Both are sizeable and unverified here; recorded as the next steps.
+
+## 2026-12-04 — Qwen 4 prefill rows, round 10: the hc mix's epilogue in Gemm16Kernel, the router on the matrix units (qwen4/opt-qsa)
+
+Merged qwen4/opt-decode (437b906) and qwen4/hc-epilogue; conflicts in engine_qwen4.cpp (layer-major groups and the fused router; `gdn::Scratch` is now `alloc_scratch`'s) resolved by hand.
+
+**hc mix, the up GEMM's epilogue.** `xmx::Gemm16Kernel` takes `HcMixArgs` (x, inv, gamma, mixed): the up matrix needs no row interleave: a work-group's column tiles are remapped so that a thread's four tiles
+are one 8-feature group of the four streams (tile `wj*4 + c` -> column group `c * 256 + tn WN + wj`), and the epilogue is `mixed[row][f..f+7] = 0.25 sum_s x[row][s][f..] inv[row][s] gamma[s][f..] sigmoid(acc_s)`
+with 32-byte loads of x and gamma, no gate buffer (the 134 MB of gate written and read back are gone) and no `gate_mean`. `hc::mix` calls `xmx::matmul_hcmix` (`EKLOW_HC_EPI=1`, default;
+2 = the scan worker's copy of the GEMM in hc_gemm.cpp, which is merged and works; 0 is no longer a separate path). `eklow-hc-test` at 4,096 rows + combine, device-timed a call back to back: 3,247 us before,
+**2,699 us** with this epilogue, 2,840 us with hc_gemm.cpp's (same errors as before, max/rms ref 3.5e-3; the same numerics: sigmoid and sums in the same order). A mix is still ~2.7 ms: pack_x 1.1 ms (reads 134 MB of x, writes the fp16
+tiles and the combined stream), the down GEMM ~0.6, the up GEMM with the epilogue ~0.9 (x 134 MB read); the rest of the traffic floor (~1 ms) would need pack_x's x read and the epilogue's to be one (the epilogue
+reads x again): keeping xn as fp16 tiles for the epilogue instead would save a 134 MB read but add 67 MB of fp16: not built. 80 mixes a chunk: -0.044 s a chunk (-0.13 s over 12k).
+
+**Router on the matrix units** (`xmx::matmul_f32_split`, `EKLOW_ROUTER_XMX=1`, off by default): fp16 hi/lo of both operands as one GEMM over K' = 3 K, [xh | xl | xh] against [wh | wh | wl], fp32 accumulation (the weight's
+tiles are rebuilt each call, 3 MB; the activations 50 MB, allocated only when on). Against the fp32 path on the same inputs (`EKLOW_ROUTER_XMX_CHECK=1`, every layer, every chunk row): worst logit difference 1.3e-4;
+top-8 sets differ in **35 of 479,640 rows (0.007%) on long, 5 of 65,760 on tools, 0 of 3,000 on short**. Time: the engine's `router` stage (matmul + route_pack, 12k, chunks of 4,096) 0.382 s with the split against
+0.367 s without: no gain (the stage is route_pack's 3 ms and the host copies; the fp32 matmul at 1.1 ms is ~0.13 s of it, and the split's prep kernels plus a GEMM of K 6,144 cost about the same). Not worth 35 routing flips: left off.
+
+Checks: eklow-hc-test all within tolerance; Q0 part 1 (qwen4-checks.sh 1): short top-1 53/64 KL 0.149, decode 60/63 0.023; tools 128/256/512 top-1 53/55/55, KL 0.171/0.195/0.160, decode 38/36/38, KL 0.034/0.043/0.035
+(the harness's usual spread, cf. opt-decode round 3: 0.184/0.196/0.149); eklow-moe-qwen4-test all ok. Engine 12k, `--chunk 4096 --profile`, staged cold: hc_mix 1.30 -> 1.23 s, prefill 10.11 -> 9.69 s (noise-level; the machine is shared).

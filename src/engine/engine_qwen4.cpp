@@ -297,7 +297,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
     const int64_t GR = B + int64_t(c_.n_slots) * c_.max_pending;
     if (B * (2 * HD + 2 * KD) > B * (CD + INNER) || std::max(B * HD, B * INNER) > GR * gdn::kChannels) throw std::runtime_error("qwen4 engine: the shared layer buffers are too small for this model");
     gscratch_ = gdn::alloc_scratch(q_, GR);
-    if (const char* rx = std::getenv("EKLOW_ROUTER_XMX"); B > 16 && !(rx && std::atoi(rx) == 0)) rsplit_ = xmx::alloc_f32_split(q_, B, cfg_.n_expert, E);
+    if (const char* rx = std::getenv("EKLOW_ROUTER_XMX"); B > 16 && rx && std::atoi(rx) != 0) rsplit_ = xmx::alloc_f32_split(q_, B, cfg_.n_expert, E);
     qkvz_ = dev(B * (CD + INNER));
     qkv_ = qkvz_;
     att_ = zbuf_ = gscratch_.in;
@@ -1005,7 +1005,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
         static double worst = 0;
         for (int64_t t = 0; t < T; ++t) {
           auto top = [&](const std::vector<float>& v) {
-            std::vector<int> ix(size_t(NEx));
+            std::vector<int> ix(static_cast<size_t>(NEx));
             std::iota(ix.begin(), ix.end(), 0);
             std::partial_sort(ix.begin(), ix.begin() + NU, ix.end(), [&](int x, int y) { return v[size_t(t * NEx + x)] > v[size_t(t * NEx + y)]; });
             ix.resize(size_t(NU));
