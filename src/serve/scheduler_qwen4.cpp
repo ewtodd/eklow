@@ -368,6 +368,7 @@ void Scheduler::run(const std::atomic<bool>& stop) {
   // that has stopped (the HTTP server's stop joins them).
   for (size_t s = 0; s < seqs_.size(); ++s)
     if (seqs_[s].req) finish(int(s), "stop", "the server is stopping");
+  drop_all_snapshots();  // the engine thread lets go of what it holds, before the engine goes
   std::deque<std::shared_ptr<Request>> left;
   {
     std::lock_guard lk(mu_);
