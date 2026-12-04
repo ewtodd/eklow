@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   try {
-    sycl::queue q(rt::pick_device(), sycl::property::queue::in_order());
+    sycl::queue q(rt::pick_device(), std::getenv("EKLOW_MOE_PROFILE") ? sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()} : sycl::property_list{sycl::property::queue::in_order()});
     model::GgufSet f(shards_of(path));
     const model::Qwen4Config cfg = model::Qwen4Config::from_gguf(f);
     const int64_t E = cfg.n_embd, F = cfg.n_ff_exp, NE = cfg.n_expert, NU = cfg.n_expert_used;

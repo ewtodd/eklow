@@ -395,7 +395,9 @@ SYCL_ESIMD_FUNCTION inline esimd::simd<float, 8> situ8(esimd::simd<float, 8> g, 
 //   tl[0] = number of tiles, tl[1] = rows used (segments start at multiples of 8); from tl[4], four ints a tile: expert,
 //   first row, rows holding pairs. An expert's pairs fill its segment in token order (stable, so results do not depend on
 //   scheduling); a segment is cut into tiles of T rows. rop[p] = pair p's row.
-void group(sycl::queue& q, const int32_t* ids, const int32_t* slot_of, int64_t P, int64_t E, int T, int32_t* tl, int32_t* rop, int32_t* src = nullptr, int n_used = 1) {
+void group(sycl::queue& q, const int32_t* ids, const int32_t* slot_of, int64_t P, int64_t E, int T, int32_t* tl, int32_t* rop, int32_t* src = nullptr, int n_used = 1, bool classes = false) {
+  // classes (T = 128): the tiles come in two runs, tiles of more than 64 rows first (tl[2] of them), then the tails of up to 64 rows (tl[3]),
+  // which the GEMM runs as tiles of 64 rows (a tile costs ~3.6 us of dequantization and 0.1 us a row)
   // 128 items: item i counts the pairs of its contiguous chunk per expert (hist[i][e], 16 bits), item e then turns column e of the
   // table into the chunks' starts within expert e and the expert's count, one item lays out the segments and tiles, and item i
   // places its chunk's pairs: stable, deterministic, no atomics. The table holds 128 experts at a time (up to kMaxExperts experts,
@@ -422,18 +424,34 @@ void group(sycl::queue& q, const int32_t* ids, const int32_t* slot_of, int64_t P
         sycl::group_barrier(it.get_group());
       }
       if (lid == 0) {
-        int nt = 0, row = 0;
+        int nt = 0, row = 0, n_big = 0;
         for (int e = 0; e < e_n; ++e) {
           const int c = cnt[e];
           start[e] = row;
-          for (int t0 = 0; t0 < c; t0 += T) {
-            tl[4 + 4 * nt] = e;
-            tl[5 + 4 * nt] = row + t0;
-            tl[6 + 4 * nt] = sycl::min(T, c - t0);
-            ++nt;
-          }
+          if (!classes)
+            for (int t0 = 0; t0 < c; t0 += T) {
+              tl[4 + 4 * nt] = e;
+              tl[5 + 4 * nt] = row + t0;
+              tl[6 + 4 * nt] = sycl::min(T, c - t0);
+              ++nt;
+            }
           row += (c + 7) / 8 * 8;
         }
+        if (classes)
+          for (int pass = 0; pass < 2; ++pass) {
+            for (int e = 0; e < e_n; ++e)
+              for (int t0 = 0; t0 < cnt[e]; t0 += T) {
+                const int v = sycl::min(T, cnt[e] - t0);
+                if ((v > T / 2 ? 0 : 1) != pass) continue;
+                tl[4 + 4 * nt] = e;
+                tl[5 + 4 * nt] = start[e] + t0;
+                tl[6 + 4 * nt] = v;
+                ++nt;
+              }
+            if (pass == 0) n_big = nt;
+          }
+        tl[2] = n_big;
+        tl[3] = nt - n_big;
         // no tiles: a tile of no rows at index 0, which the GEMM's work-groups fall back on (Gemm: "the last tile")
         if (nt == 0) tl[4] = tl[5] = tl[6] = 0;
         tl[0] = nt;
@@ -770,12 +788,13 @@ struct Gemm {
   const int32_t* src = nullptr;
   int32_t ntok = 0;
   const uint16_t* gtab = nullptr;  // IQ4_XS: the table in global memory (no shared local memory for it), when set
+  int32_t tbase = 0, tcount = 1;   // the tiles tbase .. tbase + tcount - 1 of the list (the grid has tcount tile rows)
 
   void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
     esimd::slm_init<2 * kBuf + kTab>();
     const int tid = int(it.get_local_linear_id()), wi = tid / WN, wj = tid % WN;
     const int tm = int(it.get_group(0)), tn = int(it.get_group(1));
-    const int last = tl[0] - 1, t = tm > last ? (last > 0 ? last : 0) : tm;  // past the list: the last tile again
+    const int last = tcount - 1, t = tbase + (tm > last ? (last > 0 ? last : 0) : tm);  // past the list: the last tile again
     const int e = tl[4 + 4 * t], row0 = tl[5 + 4 * t], valid = tl[6 + 4 * t];
     const int nst = int(kst) * SPR, kh = 4 * int(kst);
     const uint8_t* eb = data + uint64_t(e) * expert_bytes;
@@ -783,16 +802,19 @@ struct Gemm {
     typename Dec<F>::Pc R[BP];
     esimd::simd<sycl::half, 128> Araw[AP];
     // gathered A (GU with src): the token rows of this thread's activation pieces, as element offsets into x16
-    uint32_t tok_off[AP][8];
+    // (one 64-bit gather of 32 lanes a piece: lane 4 j + c is bytes 8 c .. 8 c + 7 of row j's 32 bytes)
+    esimd::simd<uint32_t, 32> lane_off[AP];
     if constexpr (GU) {
       if (src) {
 #pragma unroll
-        for (int i = 0; i < AP; ++i)
+        for (int i = 0; i < AP; ++i) {
+          esimd::simd<uint32_t, 8> tk = esimd::block_load<uint32_t, 8>(reinterpret_cast<const uint32_t*>(src) + row0 + ((tid + i * NT) / KS) * 8);
+          tk = esimd::min<uint32_t>(tk, uint32_t(ntok - 1));
 #pragma unroll
-          for (int j = 0; j < 8; ++j) {
-            const uint32_t tk = uint32_t(src[row0 + ((tid + i * NT) / KS) * 8 + j]);
-            tok_off[i][j] = (tk < uint32_t(ntok) ? tk : uint32_t(ntok - 1)) * uint32_t(kh) * 16u;
-          }
+          for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) lane_off[i][j * 4 + c] = tk[j] * uint32_t(kh) * 32u + uint32_t(c) * 8u;
+        }
       }
     }
     // step s: thread t dequantizes pieces t + i NT, column group p / KS of the work-group, K16 piece (s % SPR) KS + p % KS
@@ -809,9 +831,8 @@ struct Gemm {
         const int p = tid + i * NT;
         if constexpr (GU) {
           if (src) {
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-              Araw[i].template select<16, 1>(j * 16) = esimd::block_load<sycl::half, 16>(x16 + int64_t(tok_off[i][j]) + (4 * rb + hb + p % KS) * 16);
+            esimd::simd<uint64_t, 32> g8 = esimd::gather<uint64_t, 32>(reinterpret_cast<const uint64_t*>(x16), lane_off[i] + uint32_t(4 * rb + hb + p % KS) * 32u);
+            Araw[i] = g8.template bit_cast_view<sycl::half>();
             continue;
           }
         }
@@ -1470,18 +1491,18 @@ void run_gemv_down(sycl::queue& q, const Layer& L, Scratch& s, int64_t tiles) {
 }
 
 template <Format F, int CG, int WM, int KS, bool PF>
-void gemm_gu(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles, float beta, float lb) {
+void gemm_gu(sycl::queue& q, const Layer& L, Scratch& s, int64_t tbase, int64_t max_tiles, float beta, float lb) {
   const Table& t = L.gate_up;
   constexpr int WN = 4;
-  Gemm<F, true, WM, WN, CG, KS, PF> k{s.a, L.base + t.offset, t.expert_bytes, s.tl, L.gate_up_scale, s.h, nullptr, int32_t(t.k / kStepK), int32_t(t.n), int32_t(L.n_ff), beta, lb, s.x16, s.x16 ? s.src : nullptr, int32_t(s.ntok), s.iq_tab};
+  Gemm<F, true, WM, WN, CG, KS, PF> k{s.a, L.base + t.offset, t.expert_bytes, s.tl, L.gate_up_scale, s.h, nullptr, int32_t(t.k / kStepK), int32_t(t.n), int32_t(L.n_ff), beta, lb, s.x16, s.x16 ? s.src : nullptr, int32_t(s.ntok), s.iq_tab, int32_t(tbase), int32_t(max_tiles)};
   q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(max_tiles) * WM, size_t(t.n / 8 / 4 / WN) * WN), sycl::range<2>(WM, WN)), k);
 }
 
 template <Format F, int CG, int WM, int KS, bool PF>
-void gemm_down(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles) {
+void gemm_down(sycl::queue& q, const Layer& L, Scratch& s, int64_t tbase, int64_t max_tiles) {
   const Table& t = L.down;
   constexpr int WN = 4;
-  Gemm<F, false, WM, WN, CG, KS, PF> k{s.h, L.base + t.offset, t.expert_bytes, s.tl, L.down_scale, nullptr, s.y, int32_t(t.k / kStepK), int32_t(t.n), 0, 0, 0, nullptr, nullptr, 0, s.iq_tab};
+  Gemm<F, false, WM, WN, CG, KS, PF> k{s.h, L.base + t.offset, t.expert_bytes, s.tl, L.down_scale, nullptr, s.y, int32_t(t.k / kStepK), int32_t(t.n), 0, 0, 0, nullptr, nullptr, 0, s.iq_tab, int32_t(tbase), int32_t(max_tiles)};
   q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(max_tiles) * WM, size_t(t.n / 8 / 4 / WN) * WN), sycl::range<2>(WM, WN)), k);
 }
 
@@ -1491,35 +1512,47 @@ namespace {
 
 // EKLOW_MOE_PROFILE=1: every stage of ffn waits and is timed; profile_print() reports the sums.
 double g_prof[6] = {};
+double g_dev[6] = {};  // the card's time of each stage (queue with profiling), ms
 double g_flops[4] = {};  // useful gate_up, useful down, tile-padded gate_up, tile-padded down (FLOP)
 double g_tiles = 0;
 const char* const kProfNames[6] = {"group", "gather", "gate_up", "down", "combine", "calls"};
 
+// One stage of ffn, timed when profiling: by the host's clock around waits, and, on a queue with profiling enabled, by the card's
+// own timestamps of barriers on either side (g_dev; the stages' waits and launch gaps are not in it).
+template <class F>
+void prof_stage(sycl::queue& q, bool prof, int i, F&& f) {
+  if (!prof) return f();
+  q.wait();
+  const bool dev = q.has_property<sycl::property::queue::enable_profiling>();
+  sycl::event b0;
+  if (dev) b0 = q.ext_oneapi_submit_barrier();
+  const auto t0 = std::chrono::steady_clock::now();
+  f();
+  sycl::event b1;
+  if (dev) b1 = q.ext_oneapi_submit_barrier();
+  q.wait();
+  g_prof[i] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  if (dev) g_dev[i] += double(b1.get_profiling_info<sycl::info::event_profiling::command_end>() - b0.get_profiling_info<sycl::info::event_profiling::command_end>()) * 1e-6;
+}
+
 template <int WM, int KS, bool PF>
-void gemms(sycl::queue& q, const Layer& L, Scratch& s, int64_t tiles, float beta, float lb, bool prof) {
-  auto stage = [&](int i, auto&& f) {
-    if (!prof) return f();
-    q.wait();
-    const auto t0 = std::chrono::steady_clock::now();
-    f();
-    q.wait();
-    g_prof[i] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  };
-  stage(2, [&] {
+void gemms(sycl::queue& q, const Layer& L, Scratch& s, int which, int64_t tbase, int64_t tiles, float beta, float lb, bool prof) {
+  auto stage = [&](int i, auto&& f) { prof_stage(q, prof, i, f); };
+  if (which == 0) stage(2, [&] {
     switch (L.gate_up.format) {
-      case Format::NVFP4: return gemm_gu<Format::NVFP4, 2, WM, KS, PF>(q, L, s, tiles, beta, lb);
-      case Format::Q5_K: return gemm_gu<Format::Q5_K, 2, WM, KS, PF>(q, L, s, tiles, beta, lb);
-      case Format::Q4_K: return gemm_gu<Format::Q4_K, 2, WM, KS, PF>(q, L, s, tiles, beta, lb);
-      case Format::IQ4_XS: return gemm_gu<Format::IQ4_XS, 2, WM, KS, PF>(q, L, s, tiles, beta, lb);
+      case Format::NVFP4: return gemm_gu<Format::NVFP4, 2, WM, KS, PF>(q, L, s, tbase, tiles, beta, lb);
+      case Format::Q5_K: return gemm_gu<Format::Q5_K, 2, WM, KS, PF>(q, L, s, tbase, tiles, beta, lb);
+      case Format::Q4_K: return gemm_gu<Format::Q4_K, 2, WM, KS, PF>(q, L, s, tbase, tiles, beta, lb);
+      case Format::IQ4_XS: return gemm_gu<Format::IQ4_XS, 2, WM, KS, PF>(q, L, s, tbase, tiles, beta, lb);
       default: throw std::runtime_error("moe: gate_up format");
     }
   });
-  stage(3, [&] {
+  if (which == 1) stage(3, [&] {
     switch (L.down.format) {
-      case Format::NVFP4: return gemm_down<Format::NVFP4, 2, WM, KS, PF>(q, L, s, tiles);
-      case Format::Q8_0: return gemm_down<Format::Q8_0, 1, WM, KS, PF>(q, L, s, tiles);
-      case Format::Q5_K: return gemm_down<Format::Q5_K, 2, WM, KS, PF>(q, L, s, tiles);
-      case Format::Q6_K: return gemm_down<Format::Q6_K, 2, WM, KS, PF>(q, L, s, tiles);
+      case Format::NVFP4: return gemm_down<Format::NVFP4, 2, WM, KS, PF>(q, L, s, tbase, tiles);
+      case Format::Q8_0: return gemm_down<Format::Q8_0, 1, WM, KS, PF>(q, L, s, tbase, tiles);
+      case Format::Q5_K: return gemm_down<Format::Q5_K, 2, WM, KS, PF>(q, L, s, tbase, tiles);
+      case Format::Q6_K: return gemm_down<Format::Q6_K, 2, WM, KS, PF>(q, L, s, tbase, tiles);
       default: throw std::runtime_error("moe: down format");
     }
   });
@@ -1532,6 +1565,10 @@ void profile_print(bool print) {
   if (print && g_prof[5] > 0 && g_prof[2] > 0)
     std::printf("    gate_up %.1f TFLOPS (%.1f over the tiles' padded rows), down %.1f (%.1f), %.0f tiles a call\n", g_flops[0] / g_prof[2] / 1e9, g_flops[2] / g_prof[2] / 1e9,
                 g_flops[1] / g_prof[3] / 1e9, g_flops[3] / g_prof[3] / 1e9, g_tiles / g_prof[5]);
+  if (print && g_dev[2] > 0)
+    std::printf("    on the card (timestamps): group %.3f gather %.3f gate_up %.3f down %.3f combine %.3f ms a call; gate_up %.1f TFLOPS (%.1f padded), down %.1f (%.1f)\n", g_dev[0] / g_prof[5], g_dev[1] / g_prof[5],
+                g_dev[2] / g_prof[5], g_dev[3] / g_prof[5], g_dev[4] / g_prof[5], g_flops[0] / g_dev[2] / 1e9, g_flops[2] / g_dev[2] / 1e9, g_flops[1] / g_dev[3] / 1e9, g_flops[3] / g_dev[3] / 1e9);
+  for (double& v : g_dev) v = 0;
   for (double& v : g_flops) v = 0;
   g_tiles = 0;
   for (double& v : g_prof) v = 0;
@@ -1544,38 +1581,37 @@ void ffn(sycl::queue& q, const Layer& L, const float* x, int64_t n_tok, const in
   const int64_t gemm_min = env_int("EKLOW_MOE_GEMM_MIN", L.gate_up.format == Format::NVFP4 ? 448 : 256);
   const int wm = int(env_int("EKLOW_MOE_WM", kGemmWM));  // test hook: the row tile of the GEMM (1, 2, 4 or 8 x 16 rows)
   const bool prof = env_int("EKLOW_MOE_PROFILE", 0) != 0;
-  auto stage = [&](int i, auto&& f) {
-    if (!prof) return f();
-    q.wait();
-    const auto t0 = std::chrono::steady_clock::now();
-    f();
-    q.wait();
-    g_prof[i] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  };
+  auto stage = [&](int i, auto&& f) { prof_stage(q, prof, i, f); };
   for (int64_t t0 = 0; t0 < n_tok; t0 += s.slab) {
     const int64_t tc = std::min(s.slab, n_tok - t0), P = tc * n_used;
     const bool use_gemm = tc > gemm_min;
     const bool fuse = use_gemm && P > kExperts && env_int("EKLOW_MOE_FUSE", 1) != 0;  // the GEMM gathers its A rows itself
+    const bool classes = use_gemm && P > kExperts && wm == 8 && env_int("EKLOW_MOE_TAILS", 1) != 0;  // tails of up to 64 rows as tiles of 64
+    int64_t n_big = 0, n_tail = 0;
     const int T = use_gemm ? 16 * wm : kGemvRows;
     // at most one partial tile an expert on the card; the work-groups past the list repeat its last tile
     int64_t tiles = std::max<int64_t>(1, std::min<int64_t>(P, (P + T - 1) / T + L.n_hot));
     stage(0, [&] {
       if (P <= kExperts) group_few(q, ids + t0 * n_used, L.slot_of, P, T, s.tl, s.rop);
-      else group(q, ids + t0 * n_used, L.slot_of, P, L.n_hot, T, s.tl, s.rop, fuse ? s.src : nullptr, int(n_used));
+      else group(q, ids + t0 * n_used, L.slot_of, P, L.n_hot, T, s.tl, s.rop, fuse ? s.src : nullptr, int(n_used), classes);
     });
     // The GEMM's grid is the exact tile count, read back (a wait on the queue a call): work-groups past the list would
     // repeat a tile (Gemm), 20% of the hot experts' work at 4,096 tokens and more of the cold set's, whose bound counts
     // every pair (prefill 1,035 -> 902 tok/s without the read).
     if (use_gemm) {
-      int32_t nt = 0;
-      q.memcpy(&nt, s.tl, 4).wait();
+      int32_t hdr[4] = {};
+      q.memcpy(hdr, s.tl, 16).wait();
+      const int32_t nt = hdr[0];
+      n_big = classes ? hdr[2] : nt;
+      n_tail = classes ? hdr[3] : 0;
       tiles = std::max<int64_t>(1, nt);
       if (prof) {
         g_tiles += double(tiles);
         g_flops[0] += 2.0 * double(P) * double(L.gate_up.k) * double(L.gate_up.n);
         g_flops[1] += 2.0 * double(P) * double(L.down.k) * double(L.down.n);
-        g_flops[2] += 2.0 * double(tiles) * T * double(L.gate_up.k) * double(L.gate_up.n);
-        g_flops[3] += 2.0 * double(tiles) * T * double(L.down.k) * double(L.down.n);
+        const double padded = classes ? double(n_big) * T + double(n_tail) * T / 2 : double(tiles) * T;
+        g_flops[2] += 2.0 * padded * double(L.gate_up.k) * double(L.gate_up.n);
+        g_flops[3] += 2.0 * padded * double(L.down.k) * double(L.down.n);
       }
     }
     if (fuse) {
@@ -1589,11 +1625,19 @@ void ffn(sycl::queue& q, const Layer& L, const float* x, int64_t n_tok, const in
       stage(2, [&] { run_gemv_gu(q, L, s, tiles, situ_beta, situ_linear_beta); });
       stage(3, [&] { run_gemv_down(q, L, s, tiles); });
     } else {
-      switch (wm) {
-        case 1: gemms<1, 2, true>(q, L, s, tiles, situ_beta, situ_linear_beta, prof); break;
-        case 2: gemms<2, 2, true>(q, L, s, tiles, situ_beta, situ_linear_beta, prof); break;
-        case 4: gemms<4, 2, true>(q, L, s, tiles, situ_beta, situ_linear_beta, prof); break;
-        default: gemms<8, 2, true>(q, L, s, tiles, situ_beta, situ_linear_beta, prof);
+      // both gate_up runs before either down run: down's output overwrites the fp16 token rows the gate_up tiles gather from
+      for (int which = 0; which < 2; ++which) {
+        if (classes) {  // the tiles of more than 64 rows, then the tails as tiles of 64 rows
+          if (n_big > 0) gemms<8, 2, true>(q, L, s, which, 0, n_big, situ_beta, situ_linear_beta, prof);
+          if (n_tail > 0) gemms<4, 2, true>(q, L, s, which, n_big, n_tail, situ_beta, situ_linear_beta, prof);
+        } else {
+          switch (wm) {
+            case 1: gemms<1, 2, true>(q, L, s, which, 0, tiles, situ_beta, situ_linear_beta, prof); break;
+            case 2: gemms<2, 2, true>(q, L, s, which, 0, tiles, situ_beta, situ_linear_beta, prof); break;
+            case 4: gemms<4, 2, true>(q, L, s, which, 0, tiles, situ_beta, situ_linear_beta, prof); break;
+            default: gemms<8, 2, true>(q, L, s, which, 0, tiles, situ_beta, situ_linear_beta, prof);
+          }
+        }
       }
     }
     s.x16 = nullptr;
