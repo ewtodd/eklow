@@ -113,7 +113,7 @@ class Qsa final : public Extras {
     qb_ = static_cast<sycl::half*>(sycl::malloc_device(size_t(R) * 4096 * sizeof(sycl::half), q));
     if (!qb_) throw std::runtime_error("qwen4 qsa extras: out of device memory");
     owned_.push_back(qb_);
-    scores_ = dev(int64_t(kBatch) * stride_);
+    scores_ = dev(score_cap_);
     sel_ = sycl::malloc_device<int32_t>(size_t(kBatch) * kTop, q);
     nsel_ = sycl::malloc_device<int32_t>(kBatch, q);
     ts_ = sycl::malloc_device<int32_t>(kBatch, q);
@@ -335,8 +335,9 @@ class Qsa final : public Extras {
           float* out = att + r0 * 4096;
           prep(q, L.w, rope_, qf, kk, vv, pos0, nr, ptab, L.host, Mirror{cache.data, cache.map}, qo, go, rp, qb_ + r0 * 4096, 9216, 9216);
           idx_pool(q, L.w, rope_, kraw_ + r0 * 128, pos0, nr, ptab, idx, rp);
-          idx_scores(q, L.w, rope_, qraw_ + r0 * 512, pos0, nr, ptab, idx, scores_, stride_, rp);
-          select(q, scores_, stride_, pos0, nr, sel_, nsel_);
+          const int64_t sst = (pos0 + nr) / kBlock + 8;  // the scores rows only as long as the context
+          idx_scores(q, L.w, rope_, qraw_ + r0 * 512, pos0, nr, ptab, idx, scores_, sst, rp);
+          select(q, scores_, sst, pos0, nr, sel_, nsel_);
           if (nr == 1) {
             resolve(q, cache, sel_, nsel_, pos0, ++L.step[size_t(ch.slot)], slots_, tc_, miss_);
             gather(q, cache, miss_, ptab, L.host);
@@ -375,8 +376,10 @@ class Qsa final : public Extras {
         prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{stage_, nullptr}, qo, go, rp, qb_ + ch.row0 * 4096, 9216, 9216);
         idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos0, int(ch.n), ptab, idx, rp);
         keep_raw_keys(L, ch, rows);
-        for (int64_t b0 = 0; b0 < ch.n; b0 += kBatch) {
-          const int nb = int(std::min<int64_t>(kBatch, ch.n - b0));
+        const int64_t sst = (pos0 + ch.n) / kBlock + 8;  // a scores row as long as the context at the chunk's end; the batch as many rows as the scores buffer holds
+        const int64_t nbat = std::max<int64_t>(1, std::min<int64_t>(kBatch, score_cap_ / sst));
+        for (int64_t b0 = 0; b0 < ch.n; b0 += nbat) {
+          const int nb = int(std::min<int64_t>(nbat, ch.n - b0));
           {  // the rows' tail blocks (a block of the chunk: the stage's slot is the block) and valid cells, on the card
             int32_t *ts = ts_, *tc = tc_;
             const int64_t p0 = pos0 + b0;
@@ -386,8 +389,8 @@ class Qsa final : public Extras {
               tc[id[0]] = int32_t((p + 1) % kBlock);
             });
           }
-          idx_scores(q, L.w, rope_, qraw_ + (ch.row0 + b0) * 512, pos0 + b0, nb, ptab, idx, scores_, stride_, RPos{rows.rpos_dev + ch.row0 + b0, rows.n});
-          select(q, scores_, stride_, pos0 + b0, nb, sel_, nsel_);
+          idx_scores(q, L.w, rope_, qraw_ + (ch.row0 + b0) * 512, pos0 + b0, nb, ptab, idx, scores_, sst, RPos{rows.rpos_dev + ch.row0 + b0, rows.n});
+          select(q, scores_, sst, pos0 + b0, nb, sel_, nsel_);
           Picks pk{sel_, kTop, nsel_, ts_, tc_};
           attend(q, stage_, qo ? qo + b0 * 4096 : nullptr, go ? go + b0 * 4096 : qf + b0 * 9216 + 256, pk, nb, asx_, out + b0 * 4096, qb_ + (ch.row0 + b0) * 4096,
                  int(std::min<int64_t>(kTop, (pos0 + b0 + nb) / kBlock)), go ? kHeads * kDim : 9216, go ? kDim : 512);
@@ -469,7 +472,7 @@ class Qsa final : public Extras {
   sycl::queue& q_;
   QsaConfig c_;
   Rope rope_;
-  int64_t pages_ = 0, max_blocks_ = 0, stride_ = 0;
+  int64_t pages_ = 0, max_blocks_ = 0, stride_ = 0, score_cap_ = int64_t(4) << 20;  // floats of the scores buffer (16 MiB)
   std::vector<LayerState> layers_;
   std::map<int, int> layer_index_;
   std::vector<int32_t*> ptab_dev_;
