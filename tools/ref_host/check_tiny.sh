@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The acceptance run of the host reference on the tiny qwen4exp: forward over the oracle's 1,280 tokens, compared with
-# llama.cpp's dumps tensor by tensor, then the routing check.
+# llama.cpp's (59b71652) dumps tensor by tensor, then the routing check. The tiny model: tools/ref/make_tiny_qwen4exp.py
+# (vocab from the real file's first shard), its oracle dumps: eklow-oracle --ngl 0 --tokens IDS --tensors NAME\$,...
 #
 #   tools/ref_host/check_tiny.sh [OUT_DIR]
 #
@@ -8,9 +9,9 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-data=/home/e-play/Software/eklow-data/flash-next/tiny
+data=/home/e-play/Software/eklow-data/qwen4/tiny
 out="${1:-$data/ref-host/run}"
-py=(nix shell --impure --expr 'with import <nixpkgs> {}; python3.withPackages (p: [p.numpy])' -c python)
+py=(nix develop "path:$root" -c python3)
 
 "$root/build/ref-host/eklow-ref-host" --model "$data/tiny-qwen4exp.gguf" --out "$out" \
   --tokens-json "$data/oracle/tokens.json" --tensors all

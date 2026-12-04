@@ -17,6 +17,7 @@ else
   cxx=(nix shell nixpkgs#gcc -c g++)
 fi
 
+export NIX_ENFORCE_NO_NATIVE=0  # the device shell's wrapper drops -march=native otherwise
 flags=(-std=c++20 -O3 -march=native -fopenmp -Wall -Wextra -Wno-unused-parameter -Wno-dangling-reference -I"$root/src")
 
 # one object a file, so an edit to main.cpp does not rebuild the model

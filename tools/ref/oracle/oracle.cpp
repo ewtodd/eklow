@@ -71,6 +71,7 @@ struct Dump {
   bool first = true;
   bool active = true;  // dump only while set (the last chunk of a chunked prefill)
   std::vector<uint8_t> buf;
+  std::map<std::string, int> occurrences;  // a name a graph gives twice (qwen4exp's hc_* of attention, then FFN): NAME, NAME#1
   // --gen-tensors: while gen is set, matching I32 tensors are appended to gen.NAME.i32, one decode step after another
   std::vector<std::string> gen_prefixes;
   bool gen = false;
@@ -128,30 +129,43 @@ bool eval_cb(ggml_tensor* t, bool ask, void* user) {
                   (long long)t->ne[1], (long long)t->ne[2], (long long)t->ne[3]);
     return wanted(d.prefixes, name);
   }
+  const int occ = d.occurrences[name]++;
+  const std::string uname = occ ? std::string(name) + "#" + std::to_string(occ) : std::string(name);
   if (ggml_is_contiguous(t) && t->type == GGML_TYPE_I32) {
     d.buf.resize(ggml_nbytes(t));
     ggml_backend_tensor_get(t, d.buf.data(), 0, d.buf.size());
-    const std::string file = d.tag + name + ".i32";
+    const std::string file = d.tag + uname + ".i32";
     std::ofstream(d.dir + "/" + file, std::ios::binary).write(reinterpret_cast<const char*>(d.buf.data()), d.buf.size());
-    d.index << (d.first ? "\n" : ",\n") << "  {\"name\": " << json_str(name) << ", \"type\": \"i32\", \"ne\": [" << t->ne[0]
+    d.index << (d.first ? "\n" : ",\n") << "  {\"name\": " << json_str(uname) << ", \"type\": \"i32\", \"ne\": [" << t->ne[0]
             << ", " << t->ne[1] << ", " << t->ne[2] << ", " << t->ne[3] << "], \"file\": " << json_str(file) << "}";
     d.first = false;
     return true;
   }
-  if (!ggml_is_contiguous(t) || (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16)) {
+  // a strided view (qwen4exp's hc_inject, z, beta, alpha: slices of one matmul's output) is read row by row
+  const bool strided = !ggml_is_contiguous(t) && t->nb[0] == ggml_type_size(t->type);
+  if ((!ggml_is_contiguous(t) && !strided) || (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16)) {
     std::fprintf(stderr, "oracle: skipping %s (%s, %s)\n", name, ggml_type_name(t->type),
                  ggml_is_contiguous(t) ? "contiguous" : "not contiguous");
     return true;
   }
   const size_t n = ggml_nelements(t);
-  d.buf.resize(ggml_nbytes(t));
-  ggml_backend_tensor_get(t, d.buf.data(), 0, d.buf.size());
+  d.buf.resize(n * ggml_type_size(t->type));
+  if (!strided) {
+    ggml_backend_tensor_get(t, d.buf.data(), 0, d.buf.size());
+  } else {
+    const size_t row = size_t(t->ne[0]) * ggml_type_size(t->type);
+    size_t o = 0;
+    for (int64_t i3 = 0; i3 < t->ne[3]; ++i3)
+      for (int64_t i2 = 0; i2 < t->ne[2]; ++i2)
+        for (int64_t i1 = 0; i1 < t->ne[1]; ++i1, o += row)
+          ggml_backend_tensor_get(t, d.buf.data() + o, size_t(i3) * t->nb[3] + size_t(i2) * t->nb[2] + size_t(i1) * t->nb[1], row);
+  }
   std::vector<float> f(n);
   if (t->type == GGML_TYPE_F32) std::memcpy(f.data(), d.buf.data(), n * sizeof(float));
   else ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(d.buf.data()), f.data(), int64_t(n));
-  const std::string file = d.tag + name + ".f32";
+  const std::string file = d.tag + uname + ".f32";
   std::ofstream(d.dir + "/" + file, std::ios::binary).write(reinterpret_cast<const char*>(f.data()), n * sizeof(float));
-  d.index << (d.first ? "\n" : ",\n") << "  {\"name\": " << json_str(name) << ", \"type\": \"" << ggml_type_name(t->type)
+  d.index << (d.first ? "\n" : ",\n") << "  {\"name\": " << json_str(uname) << ", \"type\": \"" << ggml_type_name(t->type)
           << "\", \"ne\": [" << t->ne[0] << ", " << t->ne[1] << ", " << t->ne[2] << ", " << t->ne[3]
           << "], \"file\": " << json_str(file) << "}";
   d.first = false;

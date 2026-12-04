@@ -122,9 +122,9 @@ bool check_card(sycl::queue& q, const char* name, const RefW& w, const uint8_t* 
     sycl::free(de, q);
   };
   run_split({1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, 1e-4);
-  run_split({12}, 1e-4);
+  run_split({12}, 1e-3);   // more than kGemvRows (8) rows: the fp16 GEMM path
   run_split({3, 7, 2}, 1e-4);
-  run_split({4, 9, 1, 1, 5, 20}, 1e-3);   // 20 rows: the fp16 GEMM path
+  run_split({4, 9, 1, 1, 5, 20}, 1e-3);   // 9 and 20 rows: the fp16 GEMM path
   run_split({40}, 1e-3);
   run_split({10, 30}, 1e-3);
   // timing: one token (decode) and chunks

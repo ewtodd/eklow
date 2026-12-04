@@ -6,9 +6,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -607,6 +609,7 @@ namespace {
 struct Mat {
   int64_t k = 0, n = 0;
   std::vector<float> w;
+  Type qt = Type::F32;  // the file's type of the weights: llama.cpp's CPU backend quantizes the activations to match it
 };
 
 const gguf::Tensor& need(const Qwen4Model& m, const std::string& name) {
@@ -636,6 +639,7 @@ Mat load_rows(const Qwen4Model& m, const std::string& name, int64_t k, int64_t n
     throw std::runtime_error(m.gguf().path() + ": " + name + " has an unexpected shape");
   Mat r;
   r.k = k, r.n = nrows;
+  r.qt = t.type;
   r.w.resize(size_t(k * nrows));
   read_rows(t, row0, nrows, r.w.data());
   return r;
@@ -757,9 +761,103 @@ Layer load_layer(const Qwen4Model& m, const Qwen4Config& c, int il) {
 
 // ---- the operators, on row-major [rows][dim] arrays (ggml's ne[0] is the dim) ---------------------------------------
 
+// ---- llama.cpp's CPU activation quantization, optionally emulated ------------------------------------------------------
+// ggml's CPU backend multiplies a quantized weight by activations quantized to the weight's vec_dot_type: Q8_0 weights
+// by Q8_0 activations (blocks of 32), the K-quants and IQ4_XS by Q8_K (blocks of 256), BF16 weights by BF16 activations.
+// The integer dot of the two is, up to float rounding, the dot of the dequantized values, so the emulation replaces the
+// activations by their quantize/dequantize round trip and keeps the fp32 weights. The CUDA backend quantizes the same
+// way (Q8_1 for Q8_0's, the same 127 levels), which is why llama.cpp's two backends agree on the noise and an exact fp32
+// forward differs from both. Off by default: the reference is the exact one.
+std::atomic<bool> g_emulate_cpu_quant{false};
+std::function<bool(const std::string&, std::vector<float>&)> g_teacher;
+
+uint16_t float_to_half(float f) {  // round to nearest even, as the F16C instruction and ggml's GGML_CPU_FP32_TO_FP16
+  uint32_t x;
+  std::memcpy(&x, &f, 4);
+  const uint32_t sign = (x >> 16) & 0x8000u;
+  const int32_t exp = int32_t((x >> 23) & 0xff) - 127 + 15;
+  uint32_t man = x & 0x7fffffu;
+  if (((x >> 23) & 0xff) == 0xff) return uint16_t(sign | 0x7c00u | (man ? 0x200u : 0));
+  if (exp >= 31) return uint16_t(sign | 0x7c00u);
+  if (exp <= 0) {
+    if (exp < -10) return uint16_t(sign);
+    man |= 0x800000u;
+    const int shift = 14 - exp;
+    uint32_t h = man >> shift;
+    const uint32_t rem = man & ((1u << shift) - 1), half = 1u << (shift - 1);
+    if (rem > half || (rem == half && (h & 1))) ++h;
+    return uint16_t(sign | h);
+  }
+  uint32_t h = (uint32_t(exp) << 10) | (man >> 13);
+  const uint32_t rem = man & 0x1fffu;
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1))) ++h;
+  return uint16_t(sign | h);
+}
+
+float round_even(float v) { return std::nearbyint(v); }
+
+// y = dequantize(quantize_row_q8_0(x)) for n values (a multiple of 32); the AVX2 path of ggml-cpu/arch/x86/quants.c
+void roundtrip_q8_0(const float* x, float* y, int64_t n) {
+  for (int64_t b = 0; b < n; b += 32) {
+    float amax = 0;
+    for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[b + j]));
+    const float d = amax / 127.f;
+    const float dh = half_to_float(float_to_half(d));
+    const float id = amax != 0.0f ? 127.f / amax : 0.0f;
+    for (int j = 0; j < 32; ++j) y[b + j] = float(int(round_even(x[b + j] * id))) * dh;
+  }
+}
+
+// y = dequantize(quantize_row_q8_K(x)) for n values (a multiple of 256), ggml-quants.c quantize_row_q8_K_ref
+void roundtrip_q8_k(const float* x, float* y, int64_t n) {
+  for (int64_t b = 0; b < n; b += 256) {
+    float max = 0, amax = 0;
+    for (int j = 0; j < 256; ++j) {
+      const float ax = std::fabs(x[b + j]);
+      if (ax > amax) amax = ax, max = x[b + j];
+    }
+    if (amax == 0) {
+      for (int j = 0; j < 256; ++j) y[b + j] = 0;
+      continue;
+    }
+    const float iscale = -127.f / max;
+    const float d = 1.0f / iscale;
+    for (int j = 0; j < 256; ++j) y[b + j] = float(std::min(127, int(round_even(iscale * x[b + j])))) * d;
+  }
+}
+
+void roundtrip_bf16(const float* x, float* y, int64_t n) {  // GGML_FP32_TO_BF16: round to nearest even
+  for (int64_t i = 0; i < n; ++i) {
+    uint32_t u;
+    std::memcpy(&u, &x[i], 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) u = (u | 0x400000u) & 0xffff0000u;  // NaN stays one
+    else u = (u + (0x7fffu + ((u >> 16) & 1))) & 0xffff0000u;
+    std::memcpy(&y[i], &u, 4);
+  }
+}
+
+// The activations as llama.cpp's CPU backend multiplies them by weights of type qt; `buf` holds the result when it is
+// not the input itself.
+const float* activations_for(Type qt, const float* x, int64_t rows, int64_t k, std::vector<float>& buf) {
+  if (!g_emulate_cpu_quant.load(std::memory_order_relaxed)) return x;
+  void (*fn)(const float*, float*, int64_t) = nullptr;
+  switch (qt) {
+    case Type::Q8_0: case Type::IQ4_NL: case Type::Q4_0: case Type::Q5_0: fn = roundtrip_q8_0; break;
+    case Type::Q4_K: case Type::Q5_K: case Type::Q6_K: case Type::IQ4_XS: case Type::Q3_K: fn = roundtrip_q8_k; break;
+    case Type::BF16: fn = roundtrip_bf16; break;
+    default: return x;
+  }
+  buf.resize(size_t(rows * k));
+#pragma omp parallel for schedule(static)
+  for (int64_t r = 0; r < rows; ++r) fn(x + r * k, buf.data() + r * k, k);
+  return buf.data();
+}
+
 // y[t][o] = sum_i w[o][i] x[t][i], summed in double: this is the reference.
 void matmul(const Mat& m, const float* x, int64_t T, float* y) {
   const int64_t k = m.k, n = m.n;
+  std::vector<float> qbuf;
+  x = activations_for(m.qt, x, T, k, qbuf);
 #pragma omp parallel for collapse(2) schedule(static)
   for (int64_t o = 0; o < n; ++o) {
     for (int64_t t = 0; t < T; ++t) {
@@ -1176,6 +1274,7 @@ std::vector<float> attention(const Qwen4Config& c, const Dumper& dp, const Layer
     const float wgt = 1.0f / std::sqrt(float(ID));
     std::vector<float> score(size_t(T * n_pool));
     const int64_t n_top = std::min<int64_t>(n_pool, c.idx_top_k / kp);
+    std::vector<float> top_ids(size_t(T * n_top));  // indexer_top_k: the picked pool ids as floats, best first
 #pragma omp parallel for schedule(static)
     for (int64_t t = 0; t < T; ++t) {
       const int64_t nv = std::min<int64_t>(n_pool_real, (t + 1) / kp);
@@ -1194,6 +1293,7 @@ std::vector<float> attention(const Qwen4Config& c, const Dumper& dp, const Layer
       std::vector<int32_t> ids(static_cast<size_t>(n_pool));
       std::iota(ids.begin(), ids.end(), 0);
       std::partial_sort(ids.begin(), ids.begin() + n_top, ids.end(), [&](int32_t a, int32_t b) { return srow[a] > srow[b]; });
+      for (int64_t i = 0; i < n_top; ++i) top_ids[size_t(t * n_top + i)] = float(ids[size_t(i)]);
       auto& cells = sel[size_t(t)];
       // a picked pool is live when visible (a visible score is a rectified sum >= 0, an invisible one -inf, lines 925-931)
       for (int64_t i = 0; i < n_top; ++i) {
@@ -1207,6 +1307,7 @@ std::vector<float> attention(const Qwen4Config& c, const Dumper& dp, const Layer
       std::sort(cells.begin(), cells.end());
     }
     dp.put(nm("indexer_score", il), score, {n_pool, T});
+    dp.put(nm("indexer_top_k", il), top_ids, {n_top, T});
     if (dp.wants(nm("indexer_sel", il))) {
       std::vector<float> mask(size_t(T * T), -INFINITY);
       for (int64_t t = 0; t < T; ++t)
@@ -1338,6 +1439,7 @@ std::vector<float> moe(const Qwen4Config& c, const Dumper& dp, const Qwen4Model&
     if (list.empty()) continue;
     Mat wg, wu, wd;
     wg.k = wu.k = E, wg.n = wu.n = Fe;
+    wg.qt = (gu ? gu : L.exp_gate)->type, wu.qt = (gu ? gu : L.exp_up)->type, wd.qt = L.exp_down->type;
     wg.w.resize(size_t(E * Fe)), wu.w.resize(size_t(E * Fe));
     if (gu) {  // merged: the gate is the first Fe rows of each expert, the up the next Fe (llama-graph.cpp:2482)
       if (int64_t(gu->ne[0]) != E || int64_t(gu->ne[1]) != 2 * Fe) throw std::runtime_error(gu->name + ": unexpected shape");
@@ -1359,16 +1461,21 @@ std::vector<float> moe(const Qwen4Config& c, const Dumper& dp, const Qwen4Model&
       float* g = &g_all[size_t(base * Fe)];
       float* u = &u_all[size_t(base * Fe)];
       float* s = &s_all[size_t(base * Fe)];
+      std::vector<float> xq, sq;
+      const float* xg = activations_for(wg.qt, x, 1, E, xq);
+      const float* xu = activations_for(wu.qt, x, 1, E, sq);
       for (int64_t o = 0; o < Fe; ++o) {
         double a = 0, b = 0;
-        for (int64_t i = 0; i < E; ++i) a += double(wg.w[size_t(o * E + i)]) * double(x[i]), b += double(wu.w[size_t(o * E + i)]) * double(x[i]);
+        for (int64_t i = 0; i < E; ++i) a += double(wg.w[size_t(o * E + i)]) * double(xg[i]), b += double(wu.w[size_t(o * E + i)]) * double(xu[i]);
         g[o] = float(a), u[o] = float(b);
         s[o] = siluf(g[o]) * u[o];
       }
       float* d = &d_all[size_t(base * E)];
+      std::vector<float> dq;
+      const float* sd = activations_for(wd.qt, s, 1, Fe, dq);
       for (int64_t o = 0; o < E; ++o) {
         double a = 0;
-        for (int64_t i = 0; i < Fe; ++i) a += double(wd.w[size_t(o * Fe + i)]) * double(s[i]);
+        for (int64_t i = 0; i < Fe; ++i) a += double(wd.w[size_t(o * Fe + i)]) * double(sd[i]);
         d[o] = float(a);
       }
     }
@@ -1419,6 +1526,10 @@ std::vector<float> moe(const Qwen4Config& c, const Dumper& dp, const Qwen4Model&
 
 }  // namespace
 
+void qwen4_emulate_cpu_quantization(bool on) { g_emulate_cpu_quant.store(on); }
+
+void qwen4_set_teacher(std::function<bool(const std::string&, std::vector<float>&)> fn) { g_teacher = std::move(fn); }
+
 std::vector<float> qwen4_forward(const Qwen4Model& m, const std::vector<int32_t>& tokens, int64_t logits_rows, const DumpSink* dump,
                                   std::vector<int32_t>* routing, int max_layers) {
   const Qwen4Config& c = m.config();
@@ -1461,6 +1572,10 @@ std::vector<float> qwen4_forward(const Qwen4Model& m, const std::vector<int32_t>
   const int n_run = max_layers > 0 ? std::min(max_layers, c.n_layer) : c.n_layer;
   for (int il = 0; il < n_run; ++il) {
     const Layer L = load_layer(m, c, il);
+    if (g_teacher) {  // the residual the oracle held entering this layer, so the layer's own error shows apart from the drift
+      std::vector<float> in;
+      if (g_teacher(il == 0 ? std::string("hc_init") : nm("l_last", il - 1), in) && in.size() == x.size()) x = std::move(in);
+    }
     if (c.is_ple[size_t(il)]) build_ple(c, dp, L, ple_emb, x, T, il);
 
     HcMix am = hc_mix(c, dp, x, T, L.hc_attn, false, il);

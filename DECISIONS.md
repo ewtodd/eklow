@@ -5271,6 +5271,7 @@ slots and pool; Q4 the server, whose replay must reproduce the 4090's 109/126; Q
 RadixArk's DFlash 2 draft); then Nix and /etc/nixos (maitred's efforts mapped to Qwen 4's four), the owner deploys,
 Inkling's code leaves.
 
+<<<<<<< HEAD
 ## 2026-12-03 — Qwen 4 Q2: the engine on the A770M (branch qwen4/engine)
 
 `src/engine/engine_qwen4.{hpp,cpp}` and `eklow-engine-run-qwen4` run Qwen 4 35B-A3B's forward on the card from unsloth's UD-Q4_K_M as it is
@@ -5332,6 +5333,69 @@ free-running check, speed with attention, and K/V in host memory, are open. (2) 
 card for prefill (layer-major steps, the copy engine) as the Inkling engine does: here the CPU runs every cold pair at any step size. (3) Two slots with
 the pooled K/V, snapshots/rewind, verify blocks (the DeltaNet kernels have them), the MTP layer, images. (4) The routing profile is Q0's 971 rows:
 the owner's traffic should make the real one.
+=======
+## 2026-12-03 — Qwen 4 35B-A3B: Q0 (llama.cpp's ground truth) and Q1 (the host reference)
+
+**Q0**, llama.cpp 59b71652 (CUDA, the 4090) on unsloth's UD-Q4_K_M, in `~/Software/eklow-data/qwen4/q0/`
+(`tools/ref/qwen4/q0.py`, `q0.sh`, after Inkling's m0): `cases.json` (68 chat/parser cases on Qwen 4's template: efforts
+off/low/high/xhigh and the ones it refuses, `enable_thinking` conflicts, tool calls in `<function=...>` form, parallel
+and reordered tool results, history reasoning), `strings.json` (71) with `tokens.json` (plain, special, pieces and their
+bytes), `chat.json` (templates, generation prompts, grammars and parsed outputs). Forward prompts rendered by
+eklow-chat-oracle (llama-server's path), documents from eklow's own files at `cc9e886`: short 75 tokens, tools 1,644
+(tool loop), long 11,991, deep 32,999. For each, every layer's residual (`hc_combine-L` after attention, `l_last-L` after
+the FFN), the hyper-connection mixes and gates, the n-gram (PLE) tensors, DeltaNet and QSA outputs, router picks and
+weights, MoE and shared-expert outputs, `indexer_top_k`, `result_norm`, logits; on ten layers the inner DeltaNet/QSA
+tensors (indexer q/k/scores, Q/K/V, conv, beta/alpha); a greedy continuation (64/64/32/32 tokens) with each step's
+indexer and router picks. short and tools in reference mode (fp32 K/V, no flash attention, all 42 layers on the card,
+`--ngl 99`; only the n-gram table's rows are looked up on the CPU); long and deep `--fast` (flash attention, f16 K/V),
+the last 256 / 128 positions dumped. 11 GB, and 6 GB more of the CPU backend's short and tools in `cpu/` (the band). Two changes to the oracle: names a graph gives twice (the hc tensors of
+attention and FFN) are `NAME` and `NAME#1`, and strided views are read row by row; `--tokenize` also writes the pieces'
+bytes (a byte-level BPE piece can end inside a character, which crashed the json dump).
+
+**Q1**, the `qwen/flash-next` branch's reference brought over (`src/model/qwen4.*`, `tools/ref_host/`; the branch is
+untouched), unchanged but for names: llama.cpp's qwen4exp moved ~120 lines since 186eab1, none of them numeric for this
+file (the n-gram scale applies to FP8 tables only; the n-gram conv is the same sum as an im2col matmul; the dense-FFN
+branch is unused). It reads the split GGUF and dequantizes every type in the file (Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL,
+Q8_0, BF16, F16; Q2_0 kept), bit-equal to gguf-py. Checks, all measured:
+- **Tiny model** (4 layers, F32), against llama.cpp 59b71652's CPU run over 1,280 tokens: 182 tensors, every one under
+  5.2e-7 relative L2; logits top-1 1280/1280, KL mean 4e-15; router ids identical, indexer selection identical cell for
+  cell. (The tiny GGUF was regenerated from the real file's vocabulary; the old one was gone.)
+- **Real model**, short (75 tokens) and tools (1,644; last 512 positions dumped), against Q0 and against llama.cpp's own
+  CPU backend (the band). The exact fp32 host forward and llama.cpp differ from each other as llama.cpp's CPU and CUDA
+  backends differ from each other, and for the same reason: llama.cpp quantizes the activations of every matmul with a
+  quantized weight (Q8_0 for Q8_0, Q8_K for the K-quants and IQ4_XS, BF16 for BF16) on both backends, to the same levels,
+  so they agree on that noise and an exact forward does not; the noise flips routing at near-ties and grows through 40
+  layers:
+
+| free-running, last N positions | result_norm rel L2 | logits KL mean / median / max | top-1 |
+|---|---|---|---|
+| short: CPU backend vs CUDA (the band) | 0.295 | 0.119 / 0.053 / 0.84 | 63/75 |
+| short: host exact vs CUDA | 0.297 | 0.142 / 0.031 / 1.28 | 61/75 |
+| tools: CPU backend vs CUDA (the band) | 0.411 | 0.311 / 0.041 / 9.9 | 456/512 |
+| tools: host exact vs CUDA | 0.409 | 0.313 / 0.037 / 13.5 | 451/512 |
+| tools: host exact vs CPU backend | 0.391 | 0.302 / 0.037 / 16.2 | 448/512 |
+| tools: host emulating the CPU quantization vs CPU backend | 0.388 | 0.296 / 0.033 / 16.1 | 451/512 |
+
+  Per layer the host's errors against CUDA track the CPU backend's (layer 20 of short: l_last 8.1e-2 against 8.3e-2;
+  router set agreement falling from 0.9 at layer 0 to 0.3 at layer 39 in both). The host is inside the band.
+- **Layer by layer** (short, `--teacher`: each layer starts from the oracle's residual, so no drift): exact host vs CUDA,
+  l_last 4e-3 to 2e-2 a layer, result_norm 2.1e-2, **logits top-1 75/75, KL mean 8.6e-4 (max 5.9e-3)**. With
+  `--emulate-cpu-quant` (llama.cpp's CPU activation quantization, round-tripped in fp32) from the CPU backend's residual:
+  layer 0's hc mix 4.8e-8 and DeltaNet output 2.7e-7 against the CPU backend, DeltaNet/QSA outputs 1e-7 to 3e-3, router
+  sets 0.97-1.0, result_norm 6.3e-3, **KL mean 1.5e-4, top-1 74/75**. The remainder is rounding flips in the next
+  quantization, which no fp32 forward can reproduce bit for bit.
+- **QSA's selection** is exercised only past 2,048 positions (512 blocks of 4): short and tools see fewer blocks than
+  the budget, where every visible block is picked. On long (11,991 tokens, 2,997 blocks) the first four layers on the host
+  (0-2 DeltaNet, 3 the first QSA layer): layer 3's picked blocks overlap the oracle's by 98.6% (exact forward), 98.8%
+  (emulating); no CPU band exists for long (with `--fast` llama.cpp offloads matmuls to the card even at `--ngl 0`).
+  Layer 3's attention output differs from CUDA by 3.7e-2 (2.8e-2 emulating), of the size of the other layers' noise.
+
+Not done: the full forward on long (about 40 minutes on 8 threads at nice 19, estimated from the 4-layer run: 3m43s) and on
+deep (33k, hours, estimated); the greedy continuation on the host (the oracle's is in `gen.json`). The host takes 60 s
+for short and ~10 min for tools (exact) on 8 threads. Scripts: `tools/ref_host/check_tiny.sh`, `check_real.sh`,
+`check_long.sh`, `tools/ref/qwen4/compare.py`.
+
+>>>>>>> main
 ## 2026-12-03 — Qwen 4's new kernels: hyper-connections, QSA, the n-gram embedding (branch qwen4/kernels)
 
 Written and run on fiona's A770M (production stopped, card jobs under `~/eklow-perf/gpu.lock`); each against a CPU reference in double on
@@ -5391,6 +5455,7 @@ dpas design (int8 Q.K, DECISIONS 2026-11-06's plan) has to beat; the indexer's s
 keys are fp32 (a selection flip changes the attention input; fp16 halves 384 MB and the scores' bytes: untested). (5) hc's MTP-layer mixers
 (Q5_K) and the BF16 projections of the indexer are the engine's matmuls. (6) The cache policy is true LRU; the real traces (eklow-data/qwen4/picks)
 should be replayed through it for the miss counts a given slot count really gives.
+<<<<<<< HEAD
 
 ## 2026-12-03 — Qwen 4 Q2: QSA wired into the engine, free-running against Q0
 
@@ -5431,3 +5496,5 @@ tokens, missed 10.5 a (layer, step) at 1.6k depth.
 **Open.** Two slots and the shared pool at 300k are built but only slot 0 was run; snapshots/rewind of the QSA state (the pages are a sequence's, the pooled keys and
 ring follow them); the cold-expert copy for prefill (this prefill is CPU-bound: 329 of 642 ms a 512 chunk); K/V in fp16 to separate the int8's share of the KL; the
 indexer in fp32 to see whether any pick flips (the overlap says it is small). The MTP layer, vision, the server.
+=======
+>>>>>>> main

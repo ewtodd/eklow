@@ -24,6 +24,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -105,6 +106,17 @@ class Qwen4Model {
   GgufSet set_;
   Qwen4Config cfg_;
 };
+
+// Replaces each matmul's activations by their round trip through the quantization llama.cpp's CPU backend applies to
+// match the weights (Q8_0 or Q8_K blocks, BF16), so the forward reproduces that backend's noise. Off by default: the
+// reference is the exact fp32 forward. Global, set before qwen4_forward.
+void qwen4_emulate_cpu_quantization(bool on);
+
+// Teacher forcing: before each layer il, `fn` is asked for the residual stream entering it (the graph tensor "hc_init" for
+// layer 0, "l_last-(il-1)" after), [token][hc][n_embd]; when it fills `out` with the right size the forward continues
+// from it instead of its own. Lets a dump of every layer's input be checked layer by layer without the drift of a
+// free-running forward. Global; an empty function turns it off.
+void qwen4_set_teacher(std::function<bool(const std::string& name, std::vector<float>& out)> fn);
 
 // The reference forward over one sequence (positions 0..tokens-1, one ubatch, an empty cache), as llama.cpp's
 // oracle runs it. Returns the logits of the last `logits_rows` positions, [row][vocab]. `dump`, when given, receives
