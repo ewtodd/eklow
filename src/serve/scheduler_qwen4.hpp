@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "engine/engine_qwen4.hpp"
+#include "serve/image_qwen4.hpp"
 #include "serve/sampler.hpp"
 #include "serve/scheduler_gemma4.hpp"
 #include "serve/tool_grammar_qwen4.hpp"
@@ -48,6 +49,7 @@ class Request {
   bool continuation = false;       // the prompt continues its final message
   text::Qwen4Mode mode;            // for the output parser
   std::string grammar;             // GBNF (llama-server's for the request); empty: unconstrained
+  std::vector<ImageInput> images;  // in order, each within the prompt (whose ids there are image_row_id's)
   SamplingParams sampling;
   int64_t max_tokens = 0;          // 0: as far as the context allows
   bool prefill_only = false;       // the prompt into a slot, nothing generated: the lowest priority
@@ -143,6 +145,7 @@ class Scheduler {
   engine::qwen4::Engine& eng_;
   const text::QwenTokenizer& tok_;
   std::shared_ptr<const Qwen4GrammarVocab> vocab_;
+  int32_t image_pad_;
   std::map<std::string, std::shared_ptr<Qwen4GrammarProgram>> programs_;  // by grammar text
   SchedulerConfig c_;
   int64_t pool_blocks_;

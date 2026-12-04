@@ -85,6 +85,8 @@
 #include "model/gguf.hpp"
 #include "model/vision_gemma4v.hpp"
 #include "model/vision_inkling2v.hpp"
+#include "model/vision_qwen3vl.hpp"
+#include "image/qwen3vl_image.hpp"
 #include "image/inkling_image.hpp"
 #include "rt/device.hpp"
 #include "serve/openai_gemma4.hpp"
@@ -308,6 +310,65 @@ class ImageService {
   int64_t n_embd_;
   std::function<image::Patches(const image::Rgb&)> prepare_;
   std::function<std::shared_ptr<std::vector<float>>(const image::Patches&)> encode_;
+  std::function<std::shared_ptr<void>()> hold_;
+  std::mutex enc_mu_, cache_mu_;
+  std::list<Entry> cache_;
+};
+
+// Qwen 4's tower (Qwen3-VL's): the same service for its rows and their grids. Decoded and cut on the host, encoded on the card
+// with the scheduler held, one at a time, the rows copied to host memory; a few encoded images kept by the hash of their bytes.
+class QwenImageService {
+ public:
+  QwenImageService(model::VisionQwen3VL& v, int tokens) : v_(v), tokens_(tokens), spec_(v.spec(tokens)) {}
+  void bind(std::function<std::shared_ptr<void>()> hold) { hold_ = std::move(hold); }
+
+  serve::qwen4::EncodedImage operator()(std::span<const uint8_t> bytes) {
+    uint64_t h = 0xcbf29ce484222325ull ^ uint64_t(tokens_);  // FNV-1a over the bytes, from the budget
+    for (uint8_t b : bytes) h = (h ^ b) * 0x100000001b3ull;
+    {
+      std::lock_guard lk(cache_mu_);
+      for (auto it = cache_.begin(); it != cache_.end(); ++it)
+        if (it->image.hash == h && it->n_bytes == int64_t(bytes.size())) {
+          cache_.splice(cache_.begin(), cache_, it);
+          return it->image;
+        }
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    std::lock_guard lk(enc_mu_);
+    std::shared_ptr<void> hold;
+    if (hold_) hold = hold_();
+    const auto t1 = std::chrono::steady_clock::now();
+    model::QwenHostRows rows;
+    try {
+      rows = v_.encode_host(bytes, spec_);
+    } catch (const std::invalid_argument& e) {
+      throw serve::gemma4::ApiError(400, "invalid_request_error", "unsupported_content", std::string("image_url: ") + e.what());
+    }
+    hold.reset();  // the rows are on the host: the scheduler goes on while they are checked and cached
+    size_t bad = 0;
+    for (float x : rows.rows) bad += !std::isfinite(x);
+    if (bad) log_line(fmt("image: %zu of %zu row values are not finite", bad, rows.rows.size()));
+    log_line(fmt("image: %dx%d tokens | wait %.2f s, encoded in %.2f s", rows.grid_w, rows.grid_h, seconds(t1 - t0),
+                 seconds(std::chrono::steady_clock::now() - t1)));
+    serve::qwen4::EncodedImage e;
+    e.hash = h, e.nx = rows.grid_w, e.ny = rows.grid_h;
+    e.rows = std::make_shared<std::vector<float>>(std::move(rows.rows));
+    {
+      std::lock_guard ck(cache_mu_);
+      cache_.push_front({e, int64_t(bytes.size())});
+      if (cache_.size() > 6) cache_.pop_back();
+    }
+    return e;
+  }
+
+ private:
+  struct Entry {
+    serve::qwen4::EncodedImage image;
+    int64_t n_bytes;
+  };
+  model::VisionQwen3VL& v_;
+  int tokens_;
+  image::QwenSpec spec_;
   std::function<std::shared_ptr<void>()> hold_;
   std::mutex enc_mu_, cache_mu_;
   std::list<Entry> cache_;
@@ -627,8 +688,11 @@ int main(int argc, char** argv) {
     if (qwen4) {
       // Q4 of the port (DECISIONS 2026-12-03): text and tools through the ported template, parser and tool grammar. Its vision
       // tower and the MTP head / DFlash 2 draft are later milestones; its K/V lives in the QSA pool (--kv-pool), not on a disk cache.
-      if (!prefix_dir.empty() || kv_int8 || preserve_thinking || !draft_path.empty() || !mmproj_path.empty())
-        throw std::runtime_error("Qwen 4 35B-A3B is served without --prefix-cache, --kv-int8, --preserve-thinking (a request's own preserve_thinking works), --draft and --mmproj (the last two come later)");
+      if (!prefix_dir.empty() || kv_int8 || preserve_thinking || !draft_path.empty())
+        throw std::runtime_error("Qwen 4 35B-A3B is served without --prefix-cache, --kv-int8, --preserve-thinking (a request's own preserve_thinking works) and --draft (it comes later)");
+      if (!mmproj_path.empty() && chunk < image_max_tokens + slots)
+        throw std::runtime_error("--image-max-tokens " + std::to_string(image_max_tokens) + " needs --chunk >= " + std::to_string(image_max_tokens + slots) +
+                                 " (an image goes in one chunk, with the decode tokens)");
       if (!tmpl || !text::is_qwen4_template(tmpl->as_string()))
         throw std::runtime_error(model_path + ": its chat template is not Qwen 4 35B-A3B's, which eklow ports");
       if (const gguf::Value* n = file.find("qwen4exp.context_length"); n && ctx > n->as_int())
@@ -710,7 +774,19 @@ int main(int argc, char** argv) {
     std::unique_ptr<model::VisionGemma4V> vision, embed_vision;
     std::unique_ptr<model::VisionInkling2V> ivision;
     std::unique_ptr<ImageService> images, embed_images;
-    if (!mmproj_path.empty() && inkling) {
+    std::unique_ptr<model::VisionQwen3VL> qvision;
+    std::unique_ptr<QwenImageService> qimages;
+    if (!mmproj_path.empty() && qwen4) {
+      vision_file = std::make_unique<gguf::File>(gguf::File::open(mmproj_path));
+      vision_q = std::make_unique<sycl::queue>(q.get_device(), sycl::property::queue::in_order());
+      qvision = std::make_unique<model::VisionQwen3VL>(*vision_q, *vision_file);
+      // The encoder's activations for the largest image, reserved before the engine so that placement counts them; weights stream from host memory.
+      qvision->reserve(image_max_tokens);
+      qvision->warm(std::min(image_max_tokens, 256));
+      std::fprintf(stderr, "eklow-server: vision projector %s, %.0f MiB on the card for images of up to %d tokens\n", mmproj_path.c_str(),
+                   double(qvision->bytes()) / 1048576.0, image_max_tokens);
+      qimages = std::make_unique<QwenImageService>(*qvision, image_max_tokens);
+    } else if (!mmproj_path.empty() && inkling) {
       vision_file = std::make_unique<gguf::File>(gguf::File::open(mmproj_path));
       vision_q = std::make_unique<sycl::queue>(q.get_device(), sycl::property::queue::in_order());
       // The weights in pinned host memory, copied in a layer at a time per encode, and the activations in the engine's
@@ -819,6 +895,8 @@ int main(int argc, char** argv) {
       serve::qwen4::SchedulerConfig sc{batch, chunk, max_ctx, (pool + 3) / 4 - 2, [](const serve::gemma4::RequestLog& l) { log_line(request_line(l)); }};
       sc.max_snapshots = snapshots;
       sc.snapshot_every = snapshot_positions;
+      if (qvision && qvision->n_embd() != qeng->model().n_embd)
+        throw std::runtime_error(mmproj_path + ": projects to " + std::to_string(qvision->n_embd()) + " but the model's width is " + std::to_string(qeng->model().n_embd));
       qsched = std::make_unique<serve::qwen4::Scheduler>(*qeng, *qtok, sc);
       chat_stats = [&] { return qsched->stats(); };
       hold = [&] { return std::static_pointer_cast<void>(std::make_shared<serve::qwen4::Scheduler::Hold>(*qsched)); };
@@ -941,6 +1019,7 @@ int main(int argc, char** argv) {
       run_engine = [&] { gsched->run(g_stop); };
     }
     if (images) images->bind(hold);
+    if (qimages) qimages->bind(hold);
     if (embed_images) embed_images->bind(hold);
     std::thread engine_thread(run_engine);
     EmbedStats embed_stats;
@@ -1069,7 +1148,8 @@ int main(int argc, char** argv) {
           } catch (const std::exception& e) {
             throw serve::gemma4::ApiError(400, "invalid_request_error", "", std::string("the body is not JSON: ") + e.what());
           }
-          cr = serve::qwen4::parse_chat(body, *qtok, qdefaults);
+          const serve::qwen4::ImageEncoder enc = [&](std::span<const uint8_t> bytes) { return (*qimages)(bytes); };
+          cr = serve::qwen4::parse_chat(body, *qtok, qdefaults, qimages ? &enc : nullptr);
         } catch (const serve::gemma4::ApiError& e) {
           return fail(e);
         }
@@ -1082,6 +1162,7 @@ int main(int argc, char** argv) {
         r->prefill_only = cr.prefill_only;
         r->stop = cr.stop;
         r->grammar = std::move(cr.grammar);
+        r->images = std::move(cr.images);
         r->mode = std::move(cr.mode);
         r->tag = serve::gemma4::new_completion_id();
         try {

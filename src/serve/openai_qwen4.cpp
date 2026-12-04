@@ -30,7 +30,7 @@ std::vector<int32_t> encode(const text::QwenTokenizer& tok, const std::vector<te
 
 }  // namespace
 
-ChatRequest parse_chat(const json::Value& body, const text::QwenTokenizer& tok, const ChatDefaults& d) {
+ChatRequest parse_chat(const json::Value& body, const text::QwenTokenizer& tok, const ChatDefaults& d, const ImageEncoder* images) {
   if (!body.is_object()) throw bad("the body must be a JSON object");
   ChatRequest r;
   r.sampling = d.sampling;
@@ -39,12 +39,45 @@ ChatRequest parse_chat(const json::Value& body, const text::QwenTokenizer& tok, 
 
   text::Qwen4Chat chat;
   try {
-    chat = text::render_qwen4_request(body, false);
+    chat = text::render_qwen4_request(body, images != nullptr);
   } catch (const text::ChatError& e) {
     throw bad(e.what());
   }
   r.prompt = encode(tok, chat.parts);
   if (!chat.generation_parts.empty()) r.prefill = encode(tok, chat.generation_parts);
+  // Images: the parts' bytes in the order the template wrote their placeholders, each encoded and its pad expanded to its rows.
+  std::vector<std::vector<uint8_t>> pictures;
+  if (const json::Value* msgs = field(body, "messages"); images && msgs && msgs->is_array())
+    for (const auto& m : msgs->items()) {
+      const json::Value* content = m.is_object() ? field(m, "content") : nullptr;
+      if (!content || !content->is_array()) continue;
+      for (const auto& part : content->items()) {
+        const json::Value* type = part.is_object() ? field(part, "type") : nullptr;
+        if (!type || !type->is_string() || type->as_string() != "image_url") continue;
+        const json::Value* iu = field(part, "image_url");
+        const json::Value* url = iu && iu->is_object() ? iu->find("url") : nullptr;
+        if (!url || !url->is_string()) throw bad("an image_url part needs image_url.url");
+        pictures.push_back(gemma4::image_bytes(url->as_string()));
+      }
+    }
+  if (!pictures.empty()) {
+    const int32_t pad = tok.id(text::kQwen4ImagePad);
+    std::vector<int32_t> out;
+    size_t k = 0;
+    for (const int32_t id : r.prompt) {
+      if (id != pad) {
+        out.push_back(id);
+        continue;
+      }
+      if (k >= pictures.size()) throw bad("more image placeholders than image parts");
+      const EncodedImage e = (*images)(pictures[k++]);
+      ImageInput im{int64_t(out.size()), e.nx, e.ny, e.rows};
+      r.images.push_back(im);
+      for (int64_t row = 0; row < im.n(); ++row) out.push_back(gemma4::image_row_id(e.hash, row));
+    }
+    if (k != pictures.size()) throw bad("image parts without their placeholders in the prompt");
+    r.prompt = std::move(out);
+  }
   r.continuation = chat.continuation;
   r.mode = chat.mode;
   r.grammar = chat.grammar;

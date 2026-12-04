@@ -4,11 +4,15 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "core/json_value.hpp"
 #include "serve/openai_gemma4.hpp"
+#include "serve/image_qwen4.hpp"
 #include "serve/sampler.hpp"
 #include "text/qwen4_mode.hpp"
 #include "text/tokenizer_qwen.hpp"
@@ -16,6 +20,16 @@
 namespace eklow::serve::qwen4 {
 
 using gemma4::ApiError;
+
+// An image through Qwen 4's vision tower: its rows (fp32 [nx * ny][n_embd], raster order) and a hash of its content (and the token budget)
+// that names the image in prefix reuse (gemma4::image_row_id).
+struct EncodedImage {
+  uint64_t hash = 0;
+  int64_t nx = 0, ny = 0;
+  std::shared_ptr<const std::vector<float>> rows;
+};
+// The bytes of an image to its rows. Throws ApiError for a picture it cannot read.
+using ImageEncoder = std::function<EncodedImage(std::span<const uint8_t> bytes)>;
 
 struct ChatDefaults {
   SamplingParams sampling;  // what a request leaves out (llama.cpp's, then the GGUF's, else Qwen's thinking mode)
@@ -32,11 +46,13 @@ struct ChatRequest {
   int64_t max_tokens = 0;
   bool prefill_only = false;     // max_tokens (or max_completion_tokens) 0: the prompt into a slot, nothing generated
   std::vector<std::string> stop;
+  std::vector<ImageInput> images;
   bool stream = false, include_usage = false;
 };
 
 // `body` as text::parse_llama_json reads it. Throws ApiError (400) for what llama-server refuses or the template raises
 // (reasoning efforts other than xhigh, high, low and off included).
-ChatRequest parse_chat(const json::Value& body, const text::QwenTokenizer& tok, const ChatDefaults& d);
+// With `images` (a server with Qwen 4's vision tower) each image part is encoded; without, an image part is a 400.
+ChatRequest parse_chat(const json::Value& body, const text::QwenTokenizer& tok, const ChatDefaults& d, const ImageEncoder* images = nullptr);
 
 }  // namespace eklow::serve::qwen4

@@ -9,6 +9,12 @@ namespace eklow::serve::qwen4 {
 
 namespace {
 
+bool inside_image_at(const std::vector<ImageInput>& images, int64_t pos) {
+  for (const auto& im : images)
+    if (pos > im.start && pos < im.start + im.n()) return true;
+  return false;
+}
+
 constexpr int64_t kBlock = 4;  // positions a pool page holds
 
 double seconds(std::chrono::steady_clock::duration d) { return std::chrono::duration<double>(d).count(); }
@@ -57,7 +63,7 @@ bool Request::cancelled() const {
 }
 
 Scheduler::Scheduler(engine::qwen4::Engine& eng, const text::QwenTokenizer& tok, const SchedulerConfig& c)
-    : eng_(eng), tok_(tok), vocab_(std::make_shared<Qwen4GrammarVocab>(tok)), c_(c), seqs_(size_t(eng.config().n_slots)) {
+    : eng_(eng), tok_(tok), vocab_(std::make_shared<Qwen4GrammarVocab>(tok)), image_pad_(tok.id("<|image_pad|>")), c_(c), seqs_(size_t(eng.config().n_slots)) {
   // Without a pool size every slot has its room in full.
   pool_blocks_ = c.pool_blocks > 0 ? c.pool_blocks : blocks_of(c.max_ctx) * int64_t(seqs_.size());
   stats_.kv_pool_positions = stats_.kv_free_positions = pool_blocks_ * kBlock;
@@ -470,15 +476,28 @@ void Scheduler::step() {
     const int64_t final_at = q.req->prefill_only ? P : P - 1;
     if (c_.snapshot_every > 0) {
       const int64_t m = (fed / c_.snapshot_every + 1) * c_.snapshot_every;
-      if (m < final_at) n = std::min(n, m - fed);
+      if (m < final_at && !inside_image_at(q.req->images, m)) n = std::min(n, m - fed);
     }
     if (final_at > fed && final_at >= 512) n = std::min(n, final_at - fed);
-    if (n <= 0) continue;
+    // An image goes in one chunk, whole: a chunk that would end inside one ends before it, and a chunk that starts at one holds it.
+    bool fits = true;
+    for (const auto& im : q.req->images) {
+      const int64_t lo = im.start, hi = im.start + im.n();
+      if (fed + n > lo && fed + n < hi) {
+        if (lo > fed) n = lo - fed;
+        else if (hi - fed <= budget) n = hi - fed;
+        else fits = false;
+      }
+    }
+    if (!fits || n <= 0) continue;
     take(int(s), at + n);
     const bool last = fed + n == P && !q.req->prefill_only;
-    chunks.push_back({int(s), at,
-                      std::vector<int32_t>(q.req->prompt.begin() + std::ptrdiff_t(fed), q.req->prompt.begin() + std::ptrdiff_t(fed + n)),
-                      last ? 1 : 0});
+    std::vector<int32_t> toks(q.req->prompt.begin() + std::ptrdiff_t(fed), q.req->prompt.begin() + std::ptrdiff_t(fed + n));
+    for (int32_t& t : toks)
+      if (t < 0) t = image_pad_;  // an image row's id names it for prefix reuse; the engine's token is the pad
+    chunks.push_back({int(s), at, std::move(toks), last ? 1 : 0});
+    for (const auto& im : q.req->images)
+      if (im.start >= fed && im.start + im.n() <= fed + n) chunks.back().images.push_back({im.start - fed, im.n(), im.rows->data(), im.nx, im.ny});
     items.push_back({true, int(s), last ? 1 : 0});
     budget -= n;
   }
@@ -530,7 +549,7 @@ void Scheduler::step() {
     const size_t row0 = row;
     row += size_t(it.rows);
     if (it.prefill) {
-      q.tokens.insert(q.tokens.end(), c.tokens.begin(), c.tokens.end());
+      q.tokens.insert(q.tokens.end(), q.req->prompt.begin() + std::ptrdiff_t(q.fed), q.req->prompt.begin() + std::ptrdiff_t(q.fed + c.tokens.size()));
       q.fed += c.tokens.size();
       {
         const int64_t Pn = int64_t(q.req->prompt.size()), fa = q.req->prefill_only ? Pn : Pn - 1, at = int64_t(q.fed);
