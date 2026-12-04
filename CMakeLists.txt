@@ -326,6 +326,18 @@ add_executable(eklow-cpu-expert-test tools/cpu_expert_test/main.cpp)
 target_compile_options(eklow-cpu-expert-test PRIVATE -O2 -mavx2 -mfma -mf16c)
 target_link_libraries(eklow-cpu-expert-test PRIVATE eklow_cpu eklow_host)
 
+# Qwen 4 35B-A3B's new kernels (hyper-connections, QSA, the n-gram embedding), each with a test against a CPU reference.
+# src/model/qwen4.cpp (the host reference: its GGUF set and ggml dequantization, which the tests read the real file's tensors through) is in eklow_model.
+add_library(eklow_qwen4 STATIC
+  src/kernels/hc.cpp
+)
+target_link_libraries(eklow_qwen4 PUBLIC eklow_model)
+eklow_sycl(eklow_qwen4)
+
+add_executable(eklow-hc-test tools/qwen4_test/hc_test.cpp)
+target_link_libraries(eklow-hc-test PRIVATE eklow_qwen4)
+eklow_sycl(eklow-hc-test)
+
 # Qwen 4 35B-A3B (llama.cpp's qwen4exp, DECISIONS 2026-12-03): the reference's GGUF reader (shards) and ggml's dequantization,
 # and the experts' formats on the card against them.
 target_sources(eklow_model PRIVATE src/model/qwen4.cpp)
@@ -334,9 +346,9 @@ target_link_libraries(eklow-moe-qwen4-test PRIVATE eklow_model eklow_cpu)
 eklow_sycl(eklow-moe-qwen4-test)
 
 # Qwen 4 35B-A3B's serving engine (Q2, DECISIONS 2026-12-03) and its driver over Q0's prompts.
-add_library(eklow_qwen4 STATIC src/engine/engine_qwen4.cpp)
-target_link_libraries(eklow_qwen4 PUBLIC eklow_model eklow_cpu)
-eklow_sycl(eklow_qwen4)
+add_library(eklow_qwen4_engine STATIC src/engine/engine_qwen4.cpp)
+target_link_libraries(eklow_qwen4_engine PUBLIC eklow_qwen4 eklow_model eklow_cpu)
+eklow_sycl(eklow_qwen4_engine)
 add_executable(eklow-engine-run-qwen4 tools/engine_run_qwen4/main.cpp)
-target_link_libraries(eklow-engine-run-qwen4 PRIVATE eklow_qwen4)
+target_link_libraries(eklow-engine-run-qwen4 PRIVATE eklow_qwen4_engine)
 eklow_sycl(eklow-engine-run-qwen4)
