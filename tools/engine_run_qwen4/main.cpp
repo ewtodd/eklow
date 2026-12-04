@@ -437,6 +437,7 @@ int main(int argc, char** argv) {
       static const std::set<std::string> kinds_forced = {"hc_mixed", "hc_inject", "hc_combine", "attn_output", "l_last", "hc_mixed#1", "hc_inject#1"};
       if (teacher_attn && kind_of(name) != "attn_output") return false;  // the hybrid: only the attention layers' blocks are llama.cpp's
       if (teacher_noattn && kind_of(name) == "attn_output") return false;  // the attention (QSA) computes its block from llama.cpp's input
+      if (bench && kind_of(name) == "attn_output" && std::getenv("EKLOW_BENCH_ATTN")) return false;  // the benches run QSA itself (EKLOW_BENCH_ATTN=1)
       if (!bench && cur_start < q0.first_position) return false;  // no dump of those positions
       if (!kinds_forced.count(kind_of(name))) return false;
       if (!q0.has(name)) return false;
