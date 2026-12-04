@@ -63,9 +63,9 @@ cached.
 
 | Qwen 4 35B-A3B | |
 |---|---|
-| prefill of a cold 12-17k prompt (layer-major groups, the cold experts staged onto the card) | 1,000-2,000 tok/s (most runs 1,300-1,800; the first prompt after a start ~800-1,600, the page cache) |
+| prefill of a cold 12-17k prompt (layer-major groups, the cold experts staged onto the card) | 1,070-1,530 tok/s (five prompts in one session: 1,072, 1,406, 1,530, 1,247, 1,438) |
 | prefill, the same prompts as 4,096-row steps (`--group 4096`) | 840-960 tok/s |
-| decode with the MTP draft, k = 1, house-shaped tool replies at 12k | 36-39 tok/s (1.8-1.9 tokens a verify) |
+| decode with the MTP draft, k = 1, house-shaped tool replies at 12-17k | 33-40 tok/s, typically 35-38 (1.8-2.0 tokens a verify) |
 | a follow-up turn or a new conversation with the same system prompt | the prefix from a slot or a snapshot, 0.3-0.6 s to the first token at 12k |
 | replay through the server, set 1 x 3 (8 moments) | 19 of 24 pass, every failure the model's (the functional build: 44 of 48 over set 1 x 6; llama.cpp on the 4090: 109 of 126 over all moments) |
 
