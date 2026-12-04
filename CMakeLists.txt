@@ -59,6 +59,7 @@ target_link_libraries(eklow_text PUBLIC eklow_host)
 add_library(eklow_image STATIC
   src/image/gemma4_image.cpp
   src/image/inkling_image.cpp
+  src/image/qwen3vl_image.cpp
   src/image/stb_image.cpp
 )
 target_include_directories(eklow_image PUBLIC src third_party)
@@ -101,6 +102,8 @@ add_library(eklow_model STATIC
   src/model/vision_gemma4v.cpp
   src/model/vision_gemma4v_fast.cpp
   src/model/vision_inkling2v.cpp
+  src/model/vision_qwen3vl.cpp
+  src/model/vision_qwen3vl_fast.cpp
   src/kernels/vision_attn.cpp
   src/model/gemma4.cpp
   src/model/inkling2.cpp
@@ -120,6 +123,10 @@ eklow_sycl(eklow-embed)
 add_executable(eklow-vision tools/vision/main.cpp)
 target_link_libraries(eklow-vision PRIVATE eklow_model)
 eklow_sycl(eklow-vision)
+
+add_executable(eklow-vision-qwen tools/vision/qwen_main.cpp)
+target_link_libraries(eklow-vision-qwen PRIVATE eklow_model)
+eklow_sycl(eklow-vision-qwen)
 
 add_executable(eklow-attn-test tools/attn_test/main.cpp tools/attn_test/inkling.cpp)
 target_link_libraries(eklow-attn-test PRIVATE eklow_model)
