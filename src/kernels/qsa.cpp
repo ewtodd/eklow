@@ -1145,6 +1145,7 @@ struct AttnX {
 sycl::event merge_x(sycl::queue& q, const float* gate, int64_t grs, int64_t ghs, const float* pm, const float* pl, const float* po, int R, int S, float* att) {
   return q.submit([&](sycl::handler& h) {
     sycl::local_accessor<float, 1> wts(sycl::range<1>(kMaxSplits), h);
+    sycl::local_accessor<float, 1> part(sycl::range<1>(4 * kDim), h);
     h.parallel_for(sycl::nd_range<1>(size_t(R) * kHeads * kDim, kDim), [=](sycl::nd_item<1> it) {
       const auto grp = it.get_group();
       const int64_t rh = int64_t(it.get_group(0));
@@ -1156,16 +1157,15 @@ sycl::event merge_x(sycl::queue& q, const float* gate, int64_t grs, int64_t ghs,
       if (d < S) wts[d] = w;
       const float L = sycl::reduce_over_group(grp, d < S ? w * pl[rh * S + d] : 0.0f, sycl::plus<float>());
       sycl::group_barrier(grp);
-      float o0 = 0, o1 = 0, o2 = 0, o3 = 0;
-      int s = 0;
-      for (; s + 4 <= S; s += 4) {
-        o0 += wts[s] * po[(rh * S + s) * kDim + d];
-        o1 += wts[s + 1] * po[(rh * S + s + 1) * kDim + d];
-        o2 += wts[s + 2] * po[(rh * S + s + 2) * kDim + d];
-        o3 += wts[s + 3] * po[(rh * S + s + 3) * kDim + d];
-      }
-      for (; s < S; ++s) o0 += wts[s] * po[(rh * S + s) * kDim + d];
-      att[rh * kDim + d] = ((o0 + o1) + (o2 + o3)) / L * sigmoidf(gate[(rh / kHeads) * grs + (rh % kHeads) * ghs + d]);
+      // four lane groups each take every fourth split, 4 dims a lane (a 16-byte load)
+      const int sg = d >> 6, dq = d & 63;
+      sycl::float4 acc(0.0f);
+#pragma unroll 4
+      for (int s = sg; s < S; s += 4) acc += wts[s] * *reinterpret_cast<const sycl::float4*>(po + (rh * S + s) * kDim + 4 * dq);
+      *reinterpret_cast<sycl::float4*>(&part[sg * kDim + 4 * dq]) = acc;
+      sycl::group_barrier(grp);
+      const float o = (part[d] + part[kDim + d]) + (part[2 * kDim + d] + part[3 * kDim + d]);
+      att[rh * kDim + d] = o / L * sigmoidf(gate[(rh / kHeads) * grs + (rh % kHeads) * ghs + d]);
     });
   });
 }
