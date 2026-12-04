@@ -6091,7 +6091,7 @@ sign-off's of 2026-12-04, before the optimization branches.
 
 **Checks** (fiona, the tree built there with a fresh build dir, every target; card jobs one at a time under `gpu.lock`, each at most 9 minutes):
 - `nix build path:.#default` builds (the package installs no Inkling binary and only `qwen4-35b-a3b-experts.json` under `share/eklow`), and a NixOS evaluation of
-  an instance with `qwen4-35b-a3b` (first shard, mmproj, profile, `kvPool = 300000`, `mtp = 1`) beside a Bolt instance gives the same `eklow-server` command lines as before.
+  an instance with `qwen4-35b-a3b` (first shard, mmproj, profile, `kvPool = 300000`, `mtp = 1`) beside a Bolt instance gives the expected `eklow-server` command lines (Qwen 4: `--mtp --mtp-k 1 --mmproj ... --kv-pool 300000 --expert-profile ...`).
 - Kernels on the card: `eklow-moe-qwen4-test` on Qwen 4's file (layers 0 and 20 at 1-512 tokens, and layer 3 with `--hot 100,0` and CPU alone) all ok, CPU rel L2
   median 1.1-1.2e-2 as before; `eklow-qsa-test` (random, and with the real file) and `eklow-qsa-mrope-test` all within tolerance; `eklow-hc-test`, `eklow-ple-test` within
   tolerance; `eklow-qfmt-test --check` no failure. `eklow-attn-test` after dropping Bias, the sink and the head-128 segments: the Qwen 3.x / 26B kinds (sliding, global, int8,
