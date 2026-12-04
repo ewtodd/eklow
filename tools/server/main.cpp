@@ -515,6 +515,7 @@ int main(int argc, char** argv) {
   int draft_sliding_causal = -1;   // -1 the draft's own, 0 or 1: to measure the difference (Dflash2::Options::sliding_causal)
   int port = 8081, slots = 2, embed_port = 8082;
   int64_t group = 0;  // --group N: a lone Qwen 4 prefill runs layer-major chunks of up to N tokens (default 16,384; <= batch: off)
+  int expert_cache = -1;  // --expert-cache 0|1: Qwen 4's staging regions as a dynamic expert cache while decoding (default on; EKLOW_EXPERT_CACHE overrides)
   int64_t ctx = 0, batch = 0, chunk = 0;  // 0: the model's default (Bolt 2,048 and 65,536, Qwen 4 2,048 and 262,144)
   // Qwen 4's experts: the routing profile that ranks them for the card, the card memory left free after them, and the CPU
   // pool that runs the cold ones.
@@ -549,6 +550,7 @@ int main(int argc, char** argv) {
     else if (a == "--batch") batch = std::atoll(next().c_str());
     else if (a == "--chunk") chunk = std::atoll(next().c_str());
     else if (a == "--group") group = std::atoll(next().c_str());
+    else if (a == "--expert-cache") expert_cache = std::atoi(next().c_str());
     else if (a == "--embed-model") embed_path = next();
     else if (a == "--embed-port") embed_port = std::atoi(next().c_str());
     else if (a == "--embed-alias") embed_alias = next();
@@ -851,6 +853,7 @@ int main(int argc, char** argv) {
       qcfg.max_batch = batch;
       qcfg.max_chunk = chunk;
       qcfg.max_group = group > 0 ? group : (qwen4 ? 16384 : 0);
+      qcfg.expert_cache = expert_cache != 0;  // on unless --expert-cache 0 (DECISIONS 2026-12-04, qwen4/opt-prefill: decode +4%)
       qcfg.max_logits = std::max<int64_t>(slots, 4);
       qcfg.expert_profile = expert_profile;
       qcfg.card_margin_bytes = uint64_t(card_margin_mib >= 0 ? card_margin_mib : 384) << 20;
