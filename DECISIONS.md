@@ -5515,3 +5515,50 @@ int8 matmuls), QSA adds up to ~2.5e-2 in quadrature at layer 11 on this 75-token
 float recurrence against powf, the q/k norm, the quantization, attend, the gate) holds the rest; the kernels' own test (2e-7 against double over the same dequantized
 pages) says attend is right, so the suspects are prep's rope/norm and the quantization; they need a per-stage dump (Qcur/Kcur_normed against Q0, which `prep` does not expose).
 Found and fixed on the way: stage/gather copy lanes were a constant 272 (264 uint4 a page); they now follow kPageBytes.
+
+## 2026-12-04 — Qwen 4 Q3: two slots on one pool, snapshots, rewind, verify rows (branch qwen4/q3)
+
+**Interface (engine_qwen4.hpp).** `Chunk::verify` (a verify block: row 0 the anchor, DeltaNet rows left pending, at most `max_pending`
+16 rows; logits for every row with `logits_rows = n`), `Engine::accept(slot, a)` (keeps the first a rows: length = p + a, the rejected
+rows' K/V, indexer ring, n-gram state go at once, DeltaNet's pending rows are applied by the slot's next step or by a snapshot; a slot
+with an unresolved block may not step), `snapshot(slot) -> id`, `restore(slot, id)` (any slot; releases what the slot held), `rewind`
+(= restore into the same slot), `drop(id)`, `snapshot_length/_host_bytes`, `free_positions()`, and `set_layer_tap(fn)` (called after
+every layer with the streams and the step's rows: the draft's taps; written, not exercised here). `PoolFull` (a `runtime_error`) is
+thrown by `step` before it changes anything, and by `restore` (slot then empty): the request ends with `length`. `Extras` gained
+`reserve / free_positions / snapshot / restore / truncate` (defaults do nothing).
+
+**QSA (qsa_extras.cpp, the part to merge with qwen4/qsa-acc).** K/V pages are shared by reference count: a snapshot holds a reference to
+each full block (no copy) and a private copy of its partial tail block, so a snapshot costs 67.7 MB of host memory (DeltaNet state and
+conv 66 MB, the rest small) however long the context is, and 13 ms to take, 6 ms to restore. A page a snapshot also holds is copied
+(copy-on-write) only when a rollback makes it the tail again. The page allocation moved out of `attention` into `reserve` (all or
+nothing; `attention` keeps an `ensure_pages`). New: per (layer, slot) the last 32 raw indexer keys (`hist`), from which `truncate`
+restores the 4-key ring; `invalidate_blocks` (a tiny kernel) drops decode-cache entries for blocks a prefill-path chunk rewrote or a
+truncate forgot (before, a decode after a chunk on the same slot could read stale cached cells); a verify block's rows run through the
+decode path one row after the other (the cache and picks as plain decodes have them, no whole-layer stage for 8 rows). Merge risk: the
+`attention` body (decode loop factored over rows) and the constructor/release.
+n-gram state (extras_qwen4.cpp): per slot token history, the conv history is snapshotted; a verify block keeps the history before it and
+its normed rows, so a rollback to any row of the last block is the last 9 of the two. Fixed on the way: with two chunks in a step the n-gram
+rows' staging buffers were shared (host gather of chunk 2 overwrote chunk 1's before its upload ran).
+
+**Checks** (tools/engine_q3_qwen4, one engine, pool 20,000 or 4,096, real profile, fiona; each also bit-for-bit repeatable):
+- Two slots: slot 1 vs slot 0 on the same tokens, A beside B vs A beside A, B beside A vs B beside B (prefill chunks together, then
+  decodes together): 96 rows each, exact. B decoding beside A's 128-row prefill chunks vs beside B's: exact. A slot reused after release:
+  exact vs its straight run. Releases return every page.
+- Snapshots at 1001, 1000, 999, 998, 64, 4, 0 (all residues mod 4): restore into the other slot and rewind into the own, then a 200-row
+  chunk and 24 decodes: exact (25 rows each) against the run that was not interrupted. Five snapshots of a growing slot keep their pages
+  after the slot is released; dropping them returns the pool.
+- Verify: 8-row blocks on slot 0, oracle drafts (perfect: 8.0 tokens a round; random cut: 4.2; cut at 0-1: 1.5; garbage after the cut),
+  slot 1 holding the same sequence processes only the accepted tokens as a plain chunk in the same step: 136/117/83 verify rows exact
+  vs those, every decode after each accept exact (17/28/57), and snapshot-decode-rewind-decode exact (3/5/11 times).
+- Pool: slot 0 grows in 128-row steps until the pool is short: `PoolFull` at 3,712 of 4,096, state unchanged, the other slot's decodes
+  exact, 80 single tokens still fit in the last pages.
+
+**Finding that is not Q3's (open, for the lead).** A step of ONE row (the decode kernels) and any step of 2+ rows (verify rows, a chunk
+of 8, two slots decoding) disagree by far more than rounding: against the 1-row straight decode of the same tokens the worst row's
+logits differ by rel L2 0.17-0.96 (first decode row after the prefill ~1e-2), argmax differs in ~12-15% of rows (e.g. 133/153); the
+2+-row shapes agree with each other bit for bit and so do repeated 1-row runs. The 1-row/2-row split is in the engine already (the
+Q2 prefill is chunked, decode was only checked free-running). Candidates: the cold experts' 1-token CPU path vs the pair path, the
+1-row MoE/GEMV kernels, router ties. It matters for speculative decoding: verify rows are 2+-row numerics, the plain decode the
+draft's acceptance is judged against is 1-row. Not chased here.
+**Not done:** the draft's taps are only the callback; DeltaNet snapshot memory is pinned (malloc_host) per snapshot (67.7 MB each, 19
+at 16k spacing to 300k is 1.3 GB); the 300k pool itself was not allocated in these runs (20k and 4k pools; 300k = 3.2 GB pinned).
