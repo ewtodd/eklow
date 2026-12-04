@@ -164,6 +164,7 @@ class Qsa final : public Extras {
     q.wait();
   }
   ~Qsa() override {
+    for (const auto& [k, v] : hs_map_) std::fprintf(stderr, "qsa host section: %-14s %.1f us total\n", k.c_str(), v);
     for (const auto& [k, v] : prof_map_) std::fprintf(stderr, "qsa prof: %-8s %.3f s\n", k.c_str(), v);
     if (host_time_)
       for (int n = 0; n < 10; ++n)
@@ -346,6 +347,7 @@ class Qsa final : public Extras {
     if (prof_) q.wait(), prof_t_ = std::chrono::steady_clock::now();
     if (!host_time_) return attention_impl(q, layer, rows, cur, qkv, att);
     const long l0 = g_launches;
+    hs_t_ = std::chrono::steady_clock::now();
     const auto t0 = std::chrono::steady_clock::now();
     attention_impl(q, layer, rows, cur, qkv, att);
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
@@ -361,7 +363,9 @@ class Qsa final : public Extras {
     // the raw projections apart (prep wants [R][16][512], [R][2][256], [R][2][256] contiguous) and the indexer's
     for (const auto& ch : rows.chunks) {
       // pages for the blocks the chunk reaches, the slot's page table
+      hs("entry", 0);
       ensure_pages(ch.slot, ch.start_pos + ch.n);
+      hs("ensure_pages", 7);
       const int32_t* ptab = ptab_dev_[size_t(ch.slot)];
       if (layer == mtp_layer_) mtp_written_[size_t(ch.slot)] = ch.start_pos + ch.n;
       else written_[size_t(ch.slot)] = ch.start_pos + ch.n;
@@ -386,6 +390,7 @@ class Qsa final : public Extras {
           float* qo = qo_ ? qo_ + r0 * 4096 : nullptr;
           float* go = go_ ? go_ + r0 * 4096 : nullptr;
           float* out = att + r0 * 4096;
+          hs("idx_proj", 1);
           prep(q, L.w, rope_, qf, kk, vv, pos0, nr, ptab, L.host, Mirror{cache.data, cache.map}, qo, go, rp, qb_ + r0 * 4096, 9216, 9216);
           idx_pool(q, L.w, rope_, kraw_ + r0 * 128, pos0, nr, ptab, idx, rp);
           const int64_t sst = (pos0 + nr) / kBlock + 8;  // the scores rows only as long as the context
@@ -399,6 +404,7 @@ class Qsa final : public Extras {
             gather(q, cache, miss_, ptab, L.host, nr * kEntries);
           }
           Picks pk{slots_, kEntries, nsel_, nr == 1 ? slots_ + kTop : tslot_, tc_};
+          hs("pre_attend", 3);
           attend(q, cache.data, qo, go ? go : qf + 256, pk, nr, asx_, out, qb_ + r0 * 4096, int(std::min<int64_t>(kTop, (pos0 + nr) / kBlock)), go ? kHeads * kDim : 9216,
                  go ? kDim : 512);
           stage_hook(q, layer, ch.slot, pos0, nr, qo, out);
@@ -414,7 +420,9 @@ class Qsa final : public Extras {
             }
           }
         }
+        hs("keep_raw", 5);
         keep_raw_keys(L, ch, rows);
+        hs("keep_raw_keys", 6);
       } else {
         const float* qf = qkv + ch.row0 * 9216;
         const float *kk = qf + 8192, *vv = qf + 8704;
@@ -512,6 +520,13 @@ class Qsa final : public Extras {
   }
 
   // EKLOW_QSA_PROF=1: the prefill phases of a layer call, each timed to its own queue wait (the host and the card together)
+  // EKLOW_QSA_HOSTTIME: the host time between submission points of a decode call, by name
+  void hs(const char* n, int) {
+    if (!host_time_) return;
+    const auto t = std::chrono::steady_clock::now();
+    hs_map_[n] += std::chrono::duration<double, std::micro>(t - hs_t_).count();
+    hs_t_ = t;
+  }
   void ph(sycl::queue& q, const char* n) {
     if (!prof_) return;
     q.wait();
@@ -600,6 +615,8 @@ class Qsa final : public Extras {
   bool prof_ = std::getenv("EKLOW_QSA_PROF") != nullptr;
   std::chrono::steady_clock::time_point prof_t_ = std::chrono::steady_clock::now();
   std::map<std::string, double> prof_map_;
+  std::chrono::steady_clock::time_point hs_t_ = std::chrono::steady_clock::now();
+  std::map<std::string, double> hs_map_;
   bool host_time_ = std::getenv("EKLOW_QSA_HOSTTIME") != nullptr;
   struct HostStat { long calls = 0, kernels = 0; double us = 0; } host_stats_[10];
   int32_t *sel_, *nsel_, *ts_, *tc_, *slots_, *tslot_, *miss_;
