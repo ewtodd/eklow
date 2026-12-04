@@ -17,7 +17,7 @@ inline void note(sycl::event e) {
 }
 
 constexpr int kSplits = 16;      // K slices of the decode down kernel: 512 elements (16 tiles) each, always inside one stream
-constexpr int kRmax = 2;  // rows a decode kernel takes; more rows (up to kDecodeRows) are further passes
+constexpr int kRmax = 4;  // rows a decode kernel takes (1, 2 or up to 4 in one pass: the weights are read once); more rows (up to kDecodeRows) are further passes
 constexpr int kNdown = 264;      // the decode kernels' rows of down_inject: 33 groups of 8 (260 used)
 constexpr int kSlice = kDim / kSplits;
 
@@ -353,7 +353,7 @@ void mix_decode(sycl::queue& q, const Mixer& m, const float* x_in, const Pre* pr
   float* ssp = s.part + size_t(kSplits) * kRmax * kNdown;
   note(down_kernel<R>(q, m.down_inject.tiles, m.down_inject.scales, ng, x_in, pre ? pre->block : nullptr, pre ? pre->inject : nullptr,
                  m.gamma, pre ? pre->x_out : nullptr, s.part, ssp, rows));
-  if (g_up4) note(up_kernel4<R>(q, m.up.tiles, m.up.scales, m.gamma, pre ? pre->x_out : x_in, s.part, ssp, mixed, inject, rows, m.head));
+  if (g_up4 && R <= 2) note(up_kernel4<R>(q, m.up.tiles, m.up.scales, m.gamma, pre ? pre->x_out : x_in, s.part, ssp, mixed, inject, rows, m.head));
   else note(up_kernel<R>(q, m.up.tiles, m.up.scales, m.gamma, pre ? pre->x_out : x_in, s.part, ssp, mixed, inject, rows, m.head));
 }
 
@@ -497,7 +497,8 @@ void mix(sycl::queue& q, const Mixer& m, const float* x_in, const Pre* pre, int6
       float* mo = mixed + r0 * kEmbd;
       float* ij = inject ? inject + r0 * kStreams : nullptr;
       if (r == 1) mix_decode<1>(q, m, xi, pre ? &p : nullptr, r, s, mo, ij);
-      else mix_decode<2>(q, m, xi, pre ? &p : nullptr, r, s, mo, ij);
+      else if (r == 2) mix_decode<2>(q, m, xi, pre ? &p : nullptr, r, s, mo, ij);
+      else mix_decode<4>(q, m, xi, pre ? &p : nullptr, r, s, mo, ij);
     }
     return;
   }

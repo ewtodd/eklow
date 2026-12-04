@@ -101,7 +101,7 @@ void bench_hc(sycl::queue& q) {
   std::vector<float> gamma(hc::kDim, 1.0f);
   std::vector<hc::Mixer> ms;  // 24 mixers used in turn (4.4 MB each: more than the L2 holds)
   for (int i = 0; i < 24; ++i) ms.push_back(hc::make_mixer(q, down.data(), up.data(), gamma.data(), false));
-  for (int rows : {1, 2}) {
+  for (int rows : {1, 2, 3, 4}) {
     hc::Scratch s = hc::alloc_scratch(q, 16, false);
     auto* x = sycl::malloc_device<float>(size_t(16) * hc::kDim, q);
     auto* xo = sycl::malloc_device<float>(size_t(16) * hc::kDim, q);
