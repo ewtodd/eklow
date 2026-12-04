@@ -37,7 +37,7 @@ struct MissingExtras final : Extras {
   void hc_mix(sycl::queue&, int, bool, const float*, int64_t, float*, float*) override { missing("the hyper-connections' mix (hc_mix)"); }
   void hc_combine(sycl::queue&, const float*, const float*, int64_t, float*) override { missing("the hyper-connections' combine (hc_combine)"); }
   void hc_head(sycl::queue&, const float*, int64_t, float*) override { missing("the output's hyper-connection mix (hc_head)"); }
-  void attention(sycl::queue&, int, const Rows&, const float*, const float*, const float*, const float*, float*) override {
+  void attention(sycl::queue&, int, const Rows&, const float*, const float*, float*) override {
     missing("the QSA attention");
   }
 };
@@ -586,14 +586,8 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       mark("gdn");
     } else {
       mm(L.qkv, cur_, E, qkv_);
-      qwenk::attn_heads(q_, qkv_, T, H, HK, D, cfg_.n_rot, L.q_norm, L.k_norm, cfg_.eps, pos3_, rope_sections_, inv_freq_, Q_, K_, V_, G_);
-      emit(nm("Qcur", il), Q_, {D, H, T});
-      emit(nm("Kcur", il, true), K_, {D, HK, T});  // Q0 numbers the rotated K "Kcur-L#1" (the projection is "Kcur-L")
-      emit(nm("Vcur", il), V_, {D, HK, T});
       if (!forced(nm("attn_output", il), o_, T * E)) {
-        extras_->attention(q_, il, rows, cur_, Q_, K_, V_, att_);
-        emit(nm("attn_pregate", il), att_, {HD, T});
-        ik::gate(q_, att_, G_, HD, T, HD);
+        extras_->attention(q_, il, rows, cur_, qkv_, att_);
         mm(L.o, att_, HD, o_);
       }
       emit(nm("attn_output", il), o_, {E, T});

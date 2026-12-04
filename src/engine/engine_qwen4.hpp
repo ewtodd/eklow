@@ -93,11 +93,11 @@ class Extras {
   virtual void hc_combine(sycl::queue& q, const float* block, const float* inject, int64_t n, float* x) = 0;
   // The output's mix (llama.cpp's result_norm): cur [n][n_embd] from the streams of the n rows given.
   virtual void hc_head(sycl::queue& q, const float* x, int64_t n, float* cur) = 0;
-  // A QSA attention layer's attention proper: from the layer's input `cur` [n][n_embd] (for the indexer's projections) and the heads the
-  // engine made (Q [n][16][256] and K, V [n][2][256], normed and rotated), the K/V stored for the rows' positions in the slots'
-  // pools and the sparse attention over the picked cells: att [n][16][256], before the output gate.
-  virtual void attention(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* Q, const float* K, const float* V,
-                         float* att) = 0;
+  // A QSA attention layer's whole attention from the raw projections (QSA owns the heads: its prep norms and rotates q and k): qkv [n][9216] =
+  // per row [q | gate] x 16 heads (8192), k (512), v (512) as the stacked attn_q|attn_k|attn_v matmul wrote them, and the layer's input `cur`
+  // [n][n_embd] (the indexer's projections). Stores the K/V of the rows' positions (the slots' pools) and writes att [n][16][256]: the
+  // attention over the picked cells times sigmoid(gate), ready for the output projection.
+  virtual void attention(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* qkv, float* att) = 0;
   // A slot's sequence ended (or restarts at position 0): its K/V and histories go.
   virtual void release(int slot) { (void)slot; }
 };

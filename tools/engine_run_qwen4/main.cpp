@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <map>
 #include <set>
 #include <sstream>
@@ -30,6 +31,7 @@
 #include "core/json_value.hpp"
 #include "engine/engine_qwen4.hpp"
 #include "engine/extras_qwen4.hpp"
+#include "engine/qsa_extras.hpp"
 #include "model/qwen4.hpp"
 #include "rt/device.hpp"
 
@@ -69,7 +71,7 @@ struct Q0 {
   std::filesystem::path dir;
   std::map<std::string, Entry> idx;
   std::vector<int32_t> tokens;
-  int64_t n_tokens = 0, first_position = 0;  // the dumps hold positions first_position .. n_tokens - 1 (llama.cpp's --dump-last)
+  int64_t n_tokens = 0, first_position = 0, logits_first = 0;  // the dumps hold positions first_position .. n_tokens - 1 (llama.cpp's --dump-last)
 
   explicit Q0(const std::string& d) : dir(d) {
     auto read = [&](const char* name) {
@@ -80,6 +82,8 @@ struct Q0 {
     const json::Value ix = read("index.json");
     n_tokens = std::atoll(ix.find("n_tokens")->int_digits().c_str());
     if (const json::Value* fp = ix.find("first_position")) first_position = std::atoll(fp->int_digits().c_str());
+    logits_first = first_position;
+    if (const json::Value* lf = ix.find("logits_first")) logits_first = std::atoll(lf->int_digits().c_str());
     for (const auto& t : ix.find("tensors")->items()) {
       Entry e;
       e.file = t.find("file")->as_string();
@@ -102,7 +106,7 @@ struct Q0 {
   }
   std::vector<float> rows(const std::string& n, int64_t first, int64_t count) const {
     const int64_t w = row_width(n);
-    first -= first_position;
+    first -= n == "result_output" ? logits_first : first_position;
     std::vector<float> v(size_t(w * count));
     std::ifstream in(dir / idx.at(n).file, std::ios::binary);
     in.seekg(std::streamoff(first * w * 4));
@@ -161,8 +165,8 @@ void compare_logits(const std::vector<float>& ref, const std::vector<float>& got
 
 int main(int argc, char** argv) {
   std::string model_path, q0_dir, profile, out_dir, band_dir, profile_from, profile_out;
-  bool profile_on = false, teacher_on = false, teacher_attn = false, use_extras = false, verbose = false;
-  int64_t prefill_bench = 0, chunk = 512, decode_bench = 0, logits = 0, epl = -1;
+  bool want_picks = false, use_qsa = false, profile_on = false, teacher_on = false, teacher_attn = false, use_extras = false, verbose = false;
+  int64_t gen_steps = 0, kv_pool = 70000, prefill_bench = 0, chunk = 512, decode_bench = 0, logits = 0, epl = -1;
   int cpu_threads = 8;
   std::vector<int64_t> layers;
   for (int i = 1; i < argc; ++i) {
@@ -173,6 +177,10 @@ int main(int argc, char** argv) {
     else if (a == "--teacher") teacher_on = true;
     else if (a == "--teacher-attn") teacher_attn = use_extras = true;
     else if (a == "--extras") use_extras = true;
+    else if (a == "--qsa") use_qsa = use_extras = true;
+    else if (a == "--picks") want_picks = true;
+    else if (a == "--kv-pool") kv_pool = std::atoll(next().c_str());
+    else if (a == "--gen") gen_steps = std::atoll(next().c_str());
     else if (a == "--chunk") chunk = std::atoll(next().c_str());
     else if (a == "--layers") layers = list(next());
     else if (a == "--experts-per-layer") epl = std::atoll(next().c_str());
@@ -244,7 +252,42 @@ int main(int argc, char** argv) {
     cfg.max_logits = std::max<int64_t>(64, logits);
     const auto t0 = std::chrono::steady_clock::now();
     std::unique_ptr<engine::qwen4::Extras> extras;
-    if (use_extras) extras = std::make_unique<engine::qwen4::KernelExtras>(q, model, cfg.n_slots, cfg.max_batch, shards_of(model_path).back());
+    // QSA's picks against llama.cpp's indexer_top_k (the dumped positions): per layer, the blocks mine and Q0's both hold over Q0's valid ones
+    struct PickStat { double overlap = 0; int64_t n = 0, exact = 0; };
+    std::map<int, PickStat> picks;
+    std::map<int, std::vector<int32_t>> topk_cache;
+    int64_t miss_total = 0, miss_steps = 0;
+    if (use_extras) {
+      std::unique_ptr<engine::qwen4::Extras> qsa;
+      if (use_qsa) {
+        engine::qwen4::QsaConfig qc;
+        qc.n_slots = cfg.n_slots;
+        qc.pool_positions = kv_pool;
+        qc.max_rows = cfg.max_batch;
+        if (want_picks) qc.on_picks = [&](int layer, int, int64_t pos, const int32_t* blocks, int n) {
+          const std::string nmk = "indexer_top_k-" + std::to_string(layer);
+          if (!q0.has(nmk) || pos < q0.first_position || pos >= q0.n_tokens) return;
+          const auto& ne = q0.idx.at(nmk).ne;
+          auto& v = topk_cache[layer];
+          if (v.empty()) v = q0.rows_i32(nmk, q0.first_position, q0.n_tokens - q0.first_position, ne[0]);
+          const int32_t* row = &v[size_t((pos - q0.first_position) * ne[0])];
+          const int64_t nvis = (pos + 1) / 4;
+          std::set<int32_t> ref;
+          for (int64_t i = 0; i < ne[0]; ++i)
+            if (row[i] >= 0 && row[i] < nvis) ref.insert(row[i]);
+          std::set<int32_t> mine(blocks, blocks + n);
+          int64_t both = 0;
+          for (int32_t b : mine) both += ref.count(b);
+          PickStat& st = picks[layer];
+          st.overlap += ref.empty() ? 1.0 : double(both) / double(ref.size());
+          st.exact += mine == ref;
+          st.n += 1;
+        };
+        if (want_picks) qc.on_misses = [&](int, int, int64_t, int m) { miss_total += m; ++miss_steps; };
+        qsa = engine::qwen4::make_qsa(q, model, qc);
+      }
+      extras = std::make_unique<engine::qwen4::KernelExtras>(q, model, cfg.n_slots, cfg.max_batch, shards_of(model_path).back(), 8, std::move(qsa));
+    }
     engine::qwen4::Engine eng(q, model, cfg, std::move(extras));
     std::printf("engine up in %.1f s: %lld experts on the card, %lld on the CPU (%.1f GiB of host memory), %.2f GiB of weights on the card, %.0f MB free at placement\n",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), (long long)eng.hot_experts(), (long long)eng.cold_experts(),
@@ -274,7 +317,12 @@ int main(int argc, char** argv) {
       std::map<std::string, std::vector<std::pair<double, int>>> bk;
       for (const auto& n : want) {
         if (!cpu.has(n)) continue;
-        const std::vector<float> a = q0.rows(n, q0.first_position, q0.n_tokens - q0.first_position), b = cpu.rows(n, q0.first_position, q0.n_tokens - q0.first_position);
+        std::vector<float> a, b;
+        try {
+          a = q0.rows(n, q0.first_position, q0.n_tokens - q0.first_position), b = cpu.rows(n, q0.first_position, q0.n_tokens - q0.first_position);
+        } catch (const std::exception&) {
+          continue;
+        }
         double num = 0, den = 0;
         for (size_t i = 0; i < a.size(); ++i) num += (double(a[i]) - double(b[i])) * (double(a[i]) - double(b[i])), den += double(a[i]) * double(a[i]);
         bk[kind_of(n)].push_back({den > 0 ? std::sqrt(num / den) : std::sqrt(num), std::atoi(n.c_str() + n.rfind('-') + 1)});
@@ -330,7 +378,12 @@ int main(int argc, char** argv) {
         }
         return;
       }
-      const std::vector<float> ref = q0.rows(n, cur_start, cur_n);
+      std::vector<float> ref;
+      try {
+        ref = q0.rows(n, cur_start, cur_n);
+      } catch (const std::exception&) {
+        return;  // the dump directory lacks this tensor
+      }
       if (ref.size() != data.size()) {
         std::fprintf(stderr, "%s: %zu values, Q0 has %zu\n", n.c_str(), data.size(), ref.size());
         return;
@@ -363,20 +416,24 @@ int main(int argc, char** argv) {
 
     // prefill in chunks
     const auto tp0 = std::chrono::steady_clock::now();
-    if (q0.first_position > 0) {
+    const bool free_run = use_qsa && !teacher_on && !teacher_attn;  // the whole prompt runs, the dumps compared where Q0 has them
+    if (q0.first_position > 0 && !free_run) {
       std::printf("Q0's dumps start at position %lld: the earlier positions are not run (the DeltaNet state of the rest starts from zero, so the DeltaNet layers' numbers below are not meaningful; everything else is per position)\n", (long long)q0.first_position);
       eng.skip(0, q0.first_position);
     }
-    for (int64_t s = q0.first_position; s < N; s += chunk) {
+    for (int64_t s = free_run ? 0 : q0.first_position, step_n = 0; s < N; s += step_n) {
       cur_start = s;
       cur_n = std::min<int64_t>(chunk, N - s);
+      const bool predump = free_run && s < q0.first_position;
+      if (predump) cur_n = std::min<int64_t>(cur_n, q0.first_position - s);
+      step_n = cur_n;
       engine::qwen4::Chunk c;
       c.slot = 0;
       c.start_pos = s;
       c.tokens.assign(q0.tokens.begin() + s, q0.tokens.begin() + s + cur_n);
-      c.logits_rows = s + chunk >= N ? std::min<int64_t>(logits, cur_n) : 0;
+      c.logits_rows = s + cur_n >= N ? std::min<int64_t>(logits, cur_n) : 0;
       const auto ts = std::chrono::steady_clock::now();
-      const std::vector<float> lg = eng.step({c}, &sink, teacher_on || teacher_attn ? &teacher : nullptr);
+      const std::vector<float> lg = eng.step({c}, predump ? nullptr : &sink, teacher_on || teacher_attn ? &teacher : nullptr);
       if (!lg.empty() && q0.has("result_output")) {
         const int64_t V = mc.n_vocab, R = c.logits_rows;
         const std::vector<float> ref = q0.rows("result_output", N - R, R);
@@ -402,6 +459,44 @@ int main(int argc, char** argv) {
       std::sort(v.begin(), v.end());
       std::printf("%-24s %8zu %12.3e %12.3e %12d\n", k.c_str(), v.size(), v[v.size() / 2].first, v.back().first, v.back().second);
     }
+    if (!picks.empty()) {
+      double ov = 0;
+      int64_t n = 0, ex = 0;
+      for (const auto& [il, st] : picks) ov += st.overlap, n += st.n, ex += st.exact;
+      std::printf("QSA picks against llama.cpp's indexer_top_k over %zu layers, %lld (layer, position) pairs: mean overlap %.4f of Q0's blocks, identical sets %.2f%%\n", picks.size(), (long long)n, ov / double(std::max<int64_t>(n, 1)), 100.0 * double(ex) / double(std::max<int64_t>(n, 1)));
+    }
+    if (gen_steps > 0 && q0.has("result_output")) {
+      // decode steps fed llama.cpp's greedy tokens (gen.json), against its logits_gen.f32 (row 0 the prompt's last position)
+      const json::Value gj = [&] { std::ifstream in(q0.dir / "gen.json"); return json::parse(std::string((std::istreambuf_iterator<char>(in)), {})); }();
+      std::vector<int32_t> ids;
+      for (const auto& v : gj.find("ids")->items()) ids.push_back(int32_t(std::atoll(v.int_digits().c_str())));
+      std::ifstream lf(q0.dir / "logits_gen.f32", std::ios::binary);
+      const int64_t V = mc.n_vocab;
+      int64_t agree = 0, done = 0;
+      double klsum = 0;
+      std::vector<double> ms;
+      const int64_t nsteps = std::min<int64_t>(gen_steps, int64_t(ids.size()) - 1);
+      for (int64_t i = 0; i < nsteps; ++i) {
+        engine::qwen4::Chunk c;
+        c.slot = 0;
+        c.start_pos = N + i;
+        c.tokens = {ids[size_t(i)]};
+        c.logits_rows = 1;
+        const auto ts = std::chrono::steady_clock::now();
+        const std::vector<float> lg = eng.step({c});
+        ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
+        std::vector<float> ref(static_cast<size_t>(V));
+        lf.seekg(std::streamoff((i + 1) * V * 4));
+        lf.read(reinterpret_cast<char*>(ref.data()), std::streamsize(V * 4));
+        int64_t a = 0;
+        double kl = 0;
+        compare_logits(ref, lg, 1, V, a, kl);
+        agree += a, klsum += kl, ++done;
+      }
+      std::sort(ms.begin(), ms.end());
+      std::printf("decode fed llama.cpp's greedy tokens, %lld steps: top-1 agrees at %lld, mean KL %.3e, median step %.2f ms\n", (long long)done, (long long)agree, klsum / double(std::max<int64_t>(done, 1)), ms.empty() ? 0.0 : ms[ms.size() / 2]);
+    }
+    if (miss_steps > 0) std::printf("decode cache misses: %.2f blocks a (layer, step) over %lld\n", double(miss_total) / double(miss_steps), (long long)miss_steps);
     if (!route.empty()) {
       int64_t same = 0, tot = 0;
       int worst = -1;

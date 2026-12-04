@@ -357,9 +357,13 @@ target_link_libraries(eklow-moe-qwen4-test PRIVATE eklow_model eklow_cpu)
 eklow_sycl(eklow-moe-qwen4-test)
 
 # Qwen 4 35B-A3B's serving engine (Q2, DECISIONS 2026-12-03) and its driver over Q0's prompts.
-add_library(eklow_qwen4_engine STATIC src/engine/engine_qwen4.cpp src/engine/extras_qwen4.cpp)
+add_library(eklow_qwen4_engine STATIC src/engine/engine_qwen4.cpp src/engine/extras_qwen4.cpp src/engine/qsa_extras.cpp)
 target_link_libraries(eklow_qwen4_engine PUBLIC eklow_qwen4 eklow_model eklow_cpu)
 eklow_sycl(eklow_qwen4_engine)
 add_executable(eklow-engine-run-qwen4 tools/engine_run_qwen4/main.cpp)
 target_link_libraries(eklow-engine-run-qwen4 PRIVATE eklow_qwen4_engine)
 eklow_sycl(eklow-engine-run-qwen4)
+
+# The 4090's decode picks through an LRU cache of QSA's pages: misses a step.
+add_executable(eklow-qsa-replay tools/qsa_replay/main.cpp)
+target_link_libraries(eklow-qsa-replay PRIVATE eklow_host)

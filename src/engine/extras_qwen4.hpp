@@ -24,7 +24,7 @@ class KernelExtras final : public Extras {
   void hc_mix(sycl::queue& q, int layer, bool ffn, const float* x, int64_t n, float* cur, float* inject) override;
   void hc_combine(sycl::queue& q, const float* block, const float* inject, int64_t n, float* x) override;
   void hc_head(sycl::queue& q, const float* x, int64_t n, float* cur) override;
-  void attention(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* Q, const float* K, const float* V, float* att) override;
+  void attention(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* qkv, float* att) override;
   void release(int slot) override;
 
  private:

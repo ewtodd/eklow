@@ -5391,3 +5391,44 @@ dpas design (int8 Q.K, DECISIONS 2026-11-06's plan) has to beat; the indexer's s
 keys are fp32 (a selection flip changes the attention input; fp16 halves 384 MB and the scores' bytes: untested). (5) hc's MTP-layer mixers
 (Q5_K) and the BF16 projections of the indexer are the engine's matmuls. (6) The cache policy is true LRU; the real traces (eklow-data/qwen4/picks)
 should be replayed through it for the miss counts a given slot count really gives.
+
+## 2026-12-03 — Qwen 4 Q2: QSA wired into the engine, free-running against Q0
+
+`kernels/qsa.*` (qwen4/kernels a8ba4cb, 2e8530f cherry-picked) is the whole attention block of the ten full layers: `Extras::attention` now gets the stacked
+projection `qkv_` ([q | gate] x 16, k, v as the matmul wrote them) and the layer's input, and `qsa::prep` norms and rotates (the engine's `attn_heads`
+is out of that path; the output gate is applied inside `attend`, so the engine goes straight to the output projection). `src/engine/qsa_extras.*`: one
+host pool of pages (a page a block of 4 cells, int8 with a scale per 64, 4,224 B) a layer, one page table a slot shared by all layers (pages from one
+free list, `--kv-pool` positions: 70,000 in these runs; the owner's 300k is 316 MB a layer pinned), a card cache of 2,048 pages per (layer, slot)
+for decode (`prep`, `idx_pool`, `idx_scores`, `select`, `resolve`, `gather`, `attend`), and for a chunk of several rows the layer's stage
+(`stage_from_host` of the blocks before it, `prep` into the stage and the host, `idx_pool`, then the queries 256 at a time: `idx_scores`, `select`,
+`attend`). The indexer's BF16 projections run as F16 matrices on the matrix units (fp16 activations); the picks agree as below, so fp32 was not needed.
+
+**Free-running, no teacher** (`--qsa`, the whole prompt run, Q0's dumps compared where it has them; 5,226-5,734 experts on the card; logits over the last 64
+positions, `short` over all 75; llama.cpp's CPU against CUDA where Q0/cpu has the case):
+
+| case (tokens) | top-1 | mean KL | llama.cpp CPU vs CUDA | QSA picks vs indexer_top_k (mean overlap) | router top-8 sets |
+|---|---|---|---|---|---|
+| short (75) | 64 of 75 | 0.134 | 63 of 75, 0.119 | trivial (< 512 blocks) | 59.5% (CPU/CUDA 59.9%) |
+| tools (1,644) | 52 of 64 | 0.335 | 55 of 64, 0.100 | trivial (411 blocks) | 49.7% (51.5%) |
+| long (11,991) | 57-58 of 64 | 0.102-0.109 | not dumped | 0.947 of Q0's blocks | 52.4% |
+| deep (32,999) | 58-60 of 64 | 0.064-0.264 (chunk 2,048 / 4,096) | not dumped | 0.928 | 53.7% |
+
+The hidden states drift as llama.cpp's own CPU does against its CUDA (tools, l_last: median 0.13 against 0.13 for CPU/CUDA, worst layer 0.32 against 0.32, hc_mixed
+worst 0.37 against 0.41); the KL on tools (0.335 against 0.10) is above the band on those 64 positions and moves a factor of 4 between chunk sizes on deep, so it is
+one prompt's noise or the int8 K/V (not separated: no fp16 K/V switch exists). The picks: where selection matters (long, deep) 93-95% of Q0's blocks, never
+the identical set (int8 K/V, fp16 projections, drift, ties). **Decode fed llama.cpp's greedy tokens** (`--gen`, logits_gen.f32): short 58 of 63, KL 3.1e-2;
+tools 37 of 40, 3.3e-2; long 29 of 31, 2.6e-2; deep 30 of 31, 3.3e-3.
+
+**Speed with attention** (fiona; 5,226 of 10,240 experts on the card, the rest on 16 CPU threads; real everything; 4,096-token chunks, no dumps but the last 512 positions'):
+decode **39.1 ms a token at 12k** and **40.6 ms at 33k** (about 25 tokens/s; 31.4 ms was the same engine with the attention blocks left out); prefill
+**748 tokens/s at 12k and 778 at 33k** (5.3-5.5 s a 4,096 chunk, the whole run 16.0 s and 42.4 s; the cold experts are on the CPU for every step size). Not measured:
+contexts beyond 33k (the pool here was 70,000 positions), two slots at once, 8k.
+
+**Misses of the cache** (`eklow-qsa-replay`: the 4090's decode picks, six sessions of 25-42k positions, 511 steps each, ten layers, LRU as `resolve` keeps it,
+the picks and the tail block): misses a (layer, step) at 512 / 1,024 / 2,048 / 4,096 slots: 270-312 / 67-127 / 21-59 / 8-24; a token over ten layers at 2,048 slots
+mean 209-588 blocks (0.84-2.4 MiB), p95 615-1,254, max 1,669-2,547; at 4,096 slots mean 78-238 (0.3-1.0 MiB). The live decode in the runs above, on llama.cpp's own
+tokens, missed 10.5 a (layer, step) at 1.6k depth.
+
+**Open.** Two slots and the shared pool at 300k are built but only slot 0 was run; snapshots/rewind of the QSA state (the pages are a sequence's, the pooled keys and
+ring follow them); the cold-expert copy for prefill (this prefill is CPU-bound: 329 of 642 ms a 512 chunk); K/V in fp16 to separate the int8's share of the KL; the
+indexer in fp32 to see whether any pick flips (the overlap says it is small). The MTP layer, vision, the server.

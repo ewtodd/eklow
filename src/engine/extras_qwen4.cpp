@@ -99,9 +99,9 @@ void KernelExtras::hc_combine(sycl::queue& q, const float* block, const float* i
 
 void KernelExtras::hc_head(sycl::queue& q, const float* x, int64_t n, float* cur) { hc::mix(q, head_, x, nullptr, n, hcs_, cur, nullptr); }
 
-void KernelExtras::attention(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* Q, const float* K, const float* V, float* att) {
+void KernelExtras::attention(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* qkv, float* att) {
   if (!qsa_) throw std::runtime_error("qwen4 extras: the QSA attention is not wired: it is a kernel of branch qwen4/kernels (src/kernels/qsa.*), not yet in this tree");
-  qsa_->attention(q, layer, rows, cur, Q, K, V, att);
+  qsa_->attention(q, layer, rows, cur, qkv, att);
 }
 
 void KernelExtras::release(int slot) {
