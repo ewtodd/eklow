@@ -6452,3 +6452,20 @@ scan is the chunkwise (WY) form on matrix units, a rewrite not started. The 3 ms
 - `hc::combine` as a flat nd_range (704 us at 4,096 rows; same time as before: it was at bandwidth).
 About 90 ms of a ~4.5 s chunk (2%); 0.27 s of the 12k prompt. Checks: Q0 short 50/64 KL 0.147, tools 57/57/55 KL 0.102/0.157/0.176 (the prefill's KL moves by +-0.04 between runs of the same code through the CPU experts' order; decode KL 3.8e-2/4.1e-2/3.8e-2 as before),
 hc-test, moe-test, Q3 (all modes, the pool) pass. Through the server with --batch 4096 --chunk 4096 a cold 12k prompt took 45 s (270 tok/s) with the card and CPU shared with other jobs: not a speed number.
+
+## 2026-12-05 — Qwen 4: MTP k = 1 against k = 2 through the server (house-shaped requests)
+
+Production's shape, `--mtp --mtp-k K`, 12k-token document prompt with two tools, reasoning high, temperature 1, tool-call replies; per server start a cold request and five cached ones, three starts of
+each K interleaved (`tools/bench/qwen4-server.sh OUT 48 --mtp-k K`), decode tok/s as the server's per-request line gives it (the card shared with other workers' jobs):
+
+| K | decode tok/s, 15 requests (mean; range) | tokens a verify |
+|---|---|---|
+| 1 | 39.0 (35.8-41.5) | 1.82-2.00 (mean 1.92) |
+| 2 | 37.2 (32.6-40.3) | 2.18-2.56 (mean 2.35) |
+
+k = 1 is ahead by 1.8 tok/s through the server, although k = 2 won in the engine loop (40.1 against 38.7, greedy, no sampler, no grammar): the server's rows past the first go through the verify
+and the tool grammar (a clone of the grammar per row, a sampler row each) and temperature 1 lowers acceptance. Keep `mtp = 1`.
+
+Not done this round: the chunkwise scan on the matrix units and the up-GEMM's hc epilogue. The scan needs a new kernel pair (a per-chunk precompute parallel over heads and chunks: the cumulative decays, the lower-triangular
+solve (I + tril(beta K K^T .* decay))^-1, W and U; then the state carried chunk to chunk, parallel over the 128 value columns of each head), validated against the sequential scan's outputs and final state; the epilogue needs
+a copy of `Gemm16Kernel` with the output stage replaced (the up matrix's rows interleaved stream-minor so that a tile holds a feature's four streams). Both are sizeable and unverified here; recorded as the next steps.

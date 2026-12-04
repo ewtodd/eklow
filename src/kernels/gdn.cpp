@@ -30,6 +30,7 @@ Plan make_plan(sycl::queue& q, const std::vector<SlotStep>& slots) {
     if (st.accept < 0 || st.n < 0 || st.commit < 0 || st.commit > st.n) throw std::runtime_error("gdn::make_plan: bad slot step");
     shift += st.accept;
     st.shift = shift;
+    if (st.accept != 0 || st.commit != st.n) p.plain = false;
     p.n_tokens += st.n;
     p.max_n = std::max(p.max_n, st.n);
   }
@@ -97,10 +98,19 @@ Scratch alloc_scratch(sycl::queue& q, int64_t max_rows) {
   const int64_t per = kChannels + 64 + kInner;
   auto* p = sycl::malloc_device<float>(size_t(max_rows * per), q);
   if (!p) throw std::runtime_error("gdn::alloc_scratch: out of device memory");
-  return Scratch{max_rows, p, p + max_rows * kChannels, p + max_rows * (kChannels + 64)};
+  Scratch s{};
+  s.max_rows = max_rows, s.in = p, s.gb = p + max_rows * kChannels, s.o = p + max_rows * (kChannels + 64);
+  if (max_rows >= kChunkMinTokens) {
+    s.rec = sycl::malloc_device<sycl::half>(size_t(kChunkEntries) * kValueHeads * kChunkRecHalves, q);
+    s.glast = sycl::malloc_device<float>(size_t(kChunkEntries) * kValueHeads, q);
+    if (!s.rec || !s.glast) throw std::runtime_error("gdn::alloc_scratch: out of device memory (chunk operands)");
+  }
+  return s;
 }
 
 void free_scratch(sycl::queue& q, Scratch& s) {
+  sycl::free(s.rec, q);
+  sycl::free(s.glast, q);
   sycl::free(s.in, q);
   s = Scratch{};
 }
@@ -406,6 +416,11 @@ struct Scan {
 }  // namespace
 
 sycl::event scan(sycl::queue& q, const Cache& c, int layer, const Plan& p, const Scratch& s) {
+  if (chunked_ok(p, s)) return scan_chunked(q, c, layer, p, s);
+  return scan_seq(q, c, layer, p, s);
+}
+
+sycl::event scan_seq(sycl::queue& q, const Cache& c, int layer, const Plan& p, const Scratch& s) {
   if (p.n_slots == 0) return {};
   constexpr int kPer = kHead / kScanCols;
   const int64_t nl = c.n_layers;
