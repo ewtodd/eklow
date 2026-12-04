@@ -4,6 +4,7 @@
 #include <climits>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 #include <stdexcept>
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -14,7 +15,7 @@ namespace xmxd = sycl::ext::intel::esimd::xmx;
 namespace eklow::qsa {
 
 std::vector<sycl::event>* g_event_log = nullptr;
-int g_attx_dbg = 0;
+int g_attx_dbg = 0, g_attx_var = 0;
 
 namespace {
 
@@ -930,6 +931,7 @@ constexpr int kAttnBatch = 256;
 // With one split the thread finishes the head: O / l times sigmoid(gate); with several it stores (m, l, O) for merge_x.
 // No dpas sits under control flow on a loaded value (EU fusion): a chunk past the end or an entry that is not there is read from a page that is
 // (the first pick's, or the tail's) and its keys masked to -inf.
+template <int V>
 struct AttnX {
   const uint8_t* kv;
   const sycl::half* qb;
@@ -1004,17 +1006,32 @@ struct AttnX {
           for (int mm = 0; mm < 8; ++mm)
             raw.select<64, 1>(mm * 64) =
                 esimd::block_load<int8_t, 64>(reinterpret_cast<const int8_t*>(kv + int64_t(boff[tl * 8 + mm]) + kvo + cco[tl * 8 + mm] * kDim + g * 64));
-          simd<sycl::half, 512> rh = simd<sycl::half, 512>(raw);  // the whole group's bytes to fp16 at once (a region of 16 bytes converted a time was slow)
-          simd<sycl::half, 128> B4[4];
-#pragma unroll
-          for (int k4 = 0; k4 < 4; ++k4) B4[k4] = esimd::block_load<sycl::half, 128>(qbp + (g * 4 + k4) * 128);
           simd<float, 64> ag = 0;
+          if constexpr (V & 1) {  // a region of 16 bytes converted a time
 #pragma unroll
-          for (int k4 = 0; k4 < 4; ++k4) {
-            simd<sycl::half, 128> A;
+            for (int k4 = 0; k4 < 4; ++k4) {
+              simd<sycl::half, 128> A;
 #pragma unroll
-            for (int mm = 0; mm < 8; ++mm) A.select<16, 1>(mm * 16) = rh.select<16, 1>(mm * 64 + k4 * 16);
-            ag = xmxd::dpas<8, 8, float>(ag, B4[k4], A);
+              for (int mm = 0; mm < 8; ++mm) A.select<16, 1>(mm * 16) = simd<sycl::half, 16>(raw.select<16, 1>(mm * 64 + k4 * 16));
+              const simd<sycl::half, 128> B = esimd::block_load<sycl::half, 128>(qbp + (g * 4 + k4) * 128);
+              ag = xmxd::dpas<8, 8, float>(ag, B, A);
+            }
+          } else {  // the whole group's bytes to fp16 at once
+            simd<sycl::half, 512> rh = simd<sycl::half, 512>(raw);
+            simd<sycl::half, 128> B4[4];
+            if constexpr (!(V & 2)) {
+#pragma unroll
+              for (int k4 = 0; k4 < 4; ++k4) B4[k4] = esimd::block_load<sycl::half, 128>(qbp + (g * 4 + k4) * 128);
+            }
+#pragma unroll
+            for (int k4 = 0; k4 < 4; ++k4) {
+              simd<sycl::half, 128> A;
+#pragma unroll
+              for (int mm = 0; mm < 8; ++mm) A.select<16, 1>(mm * 16) = rh.select<16, 1>(mm * 64 + k4 * 16);
+              if constexpr (V & 2) B4[0] = esimd::block_load<sycl::half, 128>(qbp + (g * 4 + k4) * 128);
+              ag = xmxd::dpas<8, 8, float>(ag, B4[(V & 2) ? 0 : k4], A);
+            }
+          }
           }
           simd<sycl::half, 8> sv;
           sv.select<4, 1>(0) = scv.select<4, 4>(g);
@@ -1183,9 +1200,18 @@ void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gat
       const int cpt = (chunks + S - 1) / S;
       const int32_t flags = win ? 1 | (win->carry_in ? 2 : 0) | (win->carry_out ? 4 : 0) : 0;
       float *pm = win ? win->cm + int64_t(r0) * kHeads : s.m, *pl = win ? win->cl + int64_t(r0) * kHeads : s.l;
-      note(q.parallel_for(sycl::range<1>(size_t(rb) * 8 * S),
-                          AttnX{kv, qb + int64_t(r0) * kKvHeads * 16 * 128, gate + int64_t(r0) * gate_rs, gate_rs, gate_hs, pb.slots, pb.n_full, pb.tail_slot, pb.tail_cells, pb.stride,
-                                pm, pl, s.o, att + int64_t(r0) * kHeads * kDim, S, cpt, g_attx_dbg, win ? win->w0 : 0, win ? win->wn : INT32_MAX, flags}));
+      auto launch = [&](auto vtag) {
+        constexpr int V = decltype(vtag)::value;
+        note(q.parallel_for(sycl::range<1>(size_t(rb) * 8 * S),
+                            AttnX<V>{kv, qb + int64_t(r0) * kKvHeads * 16 * 128, gate + int64_t(r0) * gate_rs, gate_rs, gate_hs, pb.slots, pb.n_full, pb.tail_slot, pb.tail_cells,
+                                     pb.stride, pm, pl, s.o, att + int64_t(r0) * kHeads * kDim, S, cpt, g_attx_dbg, win ? win->w0 : 0, win ? win->wn : INT32_MAX, flags}));
+      };
+      switch (g_attx_var) {  // (bench: code variants; 0 is the one that stays)
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        default: launch(std::integral_constant<int, 0>{});
+      }
       if (S > 1) note(merge_x(q, gate + int64_t(r0) * gate_rs, gate_rs, gate_hs, s.m, s.l, s.o, rb, S, att + int64_t(r0) * kHeads * kDim));
     } else {
       note(attend_kernel(q, kv, qv + int64_t(r0) * kHeads * kDim, pb, rb, s.m, s.l, s.o));
