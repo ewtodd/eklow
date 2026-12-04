@@ -216,7 +216,17 @@ bool select_test(sycl::queue& q) {
     g_event_log = nullptr;
     double us = 0;
     for (auto& e : ev) us += double(e.get_profiling_info<sycl::info::event_profiling::command_end>() - e.get_profiling_info<sycl::info::event_profiling::command_start>()) / 1000.0;
-    std::printf("  n %6d: %zu wrong, %zu duplicate, %zu above the k-th score missed; %.1f us a call\n", n, bad, dup, missed, us / 20);
+    double us1 = 0;
+    {  // the same through the single work-group select
+      std::vector<sycl::event> ev1;
+      g_event_log = &ev1;
+      g_select_single = true;
+      for (int i = 0; i < 20; ++i) select(q, d_sc, stride, pos0, 1, d_sel, d_n);
+      q.wait();
+      g_select_single = false, g_event_log = nullptr;
+      for (auto& e : ev1) us1 += double(e.get_profiling_info<sycl::info::event_profiling::command_end>() - e.get_profiling_info<sycl::info::event_profiling::command_start>()) / 1000.0;
+    }
+    std::printf("  n %6d: %zu wrong, %zu duplicate, %zu above the k-th score missed; %.1f us a call (a single work-group: %.1f)\n", n, bad, dup, missed, us / 20, us1 / 20);
     ok &= bad == 0 && dup == 0 && missed == 0;
     sycl::free(d_sc, q); sycl::free(d_sel, q); sycl::free(d_n, q);
   }
@@ -830,6 +840,7 @@ int main(int argc, char** argv) {
     const std::string a = argv[i];
     if (a == "--no-real") real = false;
     else if (a == "--bench-only") bench_only = true;
+    else if (a == "--scalar-scores") g_score_scalar = true;
     else if (a == "--bench-attend" && i + 1 < argc) { bench_attend_depth = std::atoll(argv[++i]); }
     else if (a == "--depth" && i + 1 < argc) depths.push_back(std::atoll(argv[++i]));
   }

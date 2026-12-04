@@ -190,6 +190,8 @@ void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gat
 
 // A measuring hook as hc's.
 extern std::vector<sycl::event>* g_event_log;
+extern bool g_select_single, g_score_scalar;  // bench only: the single-work-group select, the vector-unit scores
+extern long g_launches;  // kernels the qsa functions have submitted (host-time accounting)
 extern int g_attx_dbg, g_attx_var, g_attx_splits;  // bench only: ablations, code variants and a fixed split count of the matrix-unit attend
 
 }  // namespace eklow::qsa
