@@ -5324,7 +5324,11 @@ replaced by Q0's rows (their cost is not in these numbers)**: decode 31.4 ms a t
 (with a host wait at each, 36 ms): DeltaNet 8.3, hot experts 8.5, shared expert 5.0, hyper-connection mixes 4.9, cold experts 4.1, router 1.5.
 Unoptimised so far: the shared expert, the grouping and the DeltaNet's input matmuls at one token, the hyper-connections' fused `pre` combine.
 
-**Open.** (1) QSA: the attention layers, hence the full free-running check, speed with attention, and K/V in host memory. (2) Cold sets copied to the
+**Open.** (1) QSA: `kernels/qsa.*` (qwen4/kernels a8ba4cb) is cherry-picked and builds, but not wired: its `prep` norms and rotates q and k itself from the raw projections
+(`[q | gate]` a head, k, v as separate arrays), where the engine's `Extras::attention` is handed the heads `attn_heads` made; the wiring is the
+host pool a layer, a cache a (layer, slot), the indexer's BF16 projections as F16 matrices, the prefill stage and the page tables, with the hook
+`Extras::attention` (or its signature changed to take `qkv_` and skip `attn_heads`). Until then the attention layers' blocks, hence the full
+free-running check, speed with attention, and K/V in host memory, are open. (2) Cold sets copied to the
 card for prefill (layer-major steps, the copy engine) as the Inkling engine does: here the CPU runs every cold pair at any step size. (3) Two slots with
 the pooled K/V, snapshots/rewind, verify blocks (the DeltaNet kernels have them), the MTP layer, images. (4) The routing profile is Q0's 971 rows:
 the owner's traffic should make the real one.
