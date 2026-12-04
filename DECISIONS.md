@@ -5250,3 +5250,23 @@ At high Qwen 4 ties Inkling with 60% fewer tokens; xhigh thinks more and does wo
 Read by hand, its failures are real and differ from Inkling's: a 7pm-Eastern reminder set at 7pm Central, a workout
 logged anywhere but the shared workout log, a PDF not handed to a worker, a worker polled after it had reported. It does
 not reach the owner's bar (Qwen3.8-27B's quality). No request failed in either run.
+
+## 2026-12-03 — Qwen 4 35B-A3B replaces Inkling 2 Mini: the plan and the owner's choices
+
+**Decision (owner, 2026-12-03).** "for sure i want the speedup": eklow ports Qwen 4 35B-A3B (Qwen/Qwen4-35B-A3B
+`c06f0c19`, llama.cpp `qwen4exp`) for fiona, and Inkling leaves once it is deployed. The owner's choices:
+- **Context**: two slots sharing one pool of 300k positions, the K/V in host memory with a cache of picked blocks on the
+  card (the entry above on sparse attention), int8 K/V with a scale per 64, nothing under 8 bits (2026-11-06).
+- **Weights**: unsloth's `Qwen4-35B-A3B-UD-Q4_K_M` (`742bc191`) as it is, the file the replay scored. Experts: gate/up Q4_K
+  (24 layers), IQ4_XS (8), Q5_K (9 with the MTP layer); down Q5_K (33), Q6_K (8). Dense Q8_0, the indexer's and the n-gram
+  embedding's projections BF16, the first and MTP layers' attention Q5_K, `token_embd` Q5_K. The n-gram table
+  (`per_layer_token_embd`, 20B weights) IQ4_NL, 11.5 GB, its own shard, read from NVMe through the page cache.
+- **Vision before speed**, as for Inkling.
+
+**Milestones**, each checked against the one before: Q0 llama.cpp's ground truth (59b71652, the 4090); Q1 the host
+reference (the `qwen/flash-next` branch's `qwen4exp` forward, brought to Qwen 4) and the text layer (the Qwen tokenizer,
+template and parser from 9548266^, Qwen 4's template with its efforts xhigh/high/low/off); Q2 the forward on the A770M
+(the Qwen3.6 engine from 9548266^, hyper-connections, the n-gram rows, QSA over host K/V); Q3 placement, cold experts, the
+slots and pool; Q4 the server, whose replay must reproduce the 4090's 109/126; Q5 vision; Q6 speed (the MTP head against
+RadixArk's DFlash 2 draft); then Nix and /etc/nixos (maitred's efforts mapped to Qwen 4's four), the owner deploys,
+Inkling's code leaves.
