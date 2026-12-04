@@ -550,6 +550,10 @@ struct Fused {
     esimd::simd<float, 16> eg_all, beta_all;
     gate_beta(a + tok0 * lda + h, b + tok0 * ldb + h, lda, ldb, ssm_a[h], dt[h], n, eg_all, beta_all);
 
+    // The state's loads go out first: its latency overlaps the convolutions (the head's state is its own).
+    esimd::simd<float, 128> S[C];
+    K::load_state(sp, S);
+
     // 1. A unit of each token: its three parts' conv outputs into shared memory.
     if (tid < 3 * n) {
       const int32_t j = tid / 3, part = tid % 3, hg = part == 0 ? kh : part == 1 ? kKeyHeads + kh : 2 * kKeyHeads + h;
@@ -585,8 +589,6 @@ struct Fused {
 
     // 2. The scan: the accepted pending tokens replayed, then the new ones, one loop and one token function.
     {
-      esimd::simd<float, 128> S[C];
-      K::load_state(sp, S);
       esimd::simd<float, C> ov = 0;
       const int32_t total = st.accept + n, store_at = st.accept + st.commit;
       for (int32_t i = 0; i < total; ++i) {
