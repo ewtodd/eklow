@@ -373,7 +373,7 @@ target_link_libraries(eklow-moe-qwen4-test PRIVATE eklow_qwen4 eklow_model eklow
 eklow_sycl(eklow-moe-qwen4-test)
 
 # Qwen 4 35B-A3B's serving engine (Q2, DECISIONS 2026-12-03) and its driver over Q0's prompts.
-add_library(eklow_qwen4_engine STATIC src/engine/engine_qwen4.cpp src/engine/extras_qwen4.cpp src/engine/qsa_extras.cpp)
+add_library(eklow_qwen4_engine STATIC src/engine/engine_qwen4.cpp src/engine/extras_qwen4.cpp src/engine/qsa_extras.cpp src/engine/mtp_qwen4.cpp)
 target_link_libraries(eklow_qwen4_engine PUBLIC eklow_qwen4 eklow_model eklow_cpu)
 eklow_sycl(eklow_qwen4_engine)
 add_executable(eklow-engine-run-qwen4 tools/engine_run_qwen4/main.cpp)
@@ -390,3 +390,8 @@ eklow_sycl(eklow-engine-run-qwen4-image)
 # The 4090's decode picks through an LRU cache of QSA's pages: misses a step.
 add_executable(eklow-qsa-replay tools/qsa_replay/main.cpp)
 target_link_libraries(eklow-qsa-replay PRIVATE eklow_host)
+
+# Qwen 4's MTP draft in the engine (DECISIONS 2026-12-04): the checks, the acceptance and the verify cost by rows.
+add_executable(eklow-engine-mtp-qwen4 tools/engine_mtp_qwen4/main.cpp)
+target_link_libraries(eklow-engine-mtp-qwen4 PRIVATE eklow_qwen4_engine)
+eklow_sycl(eklow-engine-mtp-qwen4)

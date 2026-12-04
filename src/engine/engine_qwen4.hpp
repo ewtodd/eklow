@@ -58,6 +58,7 @@ struct Config {
   uint64_t card_reserve_bytes = 0;                 // and what is loaded after the engine (the Extras' K/V cache, side models)
   int cpu_threads = 8;                             // the cold experts' pool, the calling thread included
   int max_pending = 16;                            // DeltaNet tokens a slot may leave pending (verify blocks)
+  bool mtp = false;                                // the MTP block (blk.<n_layer>, llama.cpp's nextn layer) as a draft: needs Extras built with it (DECISIONS 2026-12-04)
 };
 
 // Thrown by step() before it changes anything, and by restore(), when the K/V pool (or a slot's context) cannot hold the rows: the request
@@ -143,6 +144,12 @@ class Extras {
   // Positions >= `pos` of the slot are forgotten (a verify's rejected rows, after Engine::accept): K/V, indexer, n-gram state. Only the
   // rows of the slot's last verify block (and a few before it) may be dropped this way; anything earlier is a restore().
   virtual void truncate(int slot, int64_t pos) { (void)slot, (void)pos; }
+  // ---- the MTP layer (DECISIONS 2026-12-04, qwen4/mtp): layer index n_layer, its own K/V in the same pool's pages and its own hyper-connection head.
+  // The MTP block's output mix: cur [n][n_embd] from the streams of n rows (llama.cpp's nextn.hc_head_*).
+  virtual void hc_head_mtp(sycl::queue& q, const float* x, int64_t n, float* cur) { (void)q, (void)x, (void)n, (void)cur; throw std::runtime_error("qwen4 extras: no MTP head"); }
+  // Cells >= `cells` of the MTP layer (layer `layer`) of the slot are forgotten (its draft chain's provisional rows): K/V of later cells are simply
+  // overwritten, the indexer's ring and the decode cache go back to the state at `cells`.
+  virtual void truncate_layer(int layer, int slot, int64_t cells) { (void)layer, (void)slot, (void)cells; }
 };
 
 // The Extras of an engine whose kernels are not wired: every call throws, naming the missing piece.
@@ -197,6 +204,38 @@ class Engine {
   // Called after every layer's last combine with the step's streams on the card [rows][hc][n_embd] and the step's rows: the draft's taps.
   using LayerTap = std::function<void(int layer, const float* streams, const Rows& rows)>;
   void set_layer_tap(LayerTap t) { tap_ = std::move(t); }
+
+  // ---- the MTP draft (Config::mtp; src/engine/mtp_qwen4.cpp, DECISIONS 2026-12-04). llama.cpp's nextn block: for the pair (h_j, x_{j+1}) of the
+  // target's final residual after row j (all 4 streams) and the token after it, one full layer (QSA with its own K/V cell j, MoE) over
+  // eh_proj([enorm(e); hnorm_s(h_s)]) gives the next h (the block's own output streams) and, through its hc head and the target's head,
+  // the logits of x_{j+2}. A drafted token is fed back as the next pair's token with the block's own h. Every step on a slot must be
+  // followed by a feed before the slot's next step, or the slot's draft is off (mtp_active() false) until release/restore.
+  struct MtpFeed {
+    int slot;
+    int64_t n;      // the first n rows of the slot's chunk in the last step() are fed (a prefill chunk's rows; a verify block's accepted rows)
+    int32_t next;   // the token after the n-th row (the sampled one); -1 when not known yet (a non-final prefill chunk: the last pair waits)
+    int k = 0;      // drafted tokens wanted after it (0: feed only)
+  };
+  struct MtpDraft {
+    std::vector<int32_t> tokens;  // d_1..d_k as picked
+    std::vector<int32_t> cand;    // [k][16]: each step's top 16 by logit
+    std::vector<float> logit;     // [k][16]
+  };
+  // step -> index into the 16 candidates (argmax for greedy; a sample for temperature > 0). Called once per step and slot.
+  using MtpPick = std::function<int(int slot, int step, const int32_t* cand, const float* logit)>;
+  // Feeds the rows of the last step() and drafts. Rows are read from that step's final residuals, so no other step may come between. Returns
+  // one MtpDraft per feed (empty for k == 0 or an inactive slot). Rolls the previous round's provisional pairs back first.
+  std::vector<MtpDraft> mtp_draft(const std::vector<MtpFeed>& feeds, const MtpPick& pick);
+  bool mtp_active(int slot) const { return c_.mtp && mtp_ok_[size_t(slot)]; }
+  int64_t mtp_cells(int slot) const { return mtp_len_[size_t(slot)]; }
+  // Tests: the logits [pair][vocab] and output streams [pair][hc][E] of every pair the feeds run (appended; null: off).
+  void set_mtp_dump(std::vector<float>* logits, std::vector<float>* h) { mtp_dump_logits_ = logits, mtp_dump_h_ = h; }
+  // Tests: the last step's final residuals of its first `rows` rows, [row][hc][E] (what the draft reads).
+  std::vector<float> final_streams(int64_t rows) {
+    std::vector<float> v(size_t(rows * cfg_.hc_dim()));
+    q_.memcpy(v.data(), x_, v.size() * 4).wait();
+    return v;
+  }
 
   const model::Qwen4Config& model() const { return cfg_; }
   const Config& config() const { return c_; }
@@ -255,6 +294,24 @@ class Engine {
   std::map<SnapshotId, std::unique_ptr<Snap>> snaps_;
   SnapshotId next_snap_ = 1;
   LayerTap tap_;
+
+  // the MTP block: weights, per slot the cells fed (mtp_len_: the pairs of positions < mtp_len_ are in), whether it is consistent, the carried
+  // last row (the pair that waits for its token), whether a draft chain left provisional cells, and whether the slot's last step awaits its feed
+  xmx::Weight mtp_eh_;
+  const float *mtp_enorm_ = nullptr, *mtp_hnorm_ = nullptr;
+  std::vector<int64_t> mtp_len_;
+  std::vector<uint8_t> mtp_ok_, mtp_has_carry_, mtp_chain_, mtp_fresh_;
+  std::vector<float*> mtp_carry_;
+  float *mx_ = nullptr, *mh_ = nullptr, *min_ = nullptr;
+  std::vector<float*> mtp_chain_h_, mtp_carry_next_;  // per slot: the chain's h, the next carry (swapped in after a feed)
+  int32_t *tk_ids_ = nullptr, *tk_sids_ = nullptr;
+  float *tk_vals_ = nullptr, *tk_svals_ = nullptr;
+  std::vector<float> *mtp_dump_logits_ = nullptr, *mtp_dump_h_ = nullptr;
+  std::vector<std::pair<std::vector<int32_t>, std::vector<float>>> mtp_top16(const float* x, const std::vector<int64_t>& row_idx);
+  std::vector<int32_t> last_tokens_;       // the last step's rows
+  std::vector<Rows::Span> last_spans_;
+  // One pass of the MTP block over `n` pairs: tokens, cells, slots (host), h rows in mh_ [n][hc][E]; leaves the block's streams in mx_.
+  void mtp_pass(const std::vector<int32_t>& tok, const std::vector<int64_t>& cell, const std::vector<int32_t>& slot, const std::vector<Rows::Span>& runs);
   // Applies a slot's accepted pending rows to its DeltaNet state now (a step of no new tokens).
   void flush_accepted(int slot);
 

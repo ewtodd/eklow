@@ -1,5 +1,7 @@
 #include "engine/extras_qwen4.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
@@ -11,12 +13,72 @@ const gguf::Tensor& need(const model::Qwen4Model& m, const std::string& n) {
   if (!t) throw std::runtime_error(m.gguf().path() + ": missing tensor " + n);
   return *t;
 }
+
+// Float to half, round to nearest even (Q8_0's block scales).
+uint16_t f2h(float f) {
+  uint32_t b;
+  std::memcpy(&b, &f, 4);
+  const uint32_t sign = (b >> 16) & 0x8000u;
+  const int32_t e = int32_t((b >> 23) & 0xff) - 127 + 15;
+  const uint32_t mant = b & 0x7fffffu;
+  if (e <= 0) {
+    if (e < -10) return uint16_t(sign);
+    const uint32_t m2 = mant | 0x800000u, sh = uint32_t(14 - e);
+    uint32_t h = m2 >> sh;
+    const uint32_t rem = m2 & ((1u << sh) - 1), half = 1u << (sh - 1);
+    if (rem > half || (rem == half && (h & 1))) ++h;
+    return uint16_t(sign | h);
+  }
+  if (e >= 31) return uint16_t(sign | 0x7c00u);
+  uint32_t h = (uint32_t(e) << 10) | (mant >> 13);
+  const uint32_t rem = mant & 0x1fffu;
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1))) ++h;
+  return uint16_t(sign | h);
+}
+
+// A quantized tensor as Q8_0 bytes (hc::make_mixer takes Q8_0): the MTP block's mixer weights are Q5_K in the file. Dequantized, then each
+// block of 32 takes the scale max|x| / 127 (a 5-bit grid at 8 bits: the added error is a fourth of the grid's).
+std::vector<uint8_t> as_q8_0(const gguf::Tensor& t) {
+  const int64_t k = int64_t(t.ne[0]), rows = int64_t(t.ne[1]);
+  if (k % 32) throw std::runtime_error(t.name + ": rows not a multiple of 32");
+  const uint64_t rb = model::row_bytes(t.type, k);
+  std::vector<uint8_t> out(size_t(rows * (k / 32) * 34));
+  std::vector<float> row(size_t(k));
+  size_t o = 0;
+  for (int64_t r = 0; r < rows; ++r) {
+    model::dequantize_row(t.type, t.data + uint64_t(r) * rb, k, row.data());
+    for (int64_t b = 0; b < k / 32; ++b) {
+      float amax = 0;
+      for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(row[size_t(b * 32 + i)]));
+      const float d = amax / 127.0f, id = d != 0 ? 1.0f / d : 0.0f;
+      const uint16_t h = f2h(d);
+      std::memcpy(&out[o], &h, 2);
+      for (int i = 0; i < 32; ++i) out[o + 2 + size_t(i)] = uint8_t(int8_t(std::nearbyint(row[size_t(b * 32 + i)] * id)));
+      o += 34;
+    }
+  }
+  return out;
+}
 }  // namespace
 
 KernelExtras::KernelExtras(sycl::queue& q, const model::Qwen4Model& m, int n_slots, int64_t max_rows, const std::string& table_shard,
-                           int ple_threads, std::unique_ptr<Extras> qsa)
+                           int ple_threads, std::unique_ptr<Extras> qsa, bool with_mtp)
     : q_(q), m_(m), qsa_(std::move(qsa)) {
   const model::Qwen4Config& c = m.config();
+  if (with_mtp) {
+    // the MTP block (layer n_layer): its mixers and its head's mix are Q5_K in the file
+    const std::string b = "blk." + std::to_string(c.n_layer) + ".";
+    auto q8 = [&](const std::string& n) -> const uint8_t* {
+      q8_keep_.push_back(as_q8_0(need(m, n)));
+      return q8_keep_.back().data();
+    };
+    auto f32 = [&](const std::string& n) { return reinterpret_cast<const float*>(need(m, n).data); };
+    mtp_attn_ = hc::make_mixer(q, q8(b + "hc_attn_down_inject.weight"), q8(b + "hc_attn_up.weight"), f32(b + "hc_attn_norm.weight"), false);
+    mtp_ffn_ = hc::make_mixer(q, q8(b + "hc_ffn_down_inject.weight"), q8(b + "hc_ffn_up.weight"), f32(b + "hc_ffn_norm.weight"), false);
+    mtp_head_ = hc::make_mixer(q, q8(b + "nextn.hc_head_down.weight"), q8(b + "nextn.hc_head_up.weight"), f32(b + "nextn.hc_head_norm.weight"), true);
+    mtp_ = true;
+    n_trunk_ = c.n_layer;
+  }
   for (int l = 0; l < c.n_layer; ++l) {
     const std::string b = "blk." + std::to_string(l) + ".";
     attn_.push_back(hc::make_mixer(q, need(m, b + "hc_attn_down_inject.weight").data, need(m, b + "hc_attn_up.weight").data,
@@ -65,6 +127,7 @@ KernelExtras::~KernelExtras() {
   for (auto& x : attn_) hc::free_mixer(q_, x);
   for (auto& x : ffn_) hc::free_mixer(q_, x);
   hc::free_mixer(q_, head_);
+  if (mtp_) hc::free_mixer(q_, mtp_attn_), hc::free_mixer(q_, mtp_ffn_), hc::free_mixer(q_, mtp_head_);
   hc::free_scratch(q_, hcs_);
   if (ple_layer_ >= 0) {
     ple::free_weights(q_, pw_);
@@ -117,7 +180,8 @@ void KernelExtras::ple(sycl::queue& q, int layer, const Rows& rows, float* x) {
 }
 
 void KernelExtras::hc_mix(sycl::queue& q, int layer, bool ffn, const float* x, int64_t n, float* cur, float* inject) {
-  hc::mix(q, (ffn ? ffn_ : attn_)[size_t(layer)], x, nullptr, n, hcs_, cur, inject);
+  if (mtp_ && layer == n_trunk_) hc::mix(q, ffn ? mtp_ffn_ : mtp_attn_, x, nullptr, n, hcs_, cur, inject);
+  else hc::mix(q, (ffn ? ffn_ : attn_)[size_t(layer)], x, nullptr, n, hcs_, cur, inject);
 }
 
 void KernelExtras::hc_combine(sycl::queue& q, const float* block, const float* inject, int64_t n, float* x) {
@@ -197,6 +261,19 @@ void KernelExtras::truncate(int slot, int64_t pos) {
     }
   }
   if (qsa_) qsa_->truncate(slot, pos);
+}
+
+}  // namespace eklow::engine::qwen4
+
+namespace eklow::engine::qwen4 {
+
+void KernelExtras::hc_head_mtp(sycl::queue& q, const float* x, int64_t n, float* cur) {
+  if (!mtp_) throw std::runtime_error("qwen4 extras: no MTP block loaded");
+  hc::mix(q, mtp_head_, x, nullptr, n, hcs_, cur, nullptr);
+}
+
+void KernelExtras::truncate_layer(int layer, int slot, int64_t cells) {
+  if (qsa_) qsa_->truncate_layer(layer, slot, cells);
 }
 
 }  // namespace eklow::engine::qwen4
