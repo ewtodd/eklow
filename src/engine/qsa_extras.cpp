@@ -165,7 +165,7 @@ class Qsa final : public Extras {
   }
   ~Qsa() override {
     for (const auto& [k, v] : hs_map_) std::fprintf(stderr, "qsa host section: %-14s %.1f us total\n", k.c_str(), v);
-    for (const auto& [k, v] : prof_map_) std::fprintf(stderr, "qsa prof: %-8s %.3f s\n", k.c_str(), v);
+    for (const auto& [k, v] : prof_map_) std::fprintf(stderr, "qsa prof: %-8s %.3f s in %ld calls, the longest %.3f s\n", k.c_str(), v, prof_n_[k], prof_max_[k]);
     if (host_time_)
       for (int n = 0; n < 10; ++n)
         if (host_stats_[n].calls) std::fprintf(stderr, "qsa host time: %s%d rows: %.1f us a layer call, %.1f kernels, %ld calls\n", n == 9 ? ">" : "", n == 9 ? 8 : n, host_stats_[n].us / host_stats_[n].calls, double(host_stats_[n].kernels) / host_stats_[n].calls, host_stats_[n].calls);
@@ -531,7 +531,11 @@ class Qsa final : public Extras {
     if (!prof_) return;
     q.wait();
     const auto t = std::chrono::steady_clock::now();
-    prof_map_[n] += std::chrono::duration<double>(t - prof_t_).count();
+    const double d = std::chrono::duration<double>(t - prof_t_).count();
+    prof_map_[n] += d;
+    auto& mx = prof_max_[n];
+    mx = std::max(mx, d);
+    ++prof_n_[n];
     prof_t_ = t;
   }
   void stage_hook(sycl::queue& q, int layer, int slot, int64_t pos0, int n, const float* qo, const float* att) {
@@ -614,7 +618,8 @@ class Qsa final : public Extras {
   sycl::half* qb_;
   bool prof_ = std::getenv("EKLOW_QSA_PROF") != nullptr;
   std::chrono::steady_clock::time_point prof_t_ = std::chrono::steady_clock::now();
-  std::map<std::string, double> prof_map_;
+  std::map<std::string, double> prof_map_, prof_max_;
+  std::map<std::string, long> prof_n_;
   std::chrono::steady_clock::time_point hs_t_ = std::chrono::steady_clock::now();
   std::map<std::string, double> hs_map_;
   bool host_time_ = std::getenv("EKLOW_QSA_HOSTTIME") != nullptr;
