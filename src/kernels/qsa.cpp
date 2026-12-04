@@ -17,6 +17,7 @@ namespace eklow::qsa {
 std::vector<sycl::event>* g_event_log = nullptr;
 int g_attx_dbg = 0, g_attx_var = 0, g_attx_splits = 0;
 long g_launches = 0;
+bool g_select_single = false;
 
 namespace {
 
@@ -433,6 +434,85 @@ sycl::event select_kernel(sycl::queue& q, const float* scores, int64_t stride, i
           grp, lid, sm, [&](int j) { return uint32_t(ckey[j]); }, int(c), k, [&](int j, int i) { out[j] = int32_t(cid[i]); });
     });
   });
+}
+
+// ---- select over several work-groups (a few long rows: decode and verify rows at depth) -------------------------------------------------
+// Pass A, a work-group a (row, slice of 4,096 scores): the 1,024 evenly spread scores give the threshold at about 1,280 expected picks (as
+// select_kernel does), the slice's scores that reach it are appended to a candidate list of the row (global atomics). Pass B, a work-group a
+// row: a radix select over the candidates (or, when they are too few or too many, over the whole row), then the counter goes back to zero.
+constexpr int kSlice = 4096, kCapG = 4096, kNsG = 1024, kMaxSelRows = 4;
+struct SelScratch {
+  uint32_t* cnt = nullptr;   // [kMaxSelRows]
+  uint32_t* ckey = nullptr;  // [kMaxSelRows][kCapG]
+  uint32_t* cid = nullptr;
+};
+SelScratch& sel_scratch(sycl::queue& q) {
+  static SelScratch s;
+  if (!s.cnt) {
+    s.cnt = dev_alloc<uint32_t>(q, kMaxSelRows);
+    s.ckey = dev_alloc<uint32_t>(q, size_t(kMaxSelRows) * kCapG);
+    s.cid = dev_alloc<uint32_t>(q, size_t(kMaxSelRows) * kCapG);
+    q.memset(s.cnt, 0, kMaxSelRows * 4).wait();
+  }
+  return s;
+}
+
+void select_multi(sycl::queue& q, const float* scores, int64_t stride, int64_t pos0, int R, int32_t* sel, int32_t* n_sel) {
+  SelScratch s = sel_scratch(q);
+  const int64_t n_max = (pos0 + R) / kBlock;
+  const int G = int((n_max + kSlice - 1) / kSlice);
+  constexpr int kWg = 512;
+  note(q.submit([&](sycl::handler& h) {
+    sycl::local_accessor<uint32_t, 1> sm(sycl::range<1>(264), h);
+    sycl::local_accessor<uint32_t, 1> samp(sycl::range<1>(kNsG), h);
+    h.parallel_for(sycl::nd_range<1>(size_t(R) * G * kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+      const auto grp = it.get_group();
+      const int lid = int(it.get_local_id(0));
+      using aref = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space>;
+      const int r = int(it.get_group(0)) / G, g = int(it.get_group(0)) % G;
+      const int n = int((pos0 + r + 1) / kBlock);
+      const float* row = scores + int64_t(r) * stride;
+      for (int j = lid; j < kNsG; j += kWg) samp[j] = sycl::bit_cast<uint32_t>(row[(int64_t(j) * n) / kNsG]);
+      sycl::group_barrier(grp);
+      const int r0 = std::max(2, int((1280LL * kNsG) / n));
+      radix_topk<kWg>(
+          grp, lid, sm, [&](int j) { return uint32_t(samp[j]); }, kNsG, r0, [&](int, int) {});
+      sycl::group_barrier(grp);
+      const uint32_t t0 = sm[256];
+      const int lo = g * kSlice, hi = std::min(n, lo + kSlice);
+      for (int i = lo + lid; i < hi; i += kWg) {
+        const uint32_t kk = sycl::bit_cast<uint32_t>(row[i]);
+        if (kk >= t0) {
+          const uint32_t j = aref(s.cnt[r]).fetch_add(1u);
+          if (j < kCapG) s.ckey[r * kCapG + j] = kk, s.cid[r * kCapG + j] = uint32_t(i);
+        }
+      }
+    });
+  }));
+  note(q.submit([&](sycl::handler& h) {
+    sycl::local_accessor<uint32_t, 1> sm(sycl::range<1>(264), h);
+    h.parallel_for(sycl::nd_range<1>(size_t(R) * kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+      const auto grp = it.get_group();
+      const int lid = int(it.get_local_id(0));
+      const int r = int(it.get_group(0));
+      const int n = int((pos0 + r + 1) / kBlock), k = std::min(n, kTop);
+      const float* row = scores + int64_t(r) * stride;
+      int32_t* out = sel + int64_t(r) * kTop;
+      if (lid == 0) n_sel[r] = k;
+      const uint32_t c = s.cnt[r];
+      sycl::group_barrier(grp);
+      if (lid == 0) s.cnt[r] = 0;
+      if (c >= uint32_t(k) && c <= uint32_t(kCapG)) {
+        const uint32_t* ck = s.ckey + r * kCapG;
+        const uint32_t* ci = s.cid + r * kCapG;
+        radix_topk<kWg>(
+            grp, lid, sm, [&](int j) { return ck[j]; }, int(c), k, [&](int j, int i) { out[j] = int32_t(ci[i]); });
+      } else {
+        radix_topk<kWg>(
+            grp, lid, sm, [&](int i) { return sycl::bit_cast<uint32_t>(row[i]); }, n, k, [&](int j, int i) { out[j] = i; });
+      }
+    });
+  }));
 }
 
 // ---- resolve: the cache lookup, victims, bookkeeping ------------------------------------------------------------------------------
@@ -857,7 +937,9 @@ void idx_scores(sycl::queue& q, const Weights& w, const Rope& rope, const float*
 }
 
 void select(sycl::queue& q, const float* scores, int64_t stride, int64_t pos0, int R, int32_t* sel, int32_t* n_sel) {
-  note(select_kernel(q, scores, stride, pos0, R, sel, n_sel));
+  // a few rows far past the sample size: the several-work-group pass (its candidates may be fewer than 512 if every slice scored low: it then falls back to the whole row)
+  if (R <= kMaxSelRows && pos0 / kBlock > 8192 && !g_select_single) select_multi(q, scores, stride, pos0, R, sel, n_sel);
+  else note(select_kernel(q, scores, stride, pos0, R, sel, n_sel));
 }
 
 void resolve(sycl::queue& q, Cache& cache, const int32_t* sel, const int32_t* n_sel, int64_t pos, int32_t step, int32_t* slots,
