@@ -33,6 +33,22 @@ constexpr Added kAdded[] = {
     {248068, "<think>", false},             {248069, "</think>", false},
 };
 
+// Qwen 4's tokenizer.json holds 33 added tokens (the same ids; <tool_call>, </tool_call>, <tool_response>, </tool_response>,
+// <think>, </think> and the audio ones are special there, the fim, repo and file tokens are not).
+constexpr Added kAdded4[] = {
+    {248044, "<|endoftext|>", true},        {248045, "<|im_start|>", true},        {248046, "<|im_end|>", true},
+    {248047, "<|object_ref_start|>", true}, {248048, "<|object_ref_end|>", true},  {248049, "<|box_start|>", true},
+    {248050, "<|box_end|>", true},          {248051, "<|quad_start|>", true},      {248052, "<|quad_end|>", true},
+    {248053, "<|vision_start|>", true},     {248054, "<|vision_end|>", true},      {248055, "<|vision_pad|>", true},
+    {248056, "<|image_pad|>", true},        {248057, "<|video_pad|>", true},       {248058, "<tool_call>", true},
+    {248059, "</tool_call>", true},         {248060, "<|fim_prefix|>", false},     {248061, "<|fim_middle|>", false},
+    {248062, "<|fim_suffix|>", false},      {248063, "<|fim_pad|>", false},        {248064, "<|repo_name|>", false},
+    {248065, "<|file_sep|>", false},        {248066, "<tool_response>", true},     {248067, "</tool_response>", true},
+    {248068, "<think>", true},              {248069, "</think>", true},            {248070, "<|audio_start|>", true},
+    {248071, "<|audio_end|>", true},        {248072, "<tts_pad>", true},           {248073, "<tts_text_bos>", true},
+    {248074, "<tts_text_eod>", true},       {248075, "<tts_text_bos_single>", true}, {248076, "<|audio_pad|>", true},
+};
+
 // GPT-2's bytes_to_unicode: printable bytes stand for themselves, the rest for U+0100 and up in order.
 std::array<uint32_t, 256> byte_to_char() {
   std::array<uint32_t, 256> m{};
@@ -146,13 +162,21 @@ size_t next_piece(const char* s, size_t n, size_t i, uint8_t lm = kLettersMarks)
 QwenTokenizer QwenTokenizer::from_gguf(const gguf::File& f) {
   const auto* m = f.find("tokenizer.ggml.model");
   const auto* pre = f.find("tokenizer.ggml.pre");
-  if (!m || m->as_string() != "gpt2" || !pre || (pre->as_string() != "qwen35" && pre->as_string() != "qwen2"))
-    throw std::runtime_error(f.path() + ": not a Qwen tokenizer (gpt2 model with the qwen35 or qwen2 pre-tokenizer)");
+  if (!m || m->as_string() != "gpt2" || !pre ||
+      (pre->as_string() != "qwen35" && pre->as_string() != "qwen2" && pre->as_string() != "qwen4"))
+    throw std::runtime_error(f.path() + ": not a Qwen tokenizer (gpt2 model with the qwen35, qwen4 or qwen2 pre-tokenizer)");
   QwenTokenizer t;
-  t.lm_ = pre->as_string() == "qwen35" ? kLettersMarks : unicode::kLetter;
+  const bool q4 = pre->as_string() == "qwen4";
+  t.lm_ = pre->as_string() == "qwen2" ? unicode::kLetter : kLettersMarks;
+  // Qwen 4's tokenizer.json has the Qwen3.6 pre-tokenizer but no normalizer, and a word that is a token is used as it is
+  // (ignore_merges, which llama.cpp sets for pre "qwen4").
+  t.nfc_ = !q4;
+  t.ignore_merges_ = q4;
+  const Added* added = q4 ? kAdded4 : kAdded;
+  const size_t n_added = q4 ? std::size(kAdded4) : std::size(kAdded);
   // Qwen3's tokenizer.json normalizes to NFC as Qwen3.6's does; converters before the key existed did not write it.
   const auto* nfc = f.find("tokenizer.ggml.normalizer.nfc");
-  if (t.lm_ == kLettersMarks && (!nfc || !std::get<bool>(nfc->v)))
+  if (t.lm_ == kLettersMarks && !q4 && (!nfc || !std::get<bool>(nfc->v)))
     throw std::runtime_error(f.path() + ": the tokenizer does not say it normalizes to NFC");
   const auto& toks = f.at("tokenizer.ggml.tokens").as_array();
   const auto& types = f.at("tokenizer.ggml.token_type").as_array();
@@ -171,7 +195,7 @@ QwenTokenizer QwenTokenizer::from_gguf(const gguf::File& f) {
   // The added tokens follow the base vocabulary: the first, <|endoftext|>, is where it ends.
   int32_t base = -1;
   for (size_t i = 0; i < n && base < 0; ++i)
-    if (toks[i].as_string() == kAdded[0].text) base = int32_t(i);
+    if (toks[i].as_string() == added[0].text) base = int32_t(i);
   if (base < 0) throw std::runtime_error(f.path() + ": no <|endoftext|>");
   for (size_t i = 0; i < n; ++i) {
     const std::string& p = toks[i].as_string();
@@ -194,12 +218,14 @@ QwenTokenizer QwenTokenizer::from_gguf(const gguf::File& f) {
       raw += char(it->second);
     }
     t.known_[i] = 1;
+    if (q4) t.words_.emplace(raw, int32_t(i));
     if (raw.size() == 1) t.byte_ids_[uint8_t(raw[0])] = int32_t(i);
   }
   for (int32_t b : t.byte_ids_)
     if (b < 0) throw std::runtime_error(f.path() + ": the 256 single-byte tokens are not all present");
-  for (const Added& a : kAdded) {
-    const int32_t id = base + (a.id - kAdded[0].id);
+  for (size_t ai = 0; ai < n_added; ++ai) {
+    const Added& a = added[ai];
+    const int32_t id = base + (a.id - added[0].id);
     if (size_t(id) >= n || t.pieces_[size_t(id)] != a.text || !t.special_[size_t(id)])
       throw std::runtime_error(f.path() + ": token " + std::to_string(id) + " is not " + a.text);
     t.bytes_[size_t(id)] = a.text;
@@ -253,6 +279,13 @@ uint64_t QwenTokenizer::merge(int32_t a, int32_t b) const {
 }
 
 void QwenTokenizer::bpe(const unsigned char* w, size_t n, std::vector<int32_t>& out) const {
+  if (ignore_merges_) {
+    auto it = words_.find(std::string(reinterpret_cast<const char*>(w), n));
+    if (it != words_.end()) {
+      out.push_back(it->second);
+      return;
+    }
+  }
   if (n == 1) {
     out.push_back(byte_ids_[w[0]]);
     return;
@@ -341,7 +374,7 @@ void QwenTokenizer::encode_plain(std::string_view s, std::vector<int32_t>& out) 
     repaired = unicode::lossy_utf8(s);
     s = repaired;
   }
-  normalized = unicode::nfc(s);
+  normalized = nfc_ ? unicode::nfc(s) : std::string(s);
   const char* p = normalized.data();
   const size_t n = normalized.size();
   for (size_t i = 0; i < n;) {
