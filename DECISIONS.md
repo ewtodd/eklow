@@ -5413,8 +5413,7 @@ positions, `short` over all 75; llama.cpp's CPU against CUDA where Q0/cpu has th
 | long (11,991) | 57-58 of 64 | 0.102-0.109 | not dumped | 0.947 of Q0's blocks | 52.4% |
 | deep (32,999) | 58-60 of 64 | 0.064-0.264 (chunk 2,048 / 4,096) | not dumped | 0.928 | 53.7% |
 
-The hidden states drift as llama.cpp's own CPU does against its CUDA (tools, l_last: median 0.13 against 0.13 for CPU/CUDA, worst layer 0.32 against 0.32, hc_mixed
-worst 0.37 against 0.41); the KL on tools (0.335 against 0.10) is above the band on those 64 positions and moves a factor of 4 between chunk sizes on deep, so it is
+The hidden states drift as llama.cpp's own CPU does against its CUDA (tools, l_last at the layers sampled: 0.017 at layer 2, 0.045 at 11, 0.28 at 23, 0.32 at 39; CPU/CUDA over all layers: median 0.13, worst 0.32 at layer 39; hc_mixed at 39 0.37 against a worst of 0.41); the KL on tools (0.335 against 0.10) is above the band on those 64 positions and moves a factor of 4 between chunk sizes on deep, so it is
 one prompt's noise or the int8 K/V (not separated: no fp16 K/V switch exists). The picks: where selection matters (long, deep) 93-95% of Q0's blocks, never
 the identical set (int8 K/V, fp16 projections, drift, ties). **Decode fed llama.cpp's greedy tokens** (`--gen`, logits_gen.f32): short 58 of 63, KL 3.1e-2;
 tools 37 of 40, 3.3e-2; long 29 of 31, 2.6e-2; deep 30 of 31, 3.3e-3.
