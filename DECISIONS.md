@@ -6389,3 +6389,37 @@ grammar's allowed set on the card.
 **The hyper-connection mixes** (4.6 ms a step at 1 row, 33 us a mix alone): not changed this round. A single kernel per mix would need a grid-wide barrier between the down and up products
 (the K = 8192 reduction), i.e. a persistent kernel spinning on a counter; it would save one launch and its gap (~4 us) a mix, ~0.4 ms a step, at the risk of a hang if the
 groups are not all resident. The router's result above (a saved launch, no step gain) is the evidence to expect the same here.
+
+## 2026-12-05 — Qwen 4 decode, round 5: the card's memory census, the vision tower off the card, the logits' trip
+
+**Census** (production's shape, the server's log under `EKLOW_PLACEMENT_LOG`; 16,225 MB on the card at the process start):
+
+| piece | MB | needed by |
+|---|---|---|
+| EmbeddingGemma 2: weights + activations for 8,192 tokens | 244 | its requests |
+| EmbeddingGemma 2's image projector (1,120-row images) | 310 | its image requests |
+| the reranker (Qwen3-Reranker 0.6B, pairs of 4,096 tokens, with the driver's) | 828 | its requests |
+| QSA (pooled keys 201, decode caches 275, prefill stage 102, per-row buffers 29, scores 16, indexer weights 28, partials 8) | 700 | decode: pooled keys, caches, indexer; prefill: the stage, per-row buffers |
+| the 80 trunk hyper-connection mixers + the head's (Q8_0, 5.5 MB a mix) | 454 | decode and prefill |
+| the MTP block's mixers | 17 | the draft |
+| the hyper-connection prefill scratch (2,048 rows: fp16 tiles, gate) | 105 | prefill only |
+| the n-gram embedding's weights, state, scratch | 223 | decode and prefill |
+| dense weights: LM head 540, the trunk's DeltaNet/attention projections, shared experts, routers, the MTP block | 2,885 | decode and prefill |
+| step workspace (max_batch 2,048: streams, activations, DeltaNet scratch, MoE scratch) | 437 | prefill sizes it; decode needs a few MB |
+| the vision tower (before this round) | 283 MiB | image requests only |
+| experts | the rest: 10,023 free at placement, 420 after | |
+
+Side models total 1,382 MB (the owner keeps them on the card). What each would free, for the record: the reranker 828 MB (~390 experts, ~1.8% of a step by 4.2% a GiB), EmbeddingGemma 554 MB (~260 experts).
+
+**The vision tower off the card** (`VisionQwen3VL::use_workspace`, `Engine::idle_workspace()`): the tower's weights already streamed from pinned host memory; its activations and two staging slots (301 MiB for images of
+up to 1,024 tokens) now live in the engine's idle step buffers (the buffers of 8 MiB and more, and the DeltaNet scratch; the scheduler is held while an image encodes, as it was), checked at startup
+(`fits`). 3.2 MiB stay on the card; placement sees 10,023 MB free instead of 9,559 (the QSA's and the mixers' changes included). With a 1,344 x 1,008 image (1,003 rows) and the serve tests the lowest free
+memory was 185 MB after 420 MB at placement (235 MB used, the tower's warm-up of the driver's scratch included): the 384 MiB margin holds. `serve_test_qwen4.py` all ok, the image answered.
+
+**The logits' trip to the host** (`eklow-decode-bench logits`): 1 row of 248,320 floats copies to a pageable vector in 197 us (pinned memory: 101), 2 rows in 279 us (191); the top-16 kernels take 55 us.
+Device-side candidates (top-64 and the sampler's rules on them, the full row on demand under grammars with few allowed tokens, penalties or a banned set) would save at most the copy and
+the sampler's 0.26 ms scan a row, 0.5-0.8 ms a step, and cost a top-64 kernel (about 4x the top-16's) and an exactness argument in three places (sampler, verify, grammar): parked, not
+implemented. Copying through pinned memory into the vector adds a copy that eats what it saves (~0.05 ms): not done.
+
+**Checks on this head:** Q0 short 52/64 KL 0.144, tools 54/55/56 of 64 with KL 0.184/0.190/0.124, decode KL 2.8e-2/3.2e-2/4.0e-2; hc-test, moe-test all ok; `mtp check` 71/74; `accept` k = 1 / 2 / 3: 1.89 / 2.45 / 2.65
+tokens a verify, 48.9 / 60.9 / 72.0 ms a step, 38.7 / 40.1 / 36.8 tok/s (the decode step is 32 ms now with opt-qsa's work in; k = 2 pays since the engine step is cheaper); Q3 all passed (both runs).
