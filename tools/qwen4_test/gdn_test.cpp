@@ -1,6 +1,7 @@
 // eklow-gdn-test: DeltaNet's chunkwise scan (src/kernels/gdn_chunk.cpp, matrix units) against the sequential scan on random inputs:
 // the scan's outputs o and the state after, for slot steps of several lengths, with timings.
 //   eklow-gdn-test [--iters N] [--rows N]
+#include <cstdlib>
 #include "common.hpp"
 
 #include "kernels/gdn.hpp"
@@ -100,6 +101,8 @@ bool run(sycl::queue& q, const std::vector<int>& ns, int iters, double tol) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // The chunkwise scan is opt-in (EKLOW_GDN_SCAN=chunk, read when the scratch is made): this test checks it, so it turns it on.
+  setenv("EKLOW_GDN_SCAN", "chunk", 0);
   int iters = 20, rows = 4096;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
