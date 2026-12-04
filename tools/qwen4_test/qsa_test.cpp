@@ -377,7 +377,7 @@ void bench_attend(sycl::queue& q, int64_t depth, int R) {
     }
     q.memcpy(stage, h.data(), h.size()).wait();
   }
-  std::vector<int32_t> hot(size_t(n_blocks)), sel(size_t(R) * kTop), nsel(size_t(R), kTop), ts(size_t(R)), tc(size_t(R), 1);
+  std::vector<int32_t> hot(static_cast<size_t>(n_blocks)), sel(static_cast<size_t>(R) * kTop), nsel(static_cast<size_t>(R), kTop), ts(static_cast<size_t>(R)), tc(static_cast<size_t>(R), 1);
   std::iota(hot.begin(), hot.end(), 0);
   std::shuffle(hot.begin(), hot.end(), g);
   for (int i = 0; i < R; ++i) {
