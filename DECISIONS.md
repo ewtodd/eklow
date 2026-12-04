@@ -6423,3 +6423,32 @@ implemented. Copying through pinned memory into the vector adds a copy that eats
 
 **Checks on this head:** Q0 short 52/64 KL 0.144, tools 54/55/56 of 64 with KL 0.184/0.190/0.124, decode KL 2.8e-2/3.2e-2/4.0e-2; hc-test, moe-test all ok; `mtp check` 71/74; `accept` k = 1 / 2 / 3: 1.89 / 2.45 / 2.65
 tokens a verify, 48.9 / 60.9 / 72.0 ms a step, 38.7 / 40.1 / 36.8 tok/s (the decode step is 32 ms now with opt-qsa's work in; k = 2 pays since the engine step is cheaper); Q3 all passed (both runs).
+
+## 2026-12-05 — Qwen 4 prefill rows: where hc and DeltaNet's time goes (kernel timestamps), and the small cuts
+
+One 4,096-row chunk of the 12k prompt (v1 adapter, the Level Zero tracer's stamps: each line is a kernel's time since the previous command; production's placement; `EKLOW_TRACE=1`, `tools/bench/qwen4-trace.sh long 1 --chunk 4096`),
+1,621 commands:
+
+| kernel | calls | us each | ms a chunk |
+|---|---|---|---|
+| fp16 GEMMs (Gemm16, 16x4 tiles: the projections) | 202 | 1,463 | 295 |
+| QSA attention (opt-qsa's) | 40 | 4,901 | 196 |
+| DeltaNet scan (`gdn::scan`, one thread a pair of columns walking the 4,096 tokens: 1.2 us a token) | 30 | 4,738 | 142 |
+| fp32 matmul for the router (N 256) and ba (N 64), `fast::matmul_f32` | 70 | 2,013 | 141 |
+| the cold path's pack of the input rows into pinned host memory (33 MB a layer over PCIe) | 40 | 3,017 | 121 |
+| hc: the two GEMMs (Gemm16, 8x4 tiles) | 140 | 579 | 81 |
+| hc: gate_mean / pack_x / combine / pack_lo | 80 each | 830 / 807 / 731 / 87 | 66 / 65 / 59 / 7 |
+| DeltaNet prepare / gated_norm | 30 | 790 / 760 | 24 / 23 |
+
+hc at prefill rows is already at the card's bandwidth: pack_x moves 368 MB in 1.1 ms (with the combine folded), gate_mean 300 MB in 0.83 ms, combine alone 302 MB in 0.70 ms (`eklow-decode-bench hc-prefill`, device
+timestamps; 430 GB/s). What is left in hc is traffic, not the GEMM shape or EU fusion: the streams are fp32 (32 KB a row) and the gate is written and read back in fp32 (2 x 134 MB a call); ideal ~1 ms a mix against 2.7
+now would need the up-GEMM's epilogue (sigmoid, product with the normed stream, mean over the four streams; the up matrix's columns interleaved stream-minor) in `xmx::Gemm16Kernel`, a change in a shared ESIMD kernel not made here.
+The router's fp32 matmul ran at 2 TFLOPS: its token loops unrolled (the accumulators were in private memory) take it to 1.11 ms (-62 ms a chunk). The scan is a tuned sequential recurrence (DECISIONS 2026-11): a faster prefill
+scan is the chunkwise (WY) form on matrix units, a rewrite not started. The 3 ms pack is the cold experts' CPU path at prefill, the layer-major worker's (cold sets to the card).
+
+**Changes** (all in step-level opts; decode paths (R <= 16) unchanged):
+- the combine folded into the mix's first kernel at prefill rows (`hc_prefill_fuse`; the second stream buffer is the MTP draft's idle `mh_`, or its own `xalt_` without the draft): 80 combines (59 ms) become 2, pack_x +29 ms: -29 ms a chunk;
+- `fast::matmul_f32` 16 tokens a work-group and the token loops unrolled: -62 ms a chunk;
+- `hc::combine` as a flat nd_range (704 us at 4,096 rows; same time as before: it was at bandwidth).
+About 90 ms of a ~4.5 s chunk (2%); 0.27 s of the 12k prompt. Checks: Q0 short 50/64 KL 0.147, tools 57/57/55 KL 0.102/0.157/0.176 (the prefill's KL moves by +-0.04 between runs of the same code through the CPU experts' order; decode KL 3.8e-2/4.1e-2/3.8e-2 as before),
+hc-test, moe-test, Q3 (all modes, the pool) pass. Through the server with --batch 4096 --chunk 4096 a cold 12k prompt took 45 s (270 tok/s) with the card and CPU shared with other jobs: not a speed number.
