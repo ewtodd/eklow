@@ -249,13 +249,18 @@ add_library(eklow_serve_inkling STATIC src/serve/openai_inkling.cpp src/serve/sc
 target_link_libraries(eklow_serve_inkling PUBLIC eklow_serve_gemma4 eklow_grammar_inkling eklow_inkling)
 eklow_sycl(eklow_serve_inkling)
 
+# Qwen 4 35B-A3B's request layer and scheduler (Q4); its responses are written by Bolt's ChatResponse.
+add_library(eklow_serve_qwen4 STATIC src/serve/openai_qwen4.cpp src/serve/scheduler_qwen4.cpp)
+target_link_libraries(eklow_serve_qwen4 PUBLIC eklow_serve_gemma4 eklow_grammar_qwen4 eklow_qwen4_engine)
+eklow_sycl(eklow_serve_qwen4)
+
 add_executable(eklow-prompt-gemma4 tools/prompt_gemma4/main.cpp)
 target_link_libraries(eklow-prompt-gemma4 PRIVATE eklow_serve_gemma4)
 eklow_sycl(eklow-prompt-gemma4)
 
 add_executable(eklow-server tools/server/main.cpp)
 target_include_directories(eklow-server PRIVATE ${HTTPLIB_INCLUDE_DIR})
-target_link_libraries(eklow-server PRIVATE eklow_serve_gemma4 eklow_serve_inkling eklow_vega eklow_rerank Threads::Threads)
+target_link_libraries(eklow-server PRIVATE eklow_serve_gemma4 eklow_serve_inkling eklow_serve_qwen4 eklow_vega eklow_rerank Threads::Threads)
 eklow_sycl(eklow-server)
 # The streams' keep-alive (tools/server/keepalive.hpp), host only.
 add_executable(eklow-keepalive-test tools/server/keepalive_test.cpp)

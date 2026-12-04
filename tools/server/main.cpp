@@ -75,6 +75,10 @@
 #include "core/json_value.hpp"
 #include "engine/engine_gemma4.hpp"
 #include "engine/engine_inkling.hpp"
+#include "engine/engine_qwen4.hpp"
+#include "engine/extras_qwen4.hpp"
+#include "engine/qsa_extras.hpp"
+#include "model/qwen4.hpp"
 #include "image/gemma4_image.hpp"
 #include "model/dflash2.hpp"
 #include "model/embed_gemma2.hpp"
@@ -85,6 +89,10 @@
 #include "rt/device.hpp"
 #include "serve/openai_gemma4.hpp"
 #include "serve/openai_inkling.hpp"
+#include "serve/openai_qwen4.hpp"
+#include "serve/scheduler_qwen4.hpp"
+#include "text/chat_qwen4.hpp"
+#include "text/tokenizer_qwen.hpp"
 #include "serve/scheduler_gemma4.hpp"
 #include "serve/scheduler_inkling.hpp"
 #include "text/chat_gemma4.hpp"
@@ -201,6 +209,19 @@ std::string file_identity(const std::string& path) {
     ends += tail;
   }
   return real.string() + " " + std::to_string(size) + " " + serve::chain_root(ends).hex();
+}
+
+std::vector<std::string> shards_of(const std::string& first) {
+  const size_t of = first.rfind("-of-");
+  if (of == std::string::npos || of < 6) return {first};
+  const int n = std::atoi(first.c_str() + of + 4);
+  std::vector<std::string> out;
+  for (int i = 1; i <= n; ++i) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "-%05d-of-%05d.gguf", i, n);
+    out.push_back(first.substr(0, of - 6) + buf);
+  }
+  return out;
 }
 
 void reply_error(httplib::Response& res, const serve::gemma4::ApiError& e) {
@@ -444,7 +465,7 @@ int main(int argc, char** argv) {
   int64_t draft_full_context = 0;  // a plain draft's full-attention layer: positions per slot it keeps (0: the draft code's 32,768)
   int draft_sliding_causal = -1;   // -1 the draft's own, 0 or 1: to measure the difference (Dflash2::Options::sliding_causal)
   int port = 8081, slots = 2, embed_port = 8082;
-  int64_t ctx = 65536, batch = 0, chunk = 0;  // 0: the model's default (Bolt 2,048, Inkling 1,024)
+  int64_t ctx = 0, batch = 0, chunk = 0;  // 0: the model's default (Bolt 2,048 and 65,536, Inkling 1,024 and 65,536, Qwen 4 2,048 and 262,144)
   // Inkling's experts (engine/engine_inkling.hpp): the routing profile that ranks them for the card, the card memory left
   // free after them, and the CPU pool that runs the cold ones.
   std::string expert_profile;
@@ -580,14 +601,16 @@ int main(int argc, char** argv) {
     const gguf::Value* arch_v = file.find("general.architecture");
     const std::string arch = arch_v ? arch_v->as_string() : std::string("(none)");
     const bool inkling = arch == "inkling2_loop";
+    const bool qwen4 = arch == "qwen4exp";
     // Inkling runs on Level Zero's v2 adapter (before any SYCL call: the runtime reads it once): its kernels cost ~2 us a
     // launch there against ~4.5 on the default one, decode +10% and prefill +7%, the same accuracy against llama.cpp,
     // checked with the side models and the vision tower (DECISIONS 2026-11-26). SYCL_UR_USE_LEVEL_ZERO_V2=0 keeps the
     // default.
     if (inkling && !std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2")) setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "1", 1);
-    if (arch != "gemma4" && !inkling)
+    if (arch != "gemma4" && !inkling && !qwen4)
       throw std::runtime_error(model_path + ": architecture " + arch +
-                               "; eklow serves gemma4 (Gemma 4 E4B: Nemotron-3.5-Bolt-E4B) and inkling2_loop (Inkling 2 Mini), and no longer qwen35moe (2026-11-11)");
+                               "; eklow serves gemma4 (Gemma 4 E4B: Nemotron-3.5-Bolt-E4B), inkling2_loop (Inkling 2 Mini) and qwen4exp (Qwen 4 35B-A3B), and no longer qwen35moe (2026-11-11)");
+    if (ctx <= 0) ctx = qwen4 ? 262144 : 65536;
     if (batch <= 0) batch = inkling ? 1024 : 2048;
     if (chunk <= 0) chunk = inkling ? 1024 : 2048;
     const int64_t max_ctx = (ctx + attn::kPage - 1) / attn::kPage * attn::kPage;
@@ -596,7 +619,20 @@ int main(int argc, char** argv) {
     std::optional<text::Gemma4Template> which;
     std::unique_ptr<text::Tokenizer> gtok;
     std::unique_ptr<text::InklingTokenizer> itok;
-    if (inkling) {
+    std::unique_ptr<text::QwenTokenizer> qtok;
+    if (qwen4) {
+      // Q4 of the port (DECISIONS 2026-12-03): text and tools through the ported template, parser and tool grammar. Its vision
+      // tower and the MTP head / DFlash 2 draft are later milestones; its K/V lives in the QSA pool (--kv-pool), not on a disk cache.
+      if (!prefix_dir.empty() || kv_int8 || preserve_thinking || !draft_path.empty() || !mmproj_path.empty())
+        throw std::runtime_error("Qwen 4 35B-A3B is served without --prefix-cache, --kv-int8, --preserve-thinking (a request's own preserve_thinking works), --draft and --mmproj (the last two come later)");
+      if (!tmpl || !text::is_qwen4_template(tmpl->as_string()))
+        throw std::runtime_error(model_path + ": its chat template is not Qwen 4 35B-A3B's, which eklow ports");
+      if (const gguf::Value* n = file.find("qwen4exp.context_length"); n && ctx > n->as_int())
+        throw std::runtime_error("--ctx " + std::to_string(ctx) + " is beyond the model's context of " + std::to_string(n->as_int()));
+      if (expert_profile.empty())
+        throw std::runtime_error("Qwen 4 35B-A3B needs --expert-profile: its experts do not all fit the card");
+      qtok = std::make_unique<text::QwenTokenizer>(text::QwenTokenizer::from_gguf(file));
+    } else if (inkling) {
       // M4 of the port (DECISIONS 2026-11-24): text and tools; M5 vision; M6 speculative decoding with a DFlash 2 draft
       // (--draft). It keeps no disk prefix cache (its sliding rings and convolution states are rewound from checkpoints,
       // engine_inkling.hpp).
@@ -623,6 +659,7 @@ int main(int argc, char** argv) {
       gtok = std::make_unique<text::Tokenizer>(text::Tokenizer::from_gguf(file));
     }
     sycl::queue q(rt::pick_device(), sycl::property::queue::in_order());
+    if (qwen4 && ctx > 262144) throw std::runtime_error("--ctx for Qwen 4 35B-A3B is at most 262144 (the QSA engine's)");
     engine::gemma4::Config ec;
     ec.n_slots = slots;
     ec.max_ctx = max_ctx;
@@ -746,7 +783,41 @@ int main(int argc, char** argv) {
     std::unique_ptr<serve::gemma4::Scheduler> gsched;
     std::unique_ptr<engine::inkling::Engine> ieng;
     std::unique_ptr<serve::inkling::Scheduler> isched;
-    if (inkling) {
+    std::unique_ptr<model::Qwen4Model> qmodel;
+    std::unique_ptr<engine::qwen4::Engine> qeng;
+    std::unique_ptr<serve::qwen4::Scheduler> qsched;
+    if (qwen4) {
+      // The side models are on the card already, so the experts' placement sees what they left. The QSA extras (the K/V pool in
+      // host memory, a cache of picked blocks a (layer, slot) and the prefill stage on the card) go on before the engine too.
+      qmodel = std::make_unique<model::Qwen4Model>(shards_of(model_path));
+      const int64_t pool = kv_pool > 0 ? kv_pool : 300000;
+      engine::qwen4::QsaConfig qc;
+      qc.n_slots = slots;
+      qc.pool_positions = pool;
+      qc.max_ctx = max_ctx;
+      qc.max_rows = batch;
+      auto qsa = engine::qwen4::make_qsa(q, *qmodel, qc);
+      auto extras = std::make_unique<engine::qwen4::KernelExtras>(q, *qmodel, slots, batch, shards_of(model_path).back(), 8, std::move(qsa));
+      engine::qwen4::Config qcfg;
+      qcfg.n_slots = slots;
+      qcfg.max_ctx = max_ctx;
+      qcfg.max_batch = batch;
+      qcfg.max_chunk = chunk;
+      qcfg.max_logits = std::max<int64_t>(slots, 4);
+      qcfg.expert_profile = expert_profile;
+      qcfg.card_margin_bytes = uint64_t(std::max<int64_t>(0, card_margin_mib)) << 20;
+      qcfg.cpu_threads = cpu_threads;
+      qeng = std::make_unique<engine::qwen4::Engine>(q, *qmodel, qcfg, std::move(extras));
+      std::fprintf(stderr, "eklow-server: %s on %s, %.2f GiB of weights on the card, %lld cold experts (%.2f GiB) on the CPU with %d threads, %d slots of %lld sharing a K/V pool of %lld positions, %.1f s\n",
+                   alias.c_str(), q.get_device().get_info<sycl::info::device::name>().c_str(), qeng->weight_bytes() / GiB, (long long)qeng->cold_experts(),
+                   qeng->host_expert_bytes() / GiB, cpu_threads, slots, (long long)max_ctx, (long long)pool,
+                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+      serve::qwen4::SchedulerConfig sc{batch, chunk, max_ctx, (pool + 3) / 4 - 2, [](const serve::gemma4::RequestLog& l) { log_line(request_line(l)); }};
+      qsched = std::make_unique<serve::qwen4::Scheduler>(*qeng, *qtok, sc);
+      chat_stats = [&] { return qsched->stats(); };
+      hold = [&] { return std::static_pointer_cast<void>(std::make_shared<serve::qwen4::Scheduler::Hold>(*qsched)); };
+      run_engine = [&] { qsched->run(g_stop); };
+    } else if (inkling) {
       // The side models are on the card already, so the experts' placement sees what they left (DECISIONS 2026-11-24, M4).
       engine::inkling::Config ic;
       ic.n_slots = slots;
@@ -907,6 +978,10 @@ int main(int argc, char** argv) {
     serve::apply_gguf_sampling(file, sampling);
     serve::gemma4::ChatDefaults defaults{sampling, max_ctx, which.value_or(text::Gemma4Template::Bolt), preserve_thinking};
     const serve::inkling::ChatDefaults idefaults{sampling};
+    // Qwen 4: the GGUF carries temperature 1, top-k 20 and top-p 0.95 (read above); its thinking-mode recommendation adds a min-p
+    // of 0, where llama.cpp's default is 0.05.
+    serve::qwen4::ChatDefaults qdefaults{sampling};
+    if (qwen4 && !file.find("general.sampling.min_p")) qdefaults.sampling.min_p = 0.0f;
     const serve::gemma4::ImageEncoder encode_image = [&](std::span<const uint8_t> bytes) { return (*images)(bytes); };
     std::fprintf(stderr, "eklow-server: sampling defaults: temperature %.2f, top_k %d, top_p %.2f, min_p %.2f, penalty_last_n %d, repeat %.2f\n",
                  double(sampling.temperature), int(sampling.top_k), double(sampling.top_p), double(sampling.min_p), int(sampling.penalty_last_n),
@@ -979,6 +1054,38 @@ int main(int argc, char** argv) {
         ++http_errors;
         reply_error(res, e);
       };
+      if (qwen4) {
+        serve::qwen4::ChatRequest cr;
+        try {
+          json::Value body;
+          try {
+            body = text::parse_llama_json(req.body);  // as llama-server reads it (nlohmann's numbers and refusals)
+          } catch (const std::exception& e) {
+            throw serve::gemma4::ApiError(400, "invalid_request_error", "", std::string("the body is not JSON: ") + e.what());
+          }
+          cr = serve::qwen4::parse_chat(body, *qtok, qdefaults);
+        } catch (const serve::gemma4::ApiError& e) {
+          return fail(e);
+        }
+        auto r = std::make_shared<serve::qwen4::Request>();
+        r->prompt = std::move(cr.prompt);
+        r->prefill = std::move(cr.prefill);
+        r->continuation = cr.continuation;
+        r->sampling = cr.sampling;
+        r->max_tokens = cr.max_tokens;
+        r->prefill_only = cr.prefill_only;
+        r->stop = cr.stop;
+        r->grammar = std::move(cr.grammar);
+        r->mode = std::move(cr.mode);
+        r->tag = serve::gemma4::new_completion_id();
+        try {
+          qsched->submit(r);
+        } catch (const std::invalid_argument&) {
+          return fail(serve::gemma4::context_exceeded(int64_t(r->prompt.size()), max_ctx));
+        }
+        return respond(r, res, std::make_shared<serve::gemma4::ChatResponse>(r->tag, cr.model.empty() ? alias : cr.model, now_s()), cr.stream,
+                       cr.include_usage, fail);
+      }
       if (inkling) {
         serve::inkling::ChatRequest cr;
         try {
