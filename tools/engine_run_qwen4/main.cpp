@@ -261,6 +261,7 @@ int main(int argc, char** argv) {
   std::string model_path, q0_dir, profile, out_dir, band_dir, profile_from, profile_out;
   bool teacher_noattn = false, want_picks = false, use_qsa = false, profile_on = false, teacher_on = false, teacher_attn = false, use_extras = false, verbose = false;
   int64_t group_n = 0;
+  std::string eq_out;  // --eq-out FILE: the last prefill step's logits and then 12 one-row steps' (the prompt's first tokens as input), raw fp32: the groups-against-steps equality check
   int64_t gen_steps = 0, gen_chunk = 1, gen_both = 0, kv_pool = 70000, prefill_bench = 0, chunk = 512, decode_bench = 0, logits = 0, epl = -1;
   int cpu_threads = 8;
   std::string ab_opts;  // --ab a,b: interleaved rounds of --gen with the named engine options off, then on
@@ -283,6 +284,7 @@ int main(int argc, char** argv) {
     else if (a == "--gen-both") gen_both = std::atoll(next().c_str());  // after the prefill: the gen steps one row a step, then (rewound by a snapshot) in chunks of N rows
     else if (a == "--chunk") chunk = std::atoll(next().c_str());
     else if (a == "--group") group_n = std::atoll(next().c_str());
+    else if (a == "--eq-out") eq_out = next();
     else if (a == "--layers") layers = list(next());
     else if (a == "--experts-per-layer") epl = std::atoll(next().c_str());
     else if (a == "--experts") profile = next();
@@ -561,6 +563,7 @@ int main(int argc, char** argv) {
       std::printf("Q0's dumps start at position %lld: the earlier positions are not run (the DeltaNet state of the rest starts from zero, so the DeltaNet layers' numbers below are not meaningful; everything else is per position)\n", (long long)q0.first_position);
       eng.skip(0, q0.first_position);
     }
+    std::vector<float> eq_last;
     int64_t lg_agree = 0, lg_rows = 0;
     double lg_kl = 0;
     for (int64_t s = free_run ? 0 : q0.first_position, step_n = 0; s < N; s += step_n) {
@@ -579,7 +582,8 @@ int main(int argc, char** argv) {
       const auto ts = std::chrono::steady_clock::now();
       const bool trace_now = std::getenv("EKLOW_TRACE") && s == 4096;  // the second chunk of the prompt (SYCL_UR_USE_LEVEL_ZERO_V2=0)
       if (trace_now) q.wait(), g_tr.names.clear(), g_tr.on = true;
-      const std::vector<float> lg = eng.step({c}, (predump || group_n > 0) ? nullptr : &sink, teacher_on || teacher_attn ? &teacher : nullptr);
+      const std::vector<float> lg = eng.step({c}, (predump || group_n > 0 || !eq_out.empty()) ? nullptr : &sink, teacher_on || teacher_attn ? &teacher : nullptr);
+      if (!lg.empty()) eq_last = lg;
       if (trace_now) q.wait(), g_tr.on = false, tracer_print();
       if (!lg.empty() && q0.has("result_output")) {
         const int64_t V = mc.n_vocab, R = c.logits_rows;
@@ -594,6 +598,26 @@ int main(int argc, char** argv) {
     if (lg_rows > 0) std::printf("logits of the last %lld positions: top-1 agrees at %lld, mean KL(llama.cpp || eklow) %.3e\n", (long long)lg_rows, (long long)lg_agree, lg_kl / double(lg_rows));
     const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
     std::printf("prefill of %lld tokens with dumps: %.2f s\n", (long long)N, pf);
+    if (!eq_out.empty()) {
+      // the equality check: the last prefill step's logits, then 12 one-row steps and one step of 4 rows from the prompt's end (they read every layer's DeltaNet state and K/V pages)
+      std::vector<float> all = eq_last;
+      const int64_t V = mc.n_vocab;
+      int64_t pos = N;
+      auto go = [&](int64_t n, int64_t from) {
+        engine::qwen4::Chunk c;
+        c.slot = 0, c.start_pos = pos, c.logits_rows = n;
+        c.tokens.assign(q0.tokens.begin() + from, q0.tokens.begin() + from + n);
+        const std::vector<float> lg = eng.step({c});
+        all.insert(all.end(), lg.begin(), lg.end());
+        pos += n;
+      };
+      for (int64_t i = 0; i < 12; ++i) go(1, i);
+      go(4, 20);
+      (void)V;
+      std::ofstream o(eq_out, std::ios::binary);
+      o.write(reinterpret_cast<const char*>(all.data()), std::streamsize(all.size() * 4));
+      std::printf("eq-out: %zu floats to %s\n", all.size(), eq_out.c_str());
+    }
     if (profile_on) {
       eng.set_profile(nullptr);
       for (const auto& [k, v] : prof_main) std::printf("  %-12s %8.3f s over the prompt\n", k.c_str(), v);
