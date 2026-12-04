@@ -279,6 +279,9 @@ class Engine {
     hc::g_up4 = o.up4;
   }
   void drain() { q_.wait(); }
+  // The step buffers (device memory, >= 8 MiB each, largest first): idle while no step runs (the scheduler held), for another user of the card to work in, as
+  // the vision tower does (VisionQwen3VL::use_workspace). Valid for the engine's life.
+  std::vector<std::pair<void*, size_t>> idle_workspace() const;
   Extras& extras() { return *extras_; }
 
  private:
@@ -316,6 +319,7 @@ class Engine {
   const model::Qwen4Model& m_;
   std::unique_ptr<Extras> extras_;
   std::vector<void*> owned_;
+  std::vector<std::pair<void*, size_t>> idle_regions_;
   uint64_t weight_bytes_ = 0, host_expert_bytes_ = 0, free_at_placement_ = 0;
   int64_t n_cold_ = 0, n_hot_ = 0;
   std::vector<Layer> layers_;

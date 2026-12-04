@@ -55,7 +55,19 @@ float* Engine::dev(int64_t n) {
   auto* p = sycl::malloc_device<float>(size_t(std::max<int64_t>(n, 1)), q_);
   if (!p) throw std::runtime_error("qwen4 engine: out of device memory");
   owned_.push_back(p);
+  if (n * 4 >= (int64_t(8) << 20)) idle_regions_.push_back({p, size_t(n) * 4});  // a step buffer: idle between steps (idle_workspace)
   return p;
+}
+
+std::vector<std::pair<void*, size_t>> Engine::idle_workspace() const {
+  std::vector<std::pair<void*, size_t>> r = idle_regions_;
+  for (const xmx::Activations* a : {&act_, &act_ssm_}) {
+    r.push_back({a->q, size_t(a->capacity)});
+    r.push_back({a->h, size_t(a->capacity) * 2});
+  }
+  r.push_back({gscratch_.in, size_t(gscratch_.max_rows) * (gdn::kChannels + 64 + gdn::kInner) * 4});
+  std::stable_sort(r.begin(), r.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+  return r;
 }
 
 cpu::QType Engine::cpu_type(gguf::Type t) {

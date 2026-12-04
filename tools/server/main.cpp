@@ -745,11 +745,8 @@ int main(int argc, char** argv) {
       vision_file = std::make_unique<gguf::File>(gguf::File::open(mmproj_path));
       vision_q = std::make_unique<sycl::queue>(q.get_device(), sycl::property::queue::in_order());
       qvision = std::make_unique<model::VisionQwen3VL>(*vision_q, *vision_file);
-      // The encoder's activations for the largest image, reserved before the engine so that placement counts them; weights stream from host memory.
-      qvision->reserve(image_max_tokens);
-      qvision->warm(std::min(image_max_tokens, 256));
-      std::fprintf(stderr, "eklow-server: vision projector %s, %.0f MiB on the card for images of up to %d tokens\n", mmproj_path.c_str(),
-                   double(qvision->bytes()) / 1048576.0, image_max_tokens);
+      // The tower's weights stream from host memory, and its activations and staging go into the engine's idle step buffers (set up after the engine, below; the scheduler
+      // is held while an image encodes): nothing of it stays on the card, which is ~283 MiB more experts (DECISIONS 2026-12-04, qwen4/opt-decode).
       qimages = std::make_unique<QwenImageService>(*qvision, image_max_tokens);
     } else if (!mmproj_path.empty()) {
       vision_file = std::make_unique<gguf::File>(gguf::File::open(mmproj_path));
@@ -861,6 +858,14 @@ int main(int argc, char** argv) {
       sc.snapshot_every = snapshot_positions;
       if (qvision && qvision->n_embd() != qeng->model().n_embd)
         throw std::runtime_error(mmproj_path + ": projects to " + std::to_string(qvision->n_embd()) + " but the model's width is " + std::to_string(qeng->model().n_embd));
+      if (qvision) {
+        qvision->use_workspace(qeng->idle_workspace(), [e = qeng.get()] { e->drain(); });
+        if (!qvision->fits(image_max_tokens))
+          throw std::runtime_error("--image-max-tokens " + std::to_string(image_max_tokens) + ": the vision encoder's activations for an image that large do not fit the engine's step buffers; lower it or use --batch larger");
+        qvision->warm(std::min(image_max_tokens, 256));  // the driver's scratch for its kernels, taken from the margin before any request
+        std::fprintf(stderr, "eklow-server: vision projector %s runs in the engine's idle step buffers (%.1f MiB needed for images of up to %d tokens), %.1f MiB of its own on the card\n", mmproj_path.c_str(),
+                     double(qvision->workspace_bytes(image_max_tokens)) / 1048576.0, image_max_tokens, double(qvision->bytes()) / 1048576.0);
+      }
       qsched = std::make_unique<serve::qwen4::Scheduler>(*qeng, *qtok, sc);
       chat_stats = [&] { return qsched->stats(); };
       hold = [&] { return std::static_pointer_cast<void>(std::make_shared<serve::qwen4::Scheduler::Hold>(*qsched)); };
