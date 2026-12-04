@@ -5515,3 +5515,30 @@ int8 matmuls), QSA adds up to ~2.5e-2 in quadrature at layer 11 on this 75-token
 float recurrence against powf, the q/k norm, the quantization, attend, the gate) holds the rest; the kernels' own test (2e-7 against double over the same dequantized
 pages) says attend is right, so the suspects are prep's rope/norm and the quantization; they need a per-stage dump (Qcur/Kcur_normed against Q0, which `prep` does not expose).
 Found and fixed on the way: stage/gather copy lanes were a constant 272 (264 uint4 a page); they now follow kPageBytes.
+
+## 2026-12-04 — Qwen 4 Q4: eklow-server serves Qwen 4 35B-A3B (branch qwen4/server)
+
+**What serves.** `eklow-server --model Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --expert-profile P.json --kv-pool 300000 ...` (architecture `qwen4exp`;
+`src/serve/{openai,scheduler}_qwen4.*`, `tools/server/main.cpp`, `tools/server/serve_test_qwen4.py`). Per slot 262,144 positions by default, two slots on one pool
+of 300,000, batch and chunk 2,048, the side models (EmbeddingGemma 2 with its projector, the reranker) loaded before the QSA extras and the engine so placement
+sees what they leave (with them: 10.0 GiB of weights on the card, 6,236 of 10,240 experts on the CPU; alone 12.1 GiB, 5,216). Requests: llama-server's
+handling through `render_qwen4_request` (efforts xhigh/high/low/off, `reasoning_effort` "none" = off, others and conflicting thinking settings a 400, `enable_thinking`
+and `preserve_thinking` through `chat_template_kwargs`), request text never read as special tokens; tools and response formats under the grammar llama-server builds
+(`Qwen4ToolGrammar`, from the first token, the generation prompt fed first); `reasoning_content`, usage, the per-request log line, `/health`, `/v1/models`, `/metrics`
+as Inkling's. Sampling: the GGUF's (temperature 1, top-k 20, top-p 0.95) and min-p 0 (llama.cpp's own default would be 0.05; the 4090 run used `--min-p 0`).
+`--draft`, `--mmproj`, `--prefix-cache`, `--kv-int8`, `--preserve-thinking` are refused for now. The end-of-generation token is not part of the parsed text
+(llama-server's generated text has none): the parser gets `finish()` on it, `finish_with(token)` only on a token-limit stop. A request's sampling or grammar failure
+ends that request alone; a failed engine step ends the requests in the engine (it cannot say which was at fault).
+
+**Prefix reuse is the open problem.** The engine has no snapshots or rewind yet (qwen4/q3), and DeltaNet state cannot be cut back, so the scheduler reuses a slot
+only when the prompt continues its sequence exactly; anything else (a prompt that parts earlier, or the same prompt again) is prefilled again from position 0. In the
+replay's tool loops that is every turn: the template drops a previous turn's reasoning (no `preserve_thinking`), so the new prompt parts from the slot's sequence
+exactly where the previous generation began (the previous prompt's end, `</think>` against the sampled text) and the whole 10-30k conversation is prefilled again
+(prefill through the server 300-340 tok/s at 10-20k, 52 s for 15.8k). The Inkling scheduler checkpoints every prompt's end for this; that is what q3's snapshots
+are for. Until they land, a replay episode costs minutes a turn.
+
+**Checks** (fiona, test server with the side models, `serve_test_qwen4.py`): health, models, metrics; whole and streamed chat (reasoning apart from content, usage,
+stream equals whole at temperature 0); all four efforts, minimal/medium/max/bogus a 400, enable_thinking and kwargs, conflicting settings a 400; a tool call whole
+and streamed with typed arguments, `tool_choice` required and none; the answer after a tool result (321 of 347 prompt tokens from the slot); stop strings; a seed's
+repeat; two at once; a cancelled stream; prefill-only; the end of a turn under the tool grammar x6: all ok. Speed through the server: decode 24-25 tok/s (22 with a
+tool call's grammar), prefill 340 tok/s at 20k depth (the engine measured 797 at short depth), short prompt ttft 0.17-0.2 s.
