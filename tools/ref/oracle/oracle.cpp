@@ -2,7 +2,7 @@
 //
 //   eklow-oracle --model GGUF --out DIR (--prompt TEXT | --prompt-file FILE | --tokens 2,818,...)
 //                [--tensors PREFIX,...] [--list] [--threads N] [--ngl N] [--logits-last N]
-//                [--ubatch N] [--dump-last N] [--generate N]
+//                [--ubatch N] [--dump-last N] [--generate N] [--gen-tensors PREFIX,...] [--gen-sample] [--fast]
 //                [--mmproj GGUF --image FILE ... [--clip-tensors PREFIX,...] [--clip-list]]
 //
 // Runs one forward pass over the whole prompt (one ubatch, fp32 KV cache, no flash attention) and
@@ -16,8 +16,13 @@
 // final N positions and dumps tensors and logits of that chunk only, so a long prompt's activations stay small (the
 // earlier chunks run through llama.cpp's caches, K/V and recurrent state, as a server's chunked prefill does).
 // --generate N then decodes N tokens greedily, one at a time: gen.json holds their ids and pieces, logits_gen.f32 the
-// logits each step saw (row i is the distribution token i was taken from). I32 tensors (the routers' choices) are
-// dumped as NAME.i32. Host tensor ops are never offloaded (op_offload off).
+// logits each step saw (row i is the distribution token i was taken from); --gen-sample draws them as Qwen's thinking
+// mode does (temperature 1, top-k 20, top-p 0.95, seed 1) instead of greedily, and --gen-tensors PREFIX,... appends
+// each step's matching I32 tensors to gen.NAME.i32 (one step after another; gen_index.json gives each step's shape and
+// the step count). I32 tensors (the routers' choices) are
+// dumped as NAME.i32. Host tensor ops are never offloaded (op_offload off). --fast runs as a server would instead (flash
+// attention, f16 K/V, host ops offloaded): for dumps that need speed more than fp32 activations, such as a sparse-attention
+// indexer's picks over long prompts.
 // --tensors takes name prefixes (a trailing $ makes it an exact name) matched against llama.cpp's graph tensor names (default: l_out-,
 // result_norm, result_output); --list prints every graph tensor name and shape once. --ngl offloads
 // layers to a GPU backend when the linked llama.cpp has one (default 0: CPU only).
@@ -35,11 +40,13 @@
 // maximum, 1120 for gemma4v). --encode-only (with --mmproj and --image, no prompt) skips the text model's forward pass
 // and only encodes the images: image_K.f32, images.json (tokens and grid per image), the clip tensors.
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <random>
 #include <set>
 #include <sstream>
 #include <string>
@@ -64,13 +71,18 @@ struct Dump {
   bool first = true;
   bool active = true;  // dump only while set (the last chunk of a chunked prefill)
   std::vector<uint8_t> buf;
+  // --gen-tensors: while gen is set, matching I32 tensors are appended to gen.NAME.i32, one decode step after another
+  std::vector<std::string> gen_prefixes;
+  bool gen = false;
+  std::map<std::string, std::vector<int64_t>> gen_ne;
+  std::map<std::string, int> gen_steps;
 };
 
 // A prefix ending in '$' must match the whole name (attn_norm-3$ is layer 3 and not 30..39). Views and reshapes of a
 // named tensor ("l_out-3 (reshaped)") hold the same data and are skipped unless a prefix names them.
-bool wanted(const Dump& d, const char* name) {
+bool wanted(const std::vector<std::string>& prefixes, const char* name) {
   const bool view = std::strchr(name, ' ') != nullptr;
-  for (const auto& p : d.prefixes) {
+  for (const auto& p : prefixes) {
     if (view && p.find(' ') == std::string::npos) continue;
     if (!p.empty() && p.back() == '$') {
       if (p.compare(0, p.size() - 1, name) == 0) return true;
@@ -99,12 +111,22 @@ std::string json_str(const std::string& s) {
 bool eval_cb(ggml_tensor* t, bool ask, void* user) {
   auto& d = *static_cast<Dump*>(user);
   const char* name = ggml_get_name(t);
+  if (d.gen) {
+    if (ask) return wanted(d.gen_prefixes, name) && ggml_is_contiguous(t) && t->type == GGML_TYPE_I32;
+    d.buf.resize(ggml_nbytes(t));
+    ggml_backend_tensor_get(t, d.buf.data(), 0, d.buf.size());
+    std::ofstream(d.dir + "/gen." + name + ".i32", std::ios::binary | std::ios::app)
+        .write(reinterpret_cast<const char*>(d.buf.data()), d.buf.size());
+    d.gen_ne[name] = {t->ne[0], t->ne[1], t->ne[2], t->ne[3]};
+    ++d.gen_steps[name];
+    return true;
+  }
   if (!d.active) return ask ? false : true;
   if (ask) {
     if (d.list && d.listed.insert(name).second)
       std::printf("  %-40s %-6s [%lld, %lld, %lld, %lld]\n", name, ggml_type_name(t->type), (long long)t->ne[0],
                   (long long)t->ne[1], (long long)t->ne[2], (long long)t->ne[3]);
-    return wanted(d, name);
+    return wanted(d.prefixes, name);
   }
   if (ggml_is_contiguous(t) && t->type == GGML_TYPE_I32) {
     d.buf.resize(ggml_nbytes(t));
@@ -154,10 +176,13 @@ int usage() {
   std::fprintf(stderr,
                "usage: eklow-oracle --model GGUF --out DIR (--prompt TEXT | --prompt-file FILE | --tokens IDS)\n"
                "                    [--tensors PREFIX,...] [--list] [--threads N] [--ngl N] [--logits-last N]\n"
-               "                    [--ubatch N] [--dump-last N] [--generate N]\n"
+               "                    [--ubatch N] [--dump-last N] [--generate N] [--gen-tensors PREFIX,...] [--gen-sample] [--fast]\n"
                "                    [--mmproj GGUF --image FILE ... [--clip-tensors PREFIX,...] [--clip-list] [--image-tokens N] [--encode-only]]\n");
   return 2;
 }
+
+// --fast: flash attention, f16 K/V and host ops offloaded, as llama-server runs.
+bool g_fast = false;
 
 llama_context* make_context(llama_model* model, int n_tok, int threads, Dump* d, int n_ubatch = 0) {
   auto cp = llama_context_default_params();
@@ -167,6 +192,11 @@ llama_context* make_context(llama_model* model, int n_tok, int threads, Dump* d,
   cp.swa_full = false;  // sliding layers keep their window (and a ubatch), not the whole context
   cp.type_k = cp.type_v = GGML_TYPE_F32;
   cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+  if (g_fast) {
+    cp.op_offload = true;
+    cp.type_k = cp.type_v = GGML_TYPE_F16;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+  }
   if (threads > 0) cp.n_threads = cp.n_threads_batch = threads;
   if (d) {
     cp.cb_eval = eval_cb;
@@ -399,6 +429,7 @@ int main(int argc, char** argv) {
   bool have_prompt = false;
   bool encode_only = false;
   int threads = 0, ngl = 0, logits_last = 0, ubatch = 0, dump_last = 0, generate = 0;
+  bool gen_sample = false;
   Dump d, clip;
   d.prefixes = {"l_out-", "result_norm", "result_output"};
   clip.tag = "clip.";
@@ -427,6 +458,9 @@ int main(int argc, char** argv) {
     else if (a == "--clip-list") clip.list = true;
     else if (a == "--image-tokens") g_image_tokens = std::atoi(next().c_str());
     else if (a == "--encode-only") encode_only = true;
+    else if (a == "--fast") g_fast = true;
+    else if (a == "--gen-tensors") d.gen_prefixes = split(next(), ',');
+    else if (a == "--gen-sample") gen_sample = true;
     else return usage();
   }
   if (encode_only && (mmproj.empty() || images.empty())) return usage();
@@ -533,11 +567,25 @@ int main(int argc, char** argv) {
     std::ofstream gl(d.dir + "/logits_gen.f32", std::ios::binary);
     std::ostringstream gids, gpieces;
     const float* lg = llama_get_logits_ith(ctx, -1);
+    std::mt19937 rng(1);
+    d.gen = !d.gen_prefixes.empty();
     for (int g = 0; g < generate; ++g) {
       gl.write(reinterpret_cast<const char*>(lg), size_t(n_vocab) * sizeof(float));
       int best = 0;
       for (int v = 1; v < n_vocab; ++v)
         if (lg[v] > lg[best]) best = v;
+      if (gen_sample) {  // temperature 1, top-k 20, top-p 0.95
+        std::vector<int> ids(n_vocab);
+        for (int v = 0; v < n_vocab; ++v) ids[v] = v;
+        std::partial_sort(ids.begin(), ids.begin() + 20, ids.end(), [&](int x, int y) { return lg[x] > lg[y]; });
+        std::vector<double> p(20);
+        double z = 0;
+        for (int k = 0; k < 20; ++k) z += p[k] = std::exp(double(lg[ids[k]]) - lg[ids[0]]);
+        int keep = 0;
+        for (double c = 0; keep < 20 && c < 0.95; ++keep) c += p[keep] / z;
+        std::discrete_distribution<int> pick(p.begin(), p.begin() + keep);
+        best = ids[pick(rng)];
+      }
       gids << (g ? ", " : "") << best;
       gpieces << (g ? ", " : "") << json_str(piece(vocab, best));
       if (g + 1 == generate) break;
@@ -554,6 +602,18 @@ int main(int argc, char** argv) {
       lg = llama_get_logits_ith(ctx, -1);
     }
     std::ofstream(d.dir + "/gen.json") << "{\"ids\": [" << gids.str() << "], \"pieces\": [" << gpieces.str() << "]}\n";
+    d.gen = false;
+    if (!d.gen_ne.empty()) {
+      std::ofstream gi(d.dir + "/gen_index.json");
+      gi << "{\"first_position\": " << n_tok << ", \"tensors\": [";
+      bool firstg = true;
+      for (const auto& [n, ne] : d.gen_ne) {
+        gi << (firstg ? "\n" : ",\n") << "  {\"name\": " << json_str(n) << ", \"ne\": [" << ne[0] << ", " << ne[1] << ", " << ne[2]
+           << ", " << ne[3] << "], \"steps\": " << d.gen_steps[n] << ", \"file\": " << json_str("gen." + n + ".i32") << "}";
+        firstg = false;
+      }
+      gi << "\n]}\n";
+    }
     std::printf("oracle: generated %d tokens\n", generate);
   }
 

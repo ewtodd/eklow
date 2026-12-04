@@ -1,0 +1,11 @@
+device: Intel(R) Arc(TM) A770M Graphics; 65536 cells a layer (16384 blocks, 640 MiB of host K/V), cache 2048 blocks a layer (80 MiB)
+    M | kernel: us a layer (p95)     | memcpy: us a layer (p95)     | staged: us a layer (p95)    
+    0 |      0.1 (    0.1)      1/tok |      0.1 (    0.1)      1/tok |      0.1 (    0.1)      1/tok
+    1 |     11.6 (   13.3)    116/tok |     10.0 (   10.9)    100/tok |     14.9 (   15.3)    149/tok
+   16 |     13.8 (   14.2)    138/tok |     33.6 (   41.6)    336/tok |     59.4 (   61.3)    594/tok
+   48 |     25.6 (   25.9)    256/tok |    119.5 (  126.6)   1195/tok |    123.6 (  140.1)   1236/tok
+   64 |     31.2 (   31.6)    312/tok |    144.2 (  156.2)   1442/tok |    134.6 (  143.9)   1346/tok
+  128 |     55.1 (   56.1)    551/tok |    259.2 (  290.3)   2592/tok |    184.0 (  188.9)   1840/tok
+  256 |    101.1 (  102.1)   1011/tok |    469.6 (  493.1)   4696/tok |    282.7 (  288.9)   2827/tok
+  512 |    193.1 (  194.3)   1931/tok |    837.5 (  860.0)   8375/tok |    476.2 (  487.9)   4762/tok
+(us a layer from submit to done, mean and p95 over 200 steps x 10 layers; /tok = mean x 10 layers)

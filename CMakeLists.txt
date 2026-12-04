@@ -257,6 +257,11 @@ add_executable(eklow-probe tools/probe/probe.cpp)
 target_link_libraries(eklow-probe PRIVATE eklow_host eklow_rt)
 eklow_sycl(eklow-probe)
 
+# eklow-kvgather-test: the latency of fetching sparse-attention K/V blocks from host memory into a card-side cache.
+add_executable(eklow-kvgather-test tools/kvgather_test/main.cpp)
+target_link_libraries(eklow-kvgather-test PRIVATE eklow_host eklow_rt)
+eklow_sycl(eklow-kvgather-test)
+
 # eklow-xmx-bench: dpas layouts checked against the CPU, XMX throughput, the Q4_0 inner loops and VRAM read bandwidth.
 add_executable(eklow-xmx-bench tools/xmx_bench/main.cpp)
 target_link_libraries(eklow-xmx-bench PRIVATE eklow_host eklow_rt)

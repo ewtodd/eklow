@@ -5181,3 +5181,37 @@ at p ~ 0.04 before correcting for 8 moments it may be noise.
 **Not switched** (the bar set beforehand was 45 of 48 through eklow at max). **Decision (owner, 2026-12-03):** the gap
 is likely eklow's, and not worth chasing for Swift; nothing is uploaded. The next candidate for fiona is Qwen 4 35B-A3B
 (with Engram), if it keeps Qwen3.6 35B-A3B's footprint at Qwen3.8 27B's quality.
+
+## 2026-12-03 — Qwen 4 35B-A3B's sparse attention: the K/V can live in host memory
+
+Qwen/Qwen4-35B-A3B (rev `c06f0c19`, Apache-2.0) came out on 2026-12-03 with llama.cpp support (`qwen4exp`, Flash-Next's
+architecture; "model: qwen4", #33626). Its 10 full-attention layers ("Qwen Sparse Attention") store as much K/V a token
+as Qwen3.6's (2 KV heads x 256 dims, ~10 KiB a token at int8) but attend only to what an indexer picks: the top 512
+blocks of 4 cells, plus the incomplete tail, one pick per token and layer for all heads. So a decode step reads ~20 MiB
+of K/V whatever the depth. The question tested: can the K/V stay in host memory, with only a cache of blocks on the card
+and the missing picks fetched over PCIe each step, freeing the card's memory for experts?
+
+**How much the picks change.** llama.cpp 59b71652 (CUDA, the 4090) over six real house and play conversations rendered
+with Qwen 4's template (25-42k tokens), unsloth's UD-Q4_K_M, dumping `indexer_top_k` per full layer: the last 512 prompt
+positions, then 511 decode steps sampled as Qwen's thinking mode (temperature 1, top-k 20, top-p 0.95). From one token
+to the next 140-260 of a layer's 512 picks change. An LRU cache per layer (blocks the card writes count as cached):
+
+| cache a layer (all 10 layers) | blocks missing a layer: mean | copied a token, decode: mean / p95 |
+|---|---|---|
+| 1024 blocks (40 MiB) | 60-150 | 2.6-4.9 MiB / 6.3-9.5 MiB |
+| 2048 blocks (80 MiB) | 18-62 | 0.9-2.4 MiB / 2.5-5.2 MiB |
+
+Prompt positions churn about as much as decode (0.8-4.9 MiB a token at 2048 blocks).
+
+**What fetching costs on fiona** (`eklow-kvgather-test`, `docs/bench/kvgather-fiona-2026-12-03.txt`: 64k cells of host
+K/V a layer, cache 2048 blocks, per layer from submit to done, 200 steps x 10 layers): one work-group a block reading
+pinned host memory over PCIe takes 11.6 us for one block, 25.6 us for 48, 55 us for 128, 193 us for all 512 (10.9 GB/s).
+One queue memcpy a block, or packing on the host and one copy, is 2.5-5x slower. So with 80 MiB of cache the K/V costs a
+decode token ~0.26 ms on average and ~0.55 ms at the 95th percentile, ~1-2% of a ~30 ms token; with no cache 1.9 ms.
+In exchange every byte of K/V leaves the card (1.25 GiB for two slots of 64k, ~2.9 GiB for a 300k pool), which goes to
+experts, and the context is bounded by host memory instead.
+
+Not measured yet: the indexer itself on the card (its pooled keys stay there, 1/32 of the K/V), prefill (a chunk's
+picks cover most of the context, so a layer's K/V would be staged whole: ~64 MiB a layer at 64k, ~2% of a 4,096-token
+chunk), and two slots at once. Tools: `nix/oracle-qwen4.nix`; eklow-oracle `--fast` (flash attention, f16 K/V, as a
+server runs) and `--gen-tensors` / `--gen-sample` (per decode step dumps); `tools/kvgather_test`.
