@@ -42,7 +42,7 @@ def run_oracle(oracle, gguf, requests, path_prefix):
     cpath, opath = path_prefix + ".cases.json", path_prefix + ".out.json"
     with open(cpath, "w", encoding="utf-8") as f:
         json.dump(cases, f, ensure_ascii=False)
-    env = dict(os.environ, LD_LIBRARY_PATH="/run/opengl-driver/lib")
+    env = dict(os.environ, LD_LIBRARY_PATH="/run/opengl-driver/lib", CUDA_VISIBLE_DEVICES="")
     subprocess.run([oracle, "--model", gguf, "--cases", cpath, "--out", opath], check=True, capture_output=True, env=env)
     return json.load(open(opath, encoding="utf-8"))
 
@@ -278,7 +278,7 @@ def special_text_gate(a, n=300):
     json.dump(["user\n" + t for t in texts], open(spath, "w", encoding="utf-8"), ensure_ascii=False)
     opath = os.path.join(a.work, "special-tokens.json")
     subprocess.run([a.oracle, "--model", a.gguf, "--tokenize", spath, "--out", opath], check=True, capture_output=True,
-                   env=dict(os.environ, LD_LIBRARY_PATH="/run/opengl-driver/lib"))
+                   env=dict(os.environ, LD_LIBRARY_PATH="/run/opengl-driver/lib", CUDA_VISIBLE_DEVICES=""))
     plain = json.load(open(opath, encoding="utf-8"))
     ek = run_eklow(a.eklow_chat, a.gguf, reqs)
     bad = sum(1 for p, e in zip(plain, ek) if e["ids"] != prefix + p["plain"] + suffix or not e["roundtrip"])

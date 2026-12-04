@@ -73,7 +73,7 @@ def main():
     cpath, opath = os.path.join(a.work, "parse-%d.cases.json" % a.seed), os.path.join(a.work, "parse-%d.out.json" % a.seed)
     json.dump([{"id": c["id"], "request": c["request"], "outputs": c["outputs"]} for c in cases], open(cpath, "w", encoding="utf-8"), ensure_ascii=False)
     subprocess.run([a.oracle, "--model", a.gguf, "--cases", cpath, "--out", opath], check=True, capture_output=True,
-                   env=dict(os.environ, LD_LIBRARY_PATH="/run/opengl-driver/lib"))
+                   env=dict(os.environ, LD_LIBRARY_PATH="/run/opengl-driver/lib", CUDA_VISIBLE_DEVICES=""))
     ll = json.load(open(opath, encoding="utf-8"))
 
     lines, index = [], []

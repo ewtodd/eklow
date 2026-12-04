@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import chat_fuzz  # noqa: E402
 import parse_fuzz  # noqa: E402
 
-ENV = dict(os.environ, LD_LIBRARY_PATH="/run/opengl-driver/lib")
+ENV = dict(os.environ, LD_LIBRARY_PATH="/run/opengl-driver/lib", CUDA_VISIBLE_DEVICES="")
 
 
 def run(cmd, **kw):

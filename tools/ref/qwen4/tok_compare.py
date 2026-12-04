@@ -177,7 +177,7 @@ def main():
     got_all = eklow_encode(a.eklow_tok, a.gguf, corpus)
     if a.oracle:
         # the same corpus through llama.cpp's tokenizer (in chunks: the oracle loads the vocabulary once per call)
-        env = dict(os.environ, LD_LIBRARY_PATH="/run/opengl-driver/lib")
+        env = dict(os.environ, LD_LIBRARY_PATH="/run/opengl-driver/lib", CUDA_VISIBLE_DEVICES="")
         bad_l, n_l = 0, 0
         for mode, special in (("plain", False), ("special", True)):
             got_m = eklow_encode(a.eklow_tok, a.gguf, corpus, special) if not special else got_all
