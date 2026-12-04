@@ -5763,3 +5763,153 @@ own cases' logits through the server (the engine's `eklow-engine-run-qwen4-image
 
 **Speculative loop: not started.** qwen4/mtp's engine API is visible (`Config::mtp`, `Engine::mtp_draft(feeds, pick)` with `MtpFeed{slot, n, next, k}` and `MtpDraft`
 candidates, `accept`, provisional cells) but its checks and decisions entry are not final (the driver was not built, first numbers only); the loop waits for it.
+## 2026-12-04 — Qwen 4 35B-A3B's draft: the MTP head, measured against RadixArk's DFlash 2; the DFlash 2 forward
+
+**Measured** (llama.cpp 59b71652 CUDA on the 4090, UD-Q4_K_M target, `tools/bench/spec-accept-qwen4.sh`, `spec_accept.py`; 16 requests a
+set, thinking on, **1,024 new tokens at most** (the draft card's numbers are untruncated, so they are higher), 8 at a time; temperature 1 =
+top-p 0.95, top-k 20; house = the 16 first single-moment prompts of `~/Software/eklow-data/qwen4/prompts`, 10-30k tokens, raw `/completion`,
+one at a time; tokens per verify step, pooled over the requests, k = drafted tokens a verify, so k + 1 rows):
+
+| draft | verify rows | GSM8K greedy / T1 | HumanEval | MT-Bench | house greedy / T1 |
+|---|---|---|---|---|---|
+| MTP (in-file Q5_K layer), k=3 | 4 | 2.82 / 2.71 | 2.68 / 2.58 | 2.38 / 2.25 | 2.46 / 2.27 |
+| MTP (unsloth's Q8_0 file), k=1 | 2 | 1.96 / 1.92 | 1.93 / 1.88 | 1.85 / 1.79 | 1.91 / 1.80 |
+| MTP Q8_0, k=2 | 3 | 2.57 / 2.52 | 2.48 / 2.35 | 2.27 / 2.21 | 2.38 / 2.11 |
+| MTP Q8_0, k=3 | 4 | 2.81 / 2.72 | 2.68 / 2.54 | 2.38 / 2.27 | 2.51 / 2.33 |
+| DFlash 2, k=3 | 4 | 3.18 / 3.08 | 2.78 / 2.68 | 2.29 / 2.14 | 1.89 / 1.83 |
+| DFlash 2, k=5 | 6 | 3.81 / 3.59 | 3.31 / 3.01 | 2.53 / 2.42 | 2.00 / 1.86 |
+| DFlash 2, k=7 (its block of 8) | 8 | 4.24 / 4.08 | 3.42 / 3.20 | 2.58 / 2.42 | 1.98 / 1.85 |
+
+(The draft card, SGLang, untruncated: DFlash 2 GSM8K 5.8 / 5.5, HumanEval 4.9 / 4.5, MT-Bench 3.0 / 2.8; ours are 70-85% of those.) The in-file
+Q5_K MTP layer scores the same as the Q8_0 file (house 2.46 vs 2.51). Runs of MTP k=5 and DFlash 2 k=1, 2 were queued and not run.
+
+**Reading.** At equal verify rows DFlash 2 is ahead on reasoning and code (+13% GSM8K, +4% HumanEval at 4 rows), equal on MT-Bench, and **25-30%
+behind on the house prompts (1.89 against 2.46 greedy)**: short thinking and tool-call JSON, ~160 tokens a turn, which is fiona's traffic. More rows
+buy DFlash 2 nothing there (1.89 / 2.00 / 1.98 at 4 / 6 / 8 rows). On house prompts only the MTP head can pay for a verify of 3-4 rows.
+
+**Cost on fiona.** DFlash 2: 487 MiB on the card (Q8_0 weights 401 MiB, two slots' rings 10 MiB each, scratch), block of 8: 4.5 ms (layers 2.3, head 1.65,
+selector 0.5), inject 0.3 ms a step. The MTP layer is `blk.40` of the main GGUF (already in the 34.9 GB file: 566 MiB at Q5_K, of which experts 528 MiB,
+which can be cold like any layer's); the 2 GB of unsloth's MTP file is 1,030 MiB of duplicate `token_embd` and `output` plus 873 MiB of layer. So the
+card cost is a wash (~0.5 GiB either way); MTP adds one more QSA layer's K/V (+10% of the host pool and of the block cache) and drafts sequentially
+(k passes of a layer + the 540 MiB head GEMV, my estimate ~2.5 ms each, 7-8 ms for k=3, against 3-4.5 ms for DFlash 2).
+
+**Recommendation: the MTP head, k=1 to 3 by the engine's measured verify cost.** Estimate with Inkling's verify curve (1.27 / 1.74 / 2.41 x a
+single step for 2 / 4 / 8 rows; Qwen 4's is not measured, its cold-expert path grows with the rows' union and may be steeper), a 36 ms step: MTP k=1
+~1.4x, k=3 ~1.3x on house prompts; DFlash 2 k=3 ~1.0x, k=7 below 1.0x. DFlash 2 wins only if the traffic turns to long reasoning/code and an 8-row
+verify costs under ~2x a step (GSM8K k=7 ~1.7x). Caveats: the engine's rows curve decides k; DFlash 2's taps are llama.cpp's reading of the draft
+(below), not SGLang's, and the 15-30% gap to the card could be that or truncation.
+
+**The DFlash 2 forward (done, `src/model/dflash2*`, generalised from Inkling's).** The converter of 59b71652 fails on this target (a `super()` in
+Qwen4Exp's `set_vocab`, fixed in a copy; the tokenizer dir had to be the compat one); GGUFs in `~/Software/eklow-data/qwen4/draft/gguf/` (BF16 sha256
+67b67f50..., Q8_0 8f614984..., llama-quantize). Config from the GGUF: 5 layers, 16 query heads over 2 (group 8: a new `attend` kernel instance,
+head 128, fp16 ring), rope 1e7, window 2048, **causal inside the block** (`dflash.attention.causal` true, model.py's `is_causal`: `block_causal` now
+set from the key for DFlash 2 too), `logit_scale` 1 accepted, selector rank 256 top 16, vocabulary 248,320 (the target's table and head: Q5_K rows,
+Q8_0 head, both usable as they are). Checks on fiona's card (`eklow-dflash-test`, `ref_torch_qwen4.py` = z-lab's model.py in fp32 on real target
+features from Q0's dumps, 75 / 128 / 256 rows, blocks of 8 and 5, window 2048 and 48): reference vs model.py hidden rel 2.5-5e-6, lattice 0.6-1.4e-6,
+12 of 12 greedy paths equal, no candidate differs; serving (Q8_0, int8 activations) vs exact is chaotic as in October (logits 3-4%), so judged by
+teacher-forced agreement with the text (`accept`): exact 0.324 / 0.354 / 0.217 tokens, serving 0.315 / 0.354 / 0.217 (those texts are prompts,
+hard to predict; this checks the arithmetic, not acceptance). The tap kernel (`dflash::mean_streams`) equals numpy's mean exactly.
+
+**What the draft needs of the engine (DFlash 2).**
+- Features: for every row the target runs, **the mean over the 4 hyper-connection streams of the residual after layers 19, 23, 27, 31, 35 (0-based,
+  after the layer's FFN combine: Q0's `l_last-L`, not `hc_combine-L`, which is mid-layer)**, fp32, `[row][5 x 2048]` in that order
+  (`dflash::mean_streams(src [rows][4][2048], ..., out, ld = 10240, col = tap * 2048)`). This is llama.cpp's `hc_stream_mean` of `t_layer_inp`
+  (ids 20..36 stored); the teacher-forced test on my texts could not tell it from single streams, the llama.cpp acceptance is the evidence.
+- Rows: prefill rows only for the last `reach()` = 2,048 positions of a prompt (earlier ones are never read); every decode and verify row. After a
+  verify with a accepted, `inject_rows` the first a + 1 rows (anchor and accepted drafts) at their positions; nothing to roll back in the draft
+  (its context never holds a rejected token). After a prefix-cache restore the ring is empty: either restart it there (a run may start past the
+  context end; acceptance dips for 2k tokens) or snapshot the ring (10 MiB a slot).
+- A verify of anchor + k drafts (k <= 7; the block is causal, so a shorter block gives the same earlier positions); the anchor's id and position per
+  slot; `Dflash2Target` = the target's `token_embd` (host table option) and its Q8_0 head on the card; mask token 248077 (from the GGUF).
+- Output: a `serve::Lattice` per block, walked with the engine's sampler (`serve::walk`), as for Inkling.
+
+## 2026-12-04 — Qwen 4's MTP head in the engine (branch qwen4/mtp = qwen4/q3 + qwen4/draft)
+
+**What it is.** llama.cpp's `graph_mtp` (qwen4exp.cpp at 59b71652) on the main GGUF's `blk.40`, as the draft of engine_qwen4. A *pair* is the target's
+final residual after row j (all four streams, `x_` at the end of `Engine::step`) and the token that follows it; stream s of the block's input is
+`eh_proj([enorm(e); hnorm_s(h_s)])`, then one trunk-style layer (hc_mix, QSA attention on the block's own K/V cell j, hc_combine, hc_mix, MoE + shared
+expert, hc_combine); `h'` = its streams, logits = target head(`hc_head`(h')) with the block's own head mixer. A drafted token is the next pair's token
+with h' as its h, at the next cell. Cell j is the pair of position j (llama.cpp's MTP cache holds the pairs in order from position 1; the rotary
+position is j + 1, which only matters relatively), so a slot's committed cells equal its target length, and a draft chain's cells are provisional.
+Code: `src/engine/mtp_qwen4.cpp` (new), a reference `model::qwen4_mtp_forward` (host fp32, qwen4.cpp), the driver `tools/engine_mtp_qwen4`.
+
+**API (engine_qwen4.hpp).** `Config::mtp`; `Engine::mtp_draft(feeds, pick)` with `MtpFeed{slot, n, next, k}`: feed the first n rows of the slot's chunk in
+the *last* `step()` (a prefill chunk's rows, or a verify block's accepted rows), `next` = the token after row n - 1 (the sampled one; -1 for a
+non-final prefill chunk: its last pair waits as a carry), k drafted tokens; returns per feed `MtpDraft{tokens[k], cand[k][16], logit[k][16]}` (each
+step's top 16 by logit; `pick(slot, step, cand, logit)` returns the index taken: 0 = argmax). One call batches all feeds (all slots) in one pass of pairs
+plus k - 1 chain passes of one row a slot. `mtp_active(slot)`, `mtp_cells(slot)`; tests: `set_mtp_dump`, `final_streams`.
+
+**Engine edits, exactly (for the integrator).**
+- `engine_qwen4.hpp`: `Config::mtp`; `Extras::hc_head_mtp` and `Extras::truncate_layer` (virtual, defaults throw / do nothing); the public MTP API above;
+  private members (`mtp_*`, `mx_ mh_ min_`, top-16 scratch) and `mtp_pass`, `mtp_top16`.
+- `engine_qwen4.cpp`: (1) the constructor loads layer `n_layer` like a trunk layer when `Config::mtp` (loops over `NLt`; `recurrent` false there) and the
+  block's `eh_proj`/`enorm`/`hnorm`; (2) `place_experts` counts the block as layer 40 of the placement (a 41st row of the profile if present, else the
+  average count of the trunk's experts); (3) `step()` stores the step's tokens and spans (`last_tokens_`, `last_spans_`) after `extras_->reserve` and
+  marks the slot's step unfed (a second step on an unfed slot turns its draft off); (4) `release`, `snapshot`, `restore` carry the MTP state
+  (cells, ok, carry row: 32 KB a snapshot; snapshot first rolls the block's provisional cells back).
+- `qsa_extras.cpp/.hpp`: `QsaConfig::mtp` adds layer 40 as one more QSA layer (own host K/V pool of the same pages, own pooled keys, caches, indexer rings);
+  `truncate`/the ring restore loop over the trunk's layers only (`n_trunk_`); `mtp_written_` apart from `written_`; new `truncate_layer(40, slot, cells)`
+  (the indexer ring and decode cache back to `cells`); `restore` sets `mtp_written_`. Merge risk with qwen4/qsa-acc: `truncate`, the constructor loop,
+  `attention`'s `written_` line.
+- `extras_qwen4.cpp/.hpp`: `with_mtp` ctor argument: the block's hc mixers and head mixer (Q5_K in the file, re-quantized to Q8_0 on the host for
+  `hc::make_mixer`: the added error is a fourth of the Q5_K grid's), `hc_head_mtp`, `hc_mix(layer = n_layer)`, `truncate_layer`.
+- `CMakeLists.txt`: `mtp_qwen4.cpp` in `eklow_qwen4_engine`, `eklow-engine-mtp-qwen4`.
+
+**Checks (fiona, the real profile, UD-Q4_K_M).**
+- The block against the host fp32 reference on the engine's own final residuals, Q0's 75-token prompt (74 pairs, all rows): logits rel L2 mean 2.3e-2,
+  typical 1-2e-2, worst 0.21 on 7 of 74 pairs (int8 activations and cold-expert rounding; the output streams the same: 1e-2); argmax equal 71/74.
+- The same on llama.cpp's residuals (Q0's `l_last-39`): argmax equal 61/74; but reference-on-engine-residuals against reference-on-llama.cpp's is 60/74,
+  i.e. the trunk's drift in the final residual (rel ~1e-2) moves the MTP's argmax as much as the block does. No llama.cpp MTP logits were dumped (the
+  oracle has no MTP context; `common/speculative.cpp` logs no drafts): the end-to-end check is acceptance, below.
+- **Acceptance in eklow against llama.cpp's, same prompts, greedy** (tokens a verify; llama.cpp = its in-file Q5_K MTP run, 59b71652, k=3, per request):
+  GSM8K 0/1/2: eklow 2.80 / 2.84 / 2.82, llama.cpp 2.80 / 2.89 / 2.81; house 01-04 (256 tokens; llama.cpp to the end of the turn): 2.45 / 2.56 / 2.64 / 2.60
+  against 2.29 / 2.50 / 2.61 / 2.56. Over 8 prompts a set, 256 tokens, k = 1 / 2 / 3: GSM8K 1.96 / 2.55 / 2.81 (llama.cpp k=1,2,3 16 requests: 1.96 / 2.57 / 2.82),
+  HumanEval 1.95 / 2.57 / 2.82 (1.93 / 2.48 / 2.68), MT-Bench 1.84 / 2.28 / 2.39 (1.85 / 2.27 / 2.38), house 1.93 / 2.38 / 2.58 (1.91 / 2.38 / 2.46-2.51).
+- Snapshot/restore with the draft (each prompt's prefill snapshotted once, restored for every k: the carry row, the cells and the ring come back): the runs
+  above, outputs consistent. Two slots in one verify step and one `mtp_draft` call: GSM8K pair identical to the solo runs (152 and 200 tokens, same steps);
+  a house pair diverges from its solo runs after 21-26 tokens with the same number of steps +-2 (the engine's 1-row / 2-slot numerics, not the draft's).
+
+**Verify cost by rows** (fiona, context 4,096, 10 reps, median ms; `rows`): plain decode (1 row) 39.6; a verify block of 1 / 2 / 3 / 4 / 5 / 6 / 7 / 8 rows
+41.9 / 55.5 / 64.3 / 69.1 / 80.7 / 89.8 / 106.0 / 107.3 (1.06 / 1.40 / 1.62 / 1.74 / 2.04 / 2.27 / 2.68 / 2.71 x a decode: close to Inkling's 1.27 / 1.74 / 2.41
+at 2 / 4 / 8 rows for the cheap rows, steeper after). The draft: feed 1 row + 1 / 2 / 3 drafts 3.8 / 7.7 / 11.4 ms (3.8 ms a pass).
+
+**k and the speed** (the same loop, `accept`, 8 prompts a set, 256 tokens, greedy; tokens a second including the draft and the feed; the plain decode of the
+same loop is 22-23 tok/s with the feed's 3.8 ms, ~25 tok/s without):
+
+| set | k=0 | k=1 | k=2 | k=3 | tokens a verify at k = 1 / 2 / 3 |
+|---|---|---|---|---|---|
+| GSM8K | 22.6 | 35.4 | 36.0 | 34.3 | 1.96 / 2.55 / 2.81 |
+| HumanEval | 23.5 | 37.2 | 38.3 | 36.2 | 1.95 / 2.57 / 2.82 |
+| MT-Bench | 21.7 | 31.8 | 31.0 | 28.2 | 1.84 / 2.28 / 2.39 |
+| house (8-22k prompts) | 22.4 | 33.8 | 32.6 | 30.4 | 1.93 / 2.38 / 2.58 |
+
+**Pick: k = 1 as the default (k = 2 within 1-4% on reasoning and code, 4% under it on house prompts, and its verifies are cheaper when two slots verify at
+once and the cold experts' union grows), over a plain decode of ~25 tok/s: house traffic ~33.8 tok/s = 1.35x, GSM8K / HumanEval 1.4-1.5x.** Expect less
+through the server: temperature 1 lowers the acceptance (llama.cpp: 1.80 against 1.91 at k=1, 2.27 against 2.46 at k=3 on house prompts), the grammar and
+sampler work between the verify and the draft call is on the critical path, and two slots decoding at once make a verify cost more than one slot's. The
+sampling needs the draft's q: `MtpDraft::cand/logit` are the top 16 (a lattice of one chain: p = softmax(logit / T) over them), enough for
+`serve::DraftBlock{top_k = 16, cand, q}`; picks by argmax make q a point mass (always accepted with probability p(d)).
+
+**What the scheduler (qwen4/server) calls, in order** (the shape of scheduler_gemma4's spec loop, with `Engine::mtp_draft` where it calls
+`draft->lattices` and no capture rows):
+1. Prefill chunk `c` of slot s (`Chunk`, no `verify`): `step`; then for a non-final chunk `mtp_draft({{s, n_rows, -1, 0}})`; for the final chunk, sample the first
+   token x from its logits (the sampler, grammar), then `mtp_draft({{s, n_rows, x, k}}, pick)` -> the first draft d_1..d_k. Every step of the slot must be
+   followed by its feed before the slot's next step, else `mtp_active(s)` turns false (no drafts until `release`/`restore`); a plain decode step is fed
+   as `{s, 1, next, k}` too.
+2. A round: `Chunk{s, pos, {anchor, d_1..d_k}, logits_rows = k + 1, verify = true}` (anchor = the last committed token, not yet run); `step`; `serve::verify`
+   with the rows' constraints (parser, tool grammar clones, as for Inkling) -> `accepted` m (drafts kept) and `next`; `Engine::accept(s, m + 1)` (the anchor's row
+   always stays); then `mtp_draft({{s, m + 1, next, k}}, pick)`. All slots of a step go in one `step` and one `mtp_draft` call (batched). Skip the call
+   (k = 0 still feeds) only when the request ends.
+3. Restore/rewind (prefix cache, `Engine::restore`): the MTP state returns with the snapshot (cells, carry); take snapshots only between a feed and the
+   next step (a snapshot of an unfed slot turns its draft off). A snapshot after the final prefill chunk's step must come after the feed.
+4. End of turn under the tool grammar (DECISIONS 2026-11-27): the draft proposes the end-of-turn token like any other; rows past an ended grammar are
+   unconstrained and only needed if the end token was accepted; nothing after the end token is kept; the request ends at the end token and its slot is released
+   (the draft's state goes with the slot). The first draft after a turn's end token needs no special case: the grammar's allowed set only constrains verify rows.
+5. Images (M-RoPE): the draft's rotary positions are text-like (`cell + 1 - rope_delta`); a slot whose context has images drafts a little worse (rows inside
+   an image span use the wrong rotary position); drafts never change the output.
+
+**Not done / open.** (1) k = 5+ and a sampled (T = 1) run through the engine: only llama.cpp's T = 1 acceptance exists. (2) The block's experts are placed as an
+average layer; with a measured routing profile of MTP steps they could be put by use (a 41st row in the profile: supported). (3) The 1-row against 2+-row
+numerics gap of Q3 (house pair above) is unchanged: verify rows are not bit-equal to plain decode, so a greedy sequence may differ from plain decoding.
+(4) The first cell after a restore of an unfed snapshot is not in the draft's context (the draft is off for that slot until release).
+(5) llama.cpp's MTP logits were not dumped (the oracle has no MTP context): the host reference follows `graph_mtp` line by line, and acceptance equals llama.cpp's.

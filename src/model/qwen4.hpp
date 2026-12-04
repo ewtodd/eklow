@@ -126,4 +126,11 @@ std::vector<float> qwen4_forward(const Qwen4Model& m, const std::vector<int32_t>
                                   const DumpSink* dump, std::vector<int32_t>* routing = nullptr,
                                   int max_layers = 0);
 
+
+// The MTP block (llama.cpp's graph_mtp, blk.<n_layer>) over pairs (h_t, x_{t+1}), t < T: `h` [T][hc][n_embd] the trunk's final residual
+// (Q0's l_last-<n_layer - 1>, or an engine's), `next` [T] the tokens after the rows. Cell t holds the pair of row t (the block's K/V),
+// so row t attends over the cells of the pairs before it as the trunk's QSA layers do. Returns the logits of the last `logits_rows`
+// pairs [row][vocab]; `h_out`, when given, receives the block's output streams [T][hc][n_embd] (the next pair's h in a chain).
+std::vector<float> qwen4_mtp_forward(const Qwen4Model& m, const std::vector<float>& h, const std::vector<int32_t>& next, int64_t logits_rows,
+                                     std::vector<float>* h_out = nullptr);
 }  // namespace eklow::model

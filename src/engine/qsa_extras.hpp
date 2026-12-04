@@ -18,6 +18,7 @@ struct QsaConfig {
   int64_t pool_positions = 300000;  // positions all slots share (rounded to blocks of 4)
   int64_t max_ctx = 262144;         // positions a slot may hold
   int cache_blocks = 2048;          // card cache a (layer, slot)
+  bool mtp = false;                 // also the MTP block (layer n_layer): its K/V in the same pool's pages, its own indexer ring and cache
   int64_t max_rows = 2048;          // rows a step may carry
   // Test hook: every query's picked logical blocks (n of them, unordered) as select made them, for (layer, slot, position).
   std::function<void(int layer, int slot, int64_t pos, const int32_t* blocks, int n)> on_picks;

@@ -64,9 +64,10 @@ class Qsa final : public Extras {
     pages_ = (c.pool_positions + kBlock - 1) / kBlock + 1;
     max_blocks_ = int((c.max_ctx + kBlock - 1) / kBlock) + 8;
     stride_ = max_blocks_ + 8;
-    for (int l = 0; l < mc.n_layer; ++l)
-      if (!mc.recurrent[size_t(l)]) {
-        if (mc.compress_ratio[size_t(l)] <= 0) throw std::runtime_error("qwen4 qsa extras: a full layer without QSA");
+    n_trunk_ = 0;
+    for (int l = 0; l < mc.n_layer + (c.mtp ? 1 : 0); ++l)
+      if (l == mc.n_layer || !mc.recurrent[size_t(l)]) {  // the MTP block (layer n_layer) is a QSA layer after the trunk
+        if (l < mc.n_layer && mc.compress_ratio[size_t(l)] <= 0) throw std::runtime_error("qwen4 qsa extras: a full layer without QSA");
         const std::string b = "blk." + std::to_string(l) + ".";
         LayerState s;
         s.layer = l;
@@ -92,6 +93,7 @@ class Qsa final : public Extras {
           if (!s.hist_rp.back()) throw std::runtime_error("qwen4 qsa extras: out of device memory");
           q.memset(s.hist_rp.back(), 0, size_t(3 * kHist) * 4);
         }
+        if (l < mc.n_layer) n_trunk_ = int(layers_.size()) + 1;
         layer_index_[l] = int(layers_.size());
         layers_.push_back(std::move(s));
       }
@@ -102,6 +104,8 @@ class Qsa final : public Extras {
     for (int64_t p = pages_ - 1; p >= 0; --p) free_.push_back(int32_t(p));
     refs_.assign(size_t(pages_), 0);
     written_.assign(size_t(c.n_slots), 0);
+    mtp_layer_ = c.mtp ? mc.n_layer : -1;
+    mtp_written_.assign(size_t(c.n_slots), 0);
     const int64_t R = c.max_rows;
     qfull_ = dev(R * 8192), k_ = dev(R * 512), v_ = dev(R * 512), kraw_ = dev(R * 128), qraw_ = dev(R * 512);
     qo_ = dev(R * 4096), go_ = dev(R * 4096);
@@ -144,6 +148,7 @@ class Qsa final : public Extras {
     for (int32_t p : ptab_host_[size_t(slot)]) unref(p);
     ptab_host_[size_t(slot)].clear();
     written_[size_t(slot)] = 0;
+    mtp_written_[size_t(slot)] = 0;
     for (auto& s : layers_) {
       reset_cache(q_, s.cache[size_t(slot)]);
       s.step[size_t(slot)] = 0;
@@ -228,6 +233,7 @@ class Qsa final : public Extras {
     }
     q_.wait();
     written_[size_t(slot)] = pos;
+    mtp_written_[size_t(slot)] = pos;
   }
 
   void truncate(int slot, int64_t pos) override {
@@ -247,27 +253,48 @@ class Qsa final : public Extras {
     q_.wait();
     for (size_t b = size_t(keep); b < pt.size(); ++b) unref(pt[b]);
     pt.resize(size_t(keep));
-    for (auto& L : layers_) invalidate_blocks(L.cache[size_t(slot)], pos / kBlock, old / kBlock + 2);
+    for (int li = 0; li < n_trunk_; ++li) invalidate_blocks(layers_[size_t(li)].cache[size_t(slot)], pos / kBlock, old / kBlock + 2);
     if (pos % kBlock != 0) {
       const size_t b = size_t(pos / kBlock);
       if (cow) {
         const int32_t src = pt[b], dst = take_page();
-        for (auto& L : layers_) std::memcpy(L.host.data + int64_t(dst) * kPageBytes, L.host.data + int64_t(src) * kPageBytes, kPageBytes);
+        for (auto& L : layers_) std::memcpy(L.host.data + int64_t(dst) * kPageBytes, L.host.data + int64_t(src) * kPageBytes, kPageBytes);  // (every layer's, the MTP block's too)
         unref(src);
         pt[b] = dst;
         q_.memcpy(ptab_dev_[size_t(slot)] + b, &pt[b], 4);
       }
       // the ring holds the raw keys of the block in progress: the rolled-back rows' keys may have replaced the ones before `pos`
-      for (auto& L : layers_)
+      for (int li = 0; li < n_trunk_; ++li) {
+        LayerState& L = layers_[size_t(li)];
         for (int64_t p = pos - pos % kBlock; p < pos; ++p)
           q_.memcpy(L.idx[size_t(slot)].ring + (p % kBlock) * kIdxDim, L.hist[size_t(slot)] + (p % kHist) * kIdxDim, kIdxDim * 4);
-      for (auto& L : layers_)
         for (int c = 0; c < 3; ++c) q_.memcpy(L.idx[size_t(slot)].ring_pos + c, L.hist_rp[size_t(slot)] + c * kHist + (pos - pos % kBlock) % kHist, 4);
+      }
     }
     q_.wait();
     written_[size_t(slot)] = pos;
   }
 
+
+  // The MTP layer's cells >= `cells` of the slot are forgotten (the draft chain's provisional pairs): their K/V are overwritten by the next
+  // pairs, so what goes back is the indexer's ring (the keys of the block in progress) and the decode cache's entries.
+  void truncate_layer(int layer, int slot, int64_t cells) override {
+    if (layer != mtp_layer_) throw std::runtime_error("qwen4 qsa extras: truncate_layer is the MTP layer's");
+    LayerState& L = layers_[size_t(layer_index_.at(layer))];
+    const int64_t old = mtp_written_[size_t(slot)];
+    if (cells > old) throw std::runtime_error("qwen4 qsa extras: truncate_layer past the layer's cells");
+    if (cells == old) return;
+    if (cells % kBlock != 0 && cells - cells % kBlock < old - kHist) throw std::runtime_error("qwen4 qsa extras: MTP truncate deeper than the indexer's kept keys");
+    q_.wait();
+    invalidate_blocks(L.cache[size_t(slot)], cells / kBlock, old / kBlock + 2);
+    if (cells % kBlock != 0) {
+      for (int64_t p = cells - cells % kBlock; p < cells; ++p)
+        q_.memcpy(L.idx[size_t(slot)].ring + (p % kBlock) * kIdxDim, L.hist[size_t(slot)] + (p % kHist) * kIdxDim, kIdxDim * 4);
+      for (int c = 0; c < 3; ++c) q_.memcpy(L.idx[size_t(slot)].ring_pos + c, L.hist_rp[size_t(slot)] + c * kHist + (cells - cells % kBlock) % kHist, 4);
+    }
+    q_.wait();
+    mtp_written_[size_t(slot)] = cells;
+  }
   void attention(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* qkv, float* att) override {
     auto it = layer_index_.find(layer);
     if (it == layer_index_.end()) throw std::runtime_error("qwen4 qsa extras: not a QSA layer");
@@ -282,7 +309,8 @@ class Qsa final : public Extras {
       // pages for the blocks the chunk reaches, the slot's page table
       ensure_pages(ch.slot, ch.start_pos + ch.n);
       const int32_t* ptab = ptab_dev_[size_t(ch.slot)];
-      written_[size_t(ch.slot)] = ch.start_pos + ch.n;
+      if (layer == mtp_layer_) mtp_written_[size_t(ch.slot)] = ch.start_pos + ch.n;
+      else written_[size_t(ch.slot)] = ch.start_pos + ch.n;
       // the indexer's projections of the chunk's rows, on the matrix units in fp16
       act_.k = E;
       xmx::quantize(q, cur + ch.row0 * E, ch.n, act_, true);
@@ -419,6 +447,8 @@ class Qsa final : public Extras {
   std::vector<std::vector<int32_t>> ptab_host_;
   std::vector<int32_t> free_, refs_;
   std::vector<int64_t> written_;  // per slot: positions whose K/V the pool holds
+  std::vector<int64_t> mtp_written_;  // per slot: cells the MTP layer holds (its pairs: cell j is the pair of position j)
+  int mtp_layer_ = -1, n_trunk_ = 0;
   std::vector<void*> owned_;
   float *qfull_, *k_, *v_, *kraw_, *qraw_, *qo_, *go_, *scores_;
   int32_t *sel_, *nsel_, *ts_, *tc_, *slots_, *miss_;
