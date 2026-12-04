@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Check eklow's Inkling 2 chat template port against llama.cpp c74c71a6 (the M0 ground truth and fresh oracle runs) and
+"""Check eklow's Qwen 4 chat template port against llama.cpp 59b71652 (the Q0 ground truth and fresh oracle runs) and
 report where Python's Jinja2, in Hugging Face's environment, differs from llama.cpp.
 
-  chat_compare.py EKLOW_CHAT GGUF M0_DIR TEMPLATE.jinja [--oracle BIN --fuzz N --seed S --work DIR]
+  chat_compare.py EKLOW_CHAT GGUF Q0_DIR TEMPLATE.jinja [--oracle BIN --fuzz N --seed S --work DIR]
 
-  1. M0: every request of M0_DIR/cases.json against chat.json: the rendered prompt byte for byte, the same cases raising
+  1. Q0: every request of Q0_DIR/cases.json against chat.json: the rendered prompt byte for byte, the same cases raising
      (and the error text the template raised), generation_prompt, and the token ids (eklow tokenizes request text without
      special tokens: llama.cpp parses them everywhere, so a request that holds "<|" is only checked to decode back to the
      prompt, and counted).
@@ -54,13 +54,18 @@ def template_error(err):
 
 
 def deliberate(request):
-    """eklow ignores chat_template_kwargs other than reasoning_effort; llama.cpp lets "messages" or "tools" replace the request's."""
+    """eklow ignores chat_template_kwargs other than the template's own (enable_thinking, reasoning_effort, preserve_thinking,
+    preserve_reasoning); llama.cpp lets "messages" or "tools" replace the request's."""
     kw = request.get("chat_template_kwargs")
     return isinstance(kw, dict) and ("messages" in kw or "tools" in kw)
 
 
+SPECIAL_RE = re.compile(r"<\|(?:endoftext|im_start|im_end|object_ref_start|object_ref_end|box_start|box_end|quad_start|quad_end|vision_start|vision_end|vision_pad|image_pad|video_pad|fim_prefix|fim_middle|fim_suffix|fim_pad|repo_name|file_sep|audio_start|audio_end|audio_pad)\|>|</?(?:tool_call|tool_response|think)>|<tts_(?:pad|text_bos|text_eod|text_bos_single)>")
+
+
 def has_special_text(request):
-    return "<|" in json.dumps(request, ensure_ascii=False)
+    """Request text llama.cpp reads as special tokens (and eklow, which tokenizes request text as text, does not)."""
+    return bool(SPECIAL_RE.search(json.dumps(request, ensure_ascii=False)))
 
 
 # ---- Python's Jinja2 in Hugging Face's environment ------------------------------------------------------------------------
@@ -229,27 +234,29 @@ def compare_eklow(requests, llama, eklow, tok_decode=None, label=""):
 
 def special_text_gate(a, n=300):
     """Requests whose text holds special-token strings: llama.cpp reads them as the tokens, eklow as text. For a single user
-    message the expected ids are llama.cpp's own: the prompt up to the message's text block, llama.cpp's tokens of the text
-    with special tokens not parsed (--tokenize "plain"), and the block's end."""
+    message the expected ids are llama.cpp's own: the prompt up to the user turn's <|im_start|>, llama.cpp's tokens of
+    "user\\n" + the text with special tokens not parsed (--tokenize "plain": the stretch between two added tokens is split as
+    one string), and the prompt from the turn's <|im_end|> on."""
     import random
     rng = random.Random(5)
-    names = [t for t in chat_fuzz.SPECIALS] + ["<|unused_200007|>", "<|begin_of_text|>", "<|content_image|>", "<|not_special|>", "<|", "|>"]
+    names = [t for t in chat_fuzz.SPECIALS] + ["<|not_special|>", "<|", "|>", "<think", "<tool_call", "[PAD248077]"]
     texts = []
     for _ in range(n):
         texts.append("".join(rng.choice(names + chat_fuzz.WORDS + ["é", "ü", "ß", "—"] + [" ", "\n", "  "]) for _ in range(rng.randint(1, 12))))
     reqs = [{"messages": [{"role": "user", "content": t}]} for t in texts]
     base = [{"messages": [{"role": "user", "content": ""}]}]
     ll = run_oracle(a.oracle, a.gguf, base, os.path.join(a.work, "special-base"))[0]["prompt_tokens"]
-    prefix = ll[:-1]  # up to <|message_user|><|content_text|>; the last token is <|end_message|>
+    starts = [i for i, t in enumerate(ll) if t == 248045]
+    prefix = ll[:starts[-2] + 1]  # up to the user turn's <|im_start|>
+    suffix = ll[len(ll) - 1 - ll[::-1].index(248046):]  # from the user turn's <|im_end|>: the last one
     spath = os.path.join(a.work, "special-strings.json")
-    json.dump(texts, open(spath, "w", encoding="utf-8"), ensure_ascii=False)
+    json.dump(["user\n" + t for t in texts], open(spath, "w", encoding="utf-8"), ensure_ascii=False)
     opath = os.path.join(a.work, "special-tokens.json")
     subprocess.run([a.oracle, "--model", a.gguf, "--tokenize", spath, "--out", opath], check=True, capture_output=True,
                    env=dict(os.environ, LD_LIBRARY_PATH="/run/opengl-driver/lib"))
-    # (the oracle writes each token's piece too, and fails on a piece that is half a character: the texts avoid such tokens)
     plain = json.load(open(opath, encoding="utf-8"))
     ek = run_eklow(a.eklow_chat, a.gguf, reqs)
-    bad = sum(1 for p, e in zip(plain, ek) if e["ids"] != prefix + p["plain"] + [ll[-1]] or not e["roundtrip"])
+    bad = sum(1 for p, e in zip(plain, ek) if e["ids"] != prefix + p["plain"] + suffix or not e["roundtrip"])
     print("special-token text in a user message: %d requests, eklow's ids = the prompt around llama.cpp's plain tokens of the text in all but %d" % (n, bad))
     return bad
 
@@ -258,7 +265,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("eklow_chat")
     ap.add_argument("gguf")
-    ap.add_argument("m0")
+    ap.add_argument("q0")
     ap.add_argument("template")
     ap.add_argument("--oracle")
     ap.add_argument("--fuzz", type=int, default=0)
@@ -267,14 +274,14 @@ def main():
     a = ap.parse_args()
     failed = False
 
-    # 1. M0
-    cases = json.load(open(os.path.join(a.m0, "cases.json"), encoding="utf-8"))
-    ref = json.load(open(os.path.join(a.m0, "chat.json"), encoding="utf-8"))
+    # 1. Q0
+    cases = json.load(open(os.path.join(a.q0, "cases.json"), encoding="utf-8"))
+    ref = json.load(open(os.path.join(a.q0, "chat.json"), encoding="utf-8"))
     reqs = [c["request"] for c in cases]
     ek = run_eklow(a.eklow_chat, a.gguf, reqs)
     bad, special = compare_eklow(reqs, ref, ek)
     n_err = sum("error" in r for r in ref)
-    print("M0 cases: %d requests (%d raise in llama.cpp, %d carry special-token text), %d differences" % (len(reqs), n_err, special, len(bad)))
+    print("Q0 cases: %d requests (%d raise in llama.cpp, %d carry special-token text), %d differences" % (len(reqs), n_err, special, len(bad)))
     for i, why in bad[:10]:
         print("  %s: %s" % (cases[i]["id"], why))
     failed |= bool(bad)
@@ -300,7 +307,7 @@ def main():
             kinds["rendered" if "error" not in r else ("template raised" if template_error(r["error"]) is not None else "refused before the template")] += 1
         print("fuzz seed %d: %d random requests and %d hand-written edge cases (%s; %d carry special-token text), %d differences" % (
             a.seed, n_random, len(reqs) - n_random, ", ".join("%d %s" % (v, k) for k, v in sorted(kinds.items())), special, len(bad)))
-        for i, why in bad[:15]:
+        for i, why in bad[:40]:
             print("  #%d: %s\n      %s" % (i, why, json.dumps(reqs[i], ensure_ascii=False)[:300]))
         failed |= bool(bad)
 

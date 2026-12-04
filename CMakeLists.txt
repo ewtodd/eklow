@@ -44,6 +44,7 @@ endfunction()
 add_library(eklow_text STATIC
   src/text/chat_gemma4.cpp
   src/text/chat_inkling.cpp
+  src/text/chat_qwen4.cpp
   src/text/pyfmt.cpp
   src/text/tokenizer.cpp
   src/text/output_parser_gemma4.cpp
@@ -207,6 +208,9 @@ target_link_libraries(eklow-grammar-test-inkling PRIVATE eklow_grammar_inkling)
 
 add_executable(eklow-chat-inkling tools/chat_inkling/main.cpp)
 target_link_libraries(eklow-chat-inkling PRIVATE eklow_text)
+
+add_executable(eklow-chat-qwen4 tools/chat_qwen4/main.cpp)
+target_link_libraries(eklow-chat-qwen4 PRIVATE eklow_text)
 
 add_executable(eklow-chat-gemma4 tools/chat_gemma4/main.cpp)
 target_link_libraries(eklow-chat-gemma4 PRIVATE eklow_text)
