@@ -1,6 +1,7 @@
 #include "engine/qsa_extras.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -156,6 +157,9 @@ class Qsa final : public Extras {
     q.wait();
   }
   ~Qsa() override {
+    if (host_time_)
+      for (int n = 0; n < 10; ++n)
+        if (host_stats_[n].calls) std::fprintf(stderr, "qsa host time: %s%d rows: %.1f us a layer call, %.1f kernels, %ld calls\n", n == 9 ? ">" : "", n == 9 ? 8 : n, host_stats_[n].us / host_stats_[n].calls, double(host_stats_[n].kernels) / host_stats_[n].calls, host_stats_[n].calls);
     q_.wait();
     for (auto& s : layers_) {
       free_host_pool(q_, s.host);
@@ -328,7 +332,17 @@ class Qsa final : public Extras {
     q_.wait();
     mtp_written_[size_t(slot)] = cells;
   }
+  // EKLOW_QSA_HOSTTIME=1: the host time of each attention() call (submission only) and the kernels it submitted, printed at exit by call size
   void attention(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* qkv, float* att) override {
+    if (!host_time_) return attention_impl(q, layer, rows, cur, qkv, att);
+    const long l0 = g_launches;
+    const auto t0 = std::chrono::steady_clock::now();
+    attention_impl(q, layer, rows, cur, qkv, att);
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    auto& h = host_stats_[rows.n > 8 ? 9 : int(rows.n)];
+    h.calls += 1, h.us += us, h.kernels += g_launches - l0;
+  }
+  void attention_impl(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* qkv, float* att) {
     auto it = layer_index_.find(layer);
     if (it == layer_index_.end()) throw std::runtime_error("qwen4 qsa extras: not a QSA layer");
     LayerState& L = layers_[size_t(it->second)];
@@ -533,6 +547,8 @@ class Qsa final : public Extras {
   std::vector<void*> owned_;
   float *kraw_, *qraw_, *qo_, *go_, *scores_;
   sycl::half* qb_;
+  bool host_time_ = std::getenv("EKLOW_QSA_HOSTTIME") != nullptr;
+  struct HostStat { long calls = 0, kernels = 0; double us = 0; } host_stats_[10];
   int32_t *sel_, *nsel_, *ts_, *tc_, *slots_, *tslot_, *miss_;
   uint8_t* stage_;
   int64_t stage_blocks_ = 0;

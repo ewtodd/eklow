@@ -16,10 +16,12 @@ namespace eklow::qsa {
 
 std::vector<sycl::event>* g_event_log = nullptr;
 int g_attx_dbg = 0, g_attx_var = 0, g_attx_splits = 0;
+long g_launches = 0;
 
 namespace {
 
 inline void note(sycl::event e) {
+  ++g_launches;
   if (g_event_log) g_event_log->push_back(e);
 }
 inline float sigmoidf(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
