@@ -330,3 +330,7 @@ target_link_libraries(eklow_cpu PUBLIC Threads::Threads)
 add_executable(eklow-cpu-expert-test tools/cpu_expert_test/main.cpp)
 target_compile_options(eklow-cpu-expert-test PRIVATE -O2 -mavx2 -mfma -mf16c)
 target_link_libraries(eklow-cpu-expert-test PRIVATE eklow_cpu eklow_host)
+
+# Qwen 4 35B-A3B's image rows and M-RoPE positions (model/image_rows.hpp): constructed cases and llama.cpp's own (host code only).
+add_executable(eklow-qwen4-image-pos-test tools/qwen4_image_pos_test/main.cpp)
+target_include_directories(eklow-qwen4-image-pos-test PRIVATE src)
