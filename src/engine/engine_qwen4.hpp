@@ -371,6 +371,9 @@ class Engine {
   bool mtp_count_ = false;
   std::vector<int64_t> mtp_counts_;
   double cold_wait_ms_ = 0, cold_cpu_ms_ = 0;  // EKLOW_STEP_TIMING: a step's host time waiting for the routing, and in the CPU experts
+  sycl::event card_done_;
+  int cold_layers_ = 0, cold_cpu_last_ = 0;
+  double cold_card_late_ms_ = 0;
   float* xalt_ = nullptr;  // the second residual buffer of the fused mixes (kFuseRows rows)
   static constexpr int64_t kFuseRows = 16;
   float *x_ = nullptr, *cur_ = nullptr, *inj_ = nullptr, *o_ = nullptr, *f_ = nullptr, *fm_ = nullptr, *sh_ = nullptr, *sg_ = nullptr;

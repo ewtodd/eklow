@@ -510,6 +510,15 @@ void Engine::cold(const Layer& L, int64_t T, sycl::event packed) {
       for (int64_t e = 0; e < E; ++e) row[e] += w * y[e];
     }
   }
+  if (timing) {  // the card had finished the hot and shared experts when the CPU's rows were ready (the CPU was the last), or the CPU waited for it
+    ++cold_layers_;
+    if (card_done_.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete) ++cold_cpu_last_;
+    else {
+      const auto tw0 = std::chrono::steady_clock::now();
+      card_done_.wait();
+      cold_card_late_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+    }
+  }
   // the card adds the rows straight from pinned host memory
   ref::add(q_, fm_, hrows_, T * E, fm_);
   if (timing) {
@@ -800,6 +809,9 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     };
     const bool early = opt_.shared_early && cold_cpu;
     if (early) shared();
+    // EKLOW_STEP_TIMING: a barrier that completes when the card has done the hot experts and the shared expert, to see at the end of the CPU's work
+    // whether the card or the CPU was the last (cold() counts it)
+    if (step_timing && cold_cpu) card_done_ = q_.ext_oneapi_submit_barrier();
     if (cold_cpu) cold(L, T, packed);
     mark("moe_cold");
     emit(nm("ffn_moe_out", il), fm_, {E, T});
@@ -851,6 +863,8 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   if (step_timing) {
     std::fprintf(stderr, "step: the layers were submitted after %.2f ms\n", std::chrono::duration<double, std::milli>(t_submitted - t_step0).count());
     std::fprintf(stderr, "step: cold rows: the host waited %.2f ms for the card's routing and spent %.2f ms on the CPU experts\n", cold_wait_ms_, cold_cpu_ms_);
+    std::fprintf(stderr, "step: of %d layers with cold experts the CPU finished last in %d; the CPU's rows waited %.2f ms for the card\n", cold_layers_, cold_cpu_last_, cold_card_late_ms_);
+    cold_layers_ = cold_cpu_last_ = 0, cold_card_late_ms_ = 0;
     cold_wait_ms_ = cold_cpu_ms_ = 0;
   }
   if (step_timing)
