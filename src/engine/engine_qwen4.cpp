@@ -108,6 +108,13 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   pending_.assign(size_t(c_.n_slots), 0);
   rope_delta_.assign(size_t(c_.n_slots), 0);
   accepted_.assign(size_t(c_.n_slots), -1);
+  // EKLOW_PLACEMENT_LOG: the card's free memory at the constructor's stages (what the side models, the Extras, the dense weights and the workspace took)
+  const bool mem_log = std::getenv("EKLOW_PLACEMENT_LOG") != nullptr;
+  auto mem = [&](const char* what) {
+    if (!mem_log) return;
+    if (const std::optional<uint64_t> f = rt::free_memory(q_.get_device())) std::fprintf(stderr, "engine memory: %.0f MB free %s\n", double(*f) / 1e6, what);
+  };
+  mem("at the engine's start (after the side models and the Extras)");
   auto need = [&](const std::string& name) -> const gguf::Tensor& {
     const gguf::Tensor* t = m.tensor(name);
     if (!t) throw std::runtime_error(m.gguf().path() + ": missing tensor " + name);
@@ -226,6 +233,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
     mh_ = dev(B * HCD);
     min_ = dev(B * 2 * E);   // [rows * hc][2 n_embd]: B rows
   }
+  mem("after the dense weights");
   sycl::free(staging, q_);
   gcache_ = gdn::alloc_cache(q_, n_gdn, c_.n_slots, c_.max_pending);
   gscratch_ = gdn::alloc_scratch(q_, B + int64_t(c_.n_slots) * c_.max_pending);
@@ -281,7 +289,9 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   act_ssm_ = xmx::alloc_activations(q_, B, INNER);
   act_sh_ = xmx::alloc_activations(q_, B, cfg_.n_ff_shexp);
   moe_scratch_ = moe::reserve(q_, B, cfg_.n_expert_used, E, cfg_.n_ff_exp);
+  mem("after the workspace, before the experts");
   place_experts(m);
+  mem("after the experts");
   if (n_cold_ > 0) {
     const int64_t NU = cfg_.n_expert_used;
     hx_ = sycl::malloc_host<float>(size_t(B * E), q_);

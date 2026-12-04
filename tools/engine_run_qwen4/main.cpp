@@ -619,7 +619,9 @@ int main(int argc, char** argv) {
           c.start_pos = N + i;
           c.tokens.assign(ids.begin() + i, ids.begin() + i + n);
           c.logits_rows = n;
-          const bool trace_now = std::getenv("EKLOW_TRACE") && rows == 1 && i == 10;
+          static bool traced = false;
+          const bool trace_now = std::getenv("EKLOW_TRACE") && !traced && i >= 10;
+          traced |= trace_now;
           if (trace_now) q.wait(), g_tr.names.clear(), g_tr.on = true;
           const auto ts = std::chrono::steady_clock::now();
           const std::vector<float> lg = eng.step({c});
