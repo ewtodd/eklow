@@ -386,7 +386,8 @@ int main(int argc, char** argv) {
           st.exact += mine == ref;
           st.n += 1;
         };
-        qc.on_stage = [&](const std::string& nm, int layer, int, int64_t pos0, int n, const std::vector<float>& d) {
+        // the stage hook reads q and the attention back synchronously a layer: only for the per-stage table (--verbose / EKLOW_STAGE_CHECK=1), never in a timing run
+        if (verbose || std::getenv("EKLOW_STAGE_CHECK")) qc.on_stage = [&](const std::string& nm, int layer, int, int64_t pos0, int n, const std::vector<float>& d) {
           if (stage_cb) stage_cb(nm, layer, pos0, n, d);
         };
         if (want_picks) qc.on_misses = [&](int, int, int64_t, int m) { miss_total += m; ++miss_steps; };
@@ -573,7 +574,10 @@ int main(int argc, char** argv) {
       c.logits_rows = std::max<int64_t>(0, std::min<int64_t>(cur_n, s + cur_n - (N - logits)));
 
       const auto ts = std::chrono::steady_clock::now();
+      const bool trace_now = std::getenv("EKLOW_TRACE") && s == 4096;  // the second chunk of the prompt (SYCL_UR_USE_LEVEL_ZERO_V2=0)
+      if (trace_now) q.wait(), g_tr.names.clear(), g_tr.on = true;
       const std::vector<float> lg = eng.step({c}, predump ? nullptr : &sink, teacher_on || teacher_attn ? &teacher : nullptr);
+      if (trace_now) q.wait(), g_tr.on = false, tracer_print();
       if (!lg.empty() && q0.has("result_output")) {
         const int64_t V = mc.n_vocab, R = c.logits_rows;
         const std::vector<float> ref = q0.rows("result_output", s + cur_n - R, R);
