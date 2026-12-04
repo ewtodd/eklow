@@ -17,7 +17,7 @@ inline void note(sycl::event e) {
 }
 
 constexpr int kSplits = 16;      // K slices of the decode down kernel: 512 elements (16 tiles) each, always inside one stream
-constexpr int kRmax = 4;  // rows a decode kernel takes (1, 2 or up to 4 in one pass: the weights are read once); more rows (up to kDecodeRows) are further passes
+constexpr int kRmax = 2;  // rows a decode kernel takes; more rows (up to kDecodeRows) are further passes (a 4-row pass measured 111 us against 106 for two of 2: not better)
 constexpr int kNdown = 264;      // the decode kernels' rows of down_inject: 33 groups of 8 (260 used)
 constexpr int kSlice = kDim / kSplits;
 
@@ -497,8 +497,7 @@ void mix(sycl::queue& q, const Mixer& m, const float* x_in, const Pre* pre, int6
       float* mo = mixed + r0 * kEmbd;
       float* ij = inject ? inject + r0 * kStreams : nullptr;
       if (r == 1) mix_decode<1>(q, m, xi, pre ? &p : nullptr, r, s, mo, ij);
-      else if (r == 2) mix_decode<2>(q, m, xi, pre ? &p : nullptr, r, s, mo, ij);
-      else mix_decode<4>(q, m, xi, pre ? &p : nullptr, r, s, mo, ij);
+      else mix_decode<2>(q, m, xi, pre ? &p : nullptr, r, s, mo, ij);
     }
     return;
   }
