@@ -850,11 +850,11 @@ inline void put_half(uint8_t* p, sycl::half h) {
 }
 
 template <Format F>
-inline void build_record(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o);
+inline void build_record(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8);
 
 template <>
-inline void build_record<Format::NVFP4>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
-  for (int n = 0; n < 8; ++n) {
+inline void build_record<Format::NVFP4>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8) {
+  for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(s) * 36;
     for (int h = 0; h < 4; ++h) {
       o[h * 8 + n] = blk[h] == 0x7f ? 0 : blk[h];
@@ -878,8 +878,8 @@ inline void build_record<Format::NVFP4>(const uint8_t* raw, uint64_t row_bytes, 
 }
 
 template <>
-inline void build_record<Format::Q8_0>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
-  for (int n = 0; n < 8; ++n)
+inline void build_record<Format::Q8_0>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8) {
+  for (int n = n0; n < n1; ++n)
     for (int bb = 0; bb < 2; ++bb) {
       const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(2 * s + bb) * 34;
       o[(bb * 8 + n) * 2] = blk[0];
@@ -891,9 +891,9 @@ inline void build_record<Format::Q8_0>(const uint8_t* raw, uint64_t row_bytes, i
 }
 
 template <>
-inline void build_record<Format::Q5_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
+inline void build_record<Format::Q5_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8) {
   const int sbk = s / 4, j64 = s % 4;
-  for (int n = 0; n < 8; ++n) {
+  for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 176;
     const float d = float(half_of(blk)), dmin = float(half_of(blk + 2));
     const uint8_t *sc = blk + 4, *qh = blk + 16, *qs = blk + 48;
@@ -936,9 +936,9 @@ inline void scale_min_k4(int j, const uint8_t* sc, int& scv, int& mv) {
 }
 
 template <>
-inline void build_record<Format::Q4_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
+inline void build_record<Format::Q4_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8) {
   const int sbk = s / 4, j64 = s % 4;
-  for (int n = 0; n < 8; ++n) {
+  for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 144;
     const float d = float(half_of(blk)), dmin = float(half_of(blk + 2));
     const uint8_t *sc = blk + 4, *qs = blk + 16;
@@ -969,9 +969,9 @@ inline int q6_code(const uint8_t* blk, int v) {
 }
 
 template <>
-inline void build_record<Format::Q6_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
+inline void build_record<Format::Q6_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8) {
   const int sbk = s / 4, j64 = s % 4;
-  for (int n = 0; n < 8; ++n) {
+  for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 210;
     const float d = float(half_of(blk + 208));
     const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
@@ -994,9 +994,9 @@ inline void build_record<Format::Q6_K>(const uint8_t* raw, uint64_t row_bytes, i
 }
 
 template <>
-inline void build_record<Format::IQ4_XS>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
+inline void build_record<Format::IQ4_XS>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8) {
   const int sbk = s / 4, j64 = s % 4;
-  for (int n = 0; n < 8; ++n) {
+  for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 136;
     const float d = float(half_of(blk));
     const uint16_t sh = uint16_t(blk[2] | (blk[3] << 8));
@@ -1020,9 +1020,20 @@ inline void build_record<Format::IQ4_XS>(const uint8_t* raw, uint64_t row_bytes,
 // `count` experts from raw (device, expert x at raw + x * raw_stride) into dst (expert x at dst + x * dst_stride).
 template <Format F>
 void repack_group(sycl::queue& q, const uint8_t* raw, uint64_t raw_stride, uint64_t row_bytes, int64_t k, int64_t n, int cg,
-                  bool interleave, uint8_t* dst, uint64_t dst_stride, int count) {
+                  bool interleave, uint8_t* dst, uint64_t dst_stride, int count, bool by_n = false) {
   const int kst = int(k / kStepK), nrec = int(n / 8) * kst, n_i = int(n);
   constexpr int REC = Fd<F>::REC;
+  if (by_n) {
+    // a work-item a record and output column (the columns write disjoint bytes of the record): the destination is cleared first
+    q.memset(dst, 0, size_t(count) * dst_stride);
+    q.parallel_for(sycl::range<2>(size_t(count), size_t(nrec) * 8), [=](sycl::id<2> id) {
+      const int x = int(id[0]), rec = int(id[1] / 8), col = int(id[1] % 8);
+      const int c = rec % cg, t = rec / cg, s = t % kst, u = t / kst, cgi = u * cg + c;
+      const int64_t row0 = interleave ? (cgi % 2 == 0 ? 8 * (cgi / 2) : n_i / 2 + 8 * (cgi / 2)) : 8 * int64_t(cgi);
+      build_record<F>(raw + uint64_t(x) * raw_stride, row_bytes, row0, s, dst + uint64_t(x) * dst_stride + uint64_t(rec) * REC, col, col + 1);
+    });
+    return;
+  }
   q.parallel_for(sycl::range<2>(size_t(count), size_t(nrec)), [=](sycl::id<2> id) {
     const int x = int(id[0]), rec = int(id[1]);
     const int c = rec % cg, t = rec / cg, s = t % kst, u = t / kst, cgi = u * cg + c;
@@ -1034,14 +1045,14 @@ void repack_group(sycl::queue& q, const uint8_t* raw, uint64_t raw_stride, uint6
 }
 
 void repack_dispatch(sycl::queue& q, Format f, const uint8_t* raw, uint64_t raw_stride, uint64_t row_bytes, int64_t k, int64_t n, int cg, bool interleave,
-                     uint8_t* dst, uint64_t dst_stride, int count) {
+                     uint8_t* dst, uint64_t dst_stride, int count, bool by_n = false) {
   switch (f) {
-    case Format::NVFP4: return repack_group<Format::NVFP4>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count);
-    case Format::Q5_K: return repack_group<Format::Q5_K>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count);
-    case Format::Q8_0: return repack_group<Format::Q8_0>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count);
-    case Format::Q4_K: return repack_group<Format::Q4_K>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count);
-    case Format::Q6_K: return repack_group<Format::Q6_K>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count);
-    case Format::IQ4_XS: return repack_group<Format::IQ4_XS>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count);
+    case Format::NVFP4: return repack_group<Format::NVFP4>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+    case Format::Q5_K: return repack_group<Format::Q5_K>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+    case Format::Q8_0: return repack_group<Format::Q8_0>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+    case Format::Q4_K: return repack_group<Format::Q4_K>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+    case Format::Q6_K: return repack_group<Format::Q6_K>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+    case Format::IQ4_XS: return repack_group<Format::IQ4_XS>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
   }
 }
 
@@ -1221,6 +1232,7 @@ sycl::event ColdStager::stage(const Layer& L, uint8_t* dst, const ref::Weight& g
   Impl& m = *p_;
   region_free.wait();
   static const int skip = env_int("EKLOW_STAGER_SKIP", 0);  // timing only: 1 no host copy, 2 no repack, 4 no DMA
+  static const bool byn = env_int("EKLOW_STAGER_BYN", 1) != 0;
   if (L.slot_of_offset) m.ce.copy(dst + L.slot_of_offset, slot_of_pinned, size_t(L.n_expert) * 4);
   const uint64_t gu_stride = 2 * gate_stride;
   const int64_t n = int64_t(src.size());
@@ -1256,9 +1268,9 @@ sycl::event ColdStager::stage(const Layer& L, uint8_t* dst, const ref::Weight& g
     m.q.ext_oneapi_submit_barrier({m.ce.event(f)});
     if (!(skip & 2)) {
     repack_dispatch(m.q, L.gate_up.format, d, gu_stride, gate_raw.row_bytes, L.gate_up.k, L.gate_up.n, L.gate_up.cg, true,
-                    dst + L.gate_up.offset + uint64_t(e0) * L.gate_up.expert_bytes, L.gate_up.expert_bytes, cnt);
+                    dst + L.gate_up.offset + uint64_t(e0) * L.gate_up.expert_bytes, L.gate_up.expert_bytes, cnt, byn);
     repack_dispatch(m.q, L.down.format, d + m.gu_bytes, down_stride, down_raw.row_bytes, L.down.k, L.down.n, L.down.cg, false,
-                    dst + L.down.offset + uint64_t(e0) * L.down.expert_bytes, L.down.expert_bytes, cnt);
+                    dst + L.down.offset + uint64_t(e0) * L.down.expert_bytes, L.down.expert_bytes, cnt, byn);
     }
     last = m.rep[size_t(s)] = m.q.ext_oneapi_submit_barrier();
   }
