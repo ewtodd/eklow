@@ -6694,3 +6694,22 @@ shares a step with another slot's staged prefill chunk (the cache is emptied for
 **Decode, through the server** (qwen4-cold.sh, 3 cold prompts then 12 warm requests, decode profile, 3 interleaved rounds, warm mean tok/s): off 36.81 / 36.59 / 33.97, static 37.50 / 36.87 / 37.67:
 **+0.7 / +0.3 / +3.7, mean 37.35 against 35.79 (+4.4%; +1.6% without the 33.97 round)**. Cold prefill with it on, same sessions: 1,558 / 1,660 / 1,917, 1,411 / 1,657 / 1,945, 1,220 / 1,644 / 1,902 against off
 788 / 1,725 / 1,967, 1,300 / 1,585 / 1,933, 1,421 / 1,604 / 1,901: unchanged. (The gain is smaller than the dynamic cache's +4% over a static baseline of the real profile: 437 fixed experts of ~2,600 on the card.)
+
+## 2026-12-04 — Qwen 4 layer-major groups: the tool-call bug found and fixed (branch qwen4/group-fix, from qwen4/opt-int f9ec4db)
+
+**The bug.** In a group the layer loop runs each layer over the sub-batches in turn, but the hc streams' ping-pong state lived outside that loop: `pend` (the block whose combine into the streams is still to do,
+fused into the next mix by `hc_prefill_fuse`), and `xo` (the second stream buffer). A sub-batch ended its layer with `pend = f_`; the next sub-batch's first mix then ran `hc_mix_fused(..., pend, inj_)` and folded the
+PREVIOUS sub-batch's FFN output and inject (still in `f_`/`inj_`, the next sub-batch's scratch) into its own streams; the streams of sub-batches 2 and 3 were garbage from layer 0 on, and the last sub-batch's
+`hc_combine_to` ran once at the end. (Q0's group checks at chunks of 128-512 passed because the harness's tap/teacher paths or `T <= kFuseRows` turn the fusion off; tools' KL looked sane at group = 4 x chunk for
+the same reason; the sub-batches were also cut into equal pieces, not max_batch ones.) The first sub-batch (4,096 rows) was right, so the prompt's head was intact and its tail not: prompts of 10-20k tokens lost their tool calls.
+**The fix.** Each sub-batch starts a layer with its own `xc = x_ + r0 rows`, `xo = alt`, `pend = nullptr`, and flushes its last combine into its own rows of `x_` at the layer's end (`hc_combine_to`; the fusion still
+works inside a layer, attention into the FFN's mix). A group is cut into pieces of max_batch rows (the last takes the rest) instead of equal pieces: the same sub-batches as a prompt of separate steps.
+**The equality check** (`eklow-engine-run-qwen4 --eq-out F`, fiona, production placement, Q0 `long` 11,991 tokens, chunk 4096, last 64 logits and 12 one-row steps and one of 4 rows after them): bit-identical is not available,
+the plain 4,096-step run is not even equal to itself (two runs differ by up to 1-2 logits in the last rows, cold staging off too: an atomics/CPU-expert order effect in a chaotic MoE; not looked into). So the check is
+against llama.cpp's logits (mean KL over the last 64 positions, top-1 agreement): 4,096 steps 0.104 (59/64) and 0.119 (56/64); group 16,384 fixed 0.100 (58/64); group 16,384 before the fix 3.27 (31/64) (4 positions: 0.022 /
+0.061 / 1.29). The old behaviour was reproduced with a temporary switch, then removed. Not compared per layer: a group takes no dumps.
+**Checks.** `eklow-engine-q3-qwen4` all modes: all passed (0 failed), pool whole; `serve_test_qwen4.py` with `--group 16384`: all ok (cached prefix 10,508 of 10,528, two at once, cancel, end of turn x8); the replay,
+`house1121-workout`, a server with production's arguments + `--group 16384`: every episode makes tool calls (14 of 14), passes 0/4, 2/4, 4/6 (6 of 14) against 3/4 and 3/4 with `--group 4096` (group off; earlier
+bisect runs of the good configurations: 3/4, 3/4, 4/6, 4/6, 1/3). The first-turn failure (no call at all) is gone; the pass rate is lower with groups on than off in this sample (43% against ~70%, p about 0.1: not shown to
+be real, not ruled out): the failures are episodes that never find /srv/household/workouts/log.md. Left open: a longer A/B (n >= 12 each) if the lead wants the default back on.
+**Prefill** (`tools/bench/qwen4-cold.sh OUT 3 --group N`, cold prompts of 11.8k, 12.4k, 16.2k tokens, production's arguments, tok/s as logged; fiona not otherwise quiet): group 16,384: 981, 1,419, 1,578; group off (4,096): 502, 895, 943: x1.6-1.9.
