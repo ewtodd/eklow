@@ -248,7 +248,7 @@ int main(int argc, char** argv) {
     const model::Qwen4Config& mc = model.config();
     engine::qwen4::Config cfg;
     cfg.n_slots = 1;
-    cfg.max_batch = cfg.max_chunk = chunk;
+    cfg.max_batch = cfg.max_chunk = std::max<int64_t>(chunk, std::max<int64_t>(gen_both, gen_chunk));
     cfg.expert_profile = profile;
     cfg.experts_per_layer = epl;
     cfg.cpu_threads = cpu_threads;

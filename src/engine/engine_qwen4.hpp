@@ -38,6 +38,7 @@
 #include "kernels/moe.hpp"
 #include "kernels/xmx.hpp"
 #include "model/dump.hpp"
+#include "model/image_rows.hpp"
 #include "model/qwen4.hpp"
 #include "rt/copy_engine.hpp"
 
@@ -74,13 +75,24 @@ struct Chunk {
   // logits_rows = tokens.size() to get each row's. The rows' DeltaNet updates stay pending (at most Config::max_pending rows) and the slot may
   // not step again until Engine::accept(slot, a) says how many of the rows stay; the K/V, indexer and n-gram state of the others go.
   bool verify = false;
+  // Images (Qwen3-VL's family: model/image_rows.hpp, DECISIONS "Qwen 4 images"). Spans of `tokens` whose input rows are given (host fp32
+  // [n][n_embd], unscaled) in place of embedding lookups; the tokens of a span are the image pad (248056), which is what the n-gram embedding
+  // hashes for them as llama.cpp does. The spans are in order, never split by a chunk, and an image takes max(nx, ny) positions of the text
+  // for its nx * ny rows: the rotary positions are (t, row, column) = (p, p + i / nx, p + i % nx) from its first, the text after it continues at
+  // p + max(nx, ny). rope_delta is the slot's sequence index minus its rotary position at start_pos (0 until an image has passed; the caller
+  // adds each image's n - max(nx, ny) as `model::mrope_positions` returns it for the chunk). K/V cells and the attention mask stay by the
+  // sequence index start_pos + i.
+  std::vector<model::ImageRows> images = {};
+  // -1 (the default): the slot's own, which the engine tracks across steps (Engine::rope_delta, carried by snapshots); the vision driver passes its own.
+  int64_t rope_delta = -1;
 };
 
 // A step's rows, chunk after chunk, for the Extras.
 struct Rows {
   int64_t n = 0;
   std::vector<int32_t> token, slot;  // per row, host
-  std::vector<int64_t> pos;          // per row: position in its slot's sequence
+  std::vector<int64_t> pos;          // per row: position in its slot's sequence (the K/V cell)
+  std::vector<int32_t> rpos;         // [3][n]: the rotary positions (time, row, column; all equal for text), model::mrope_positions
   struct Span {
     int slot;
     int64_t row0, n, start_pos;
@@ -89,6 +101,7 @@ struct Rows {
   std::vector<Span> chunks;
   const int32_t* slot_dev = nullptr;  // the same on the card (pos as int32)
   const int32_t* pos_dev = nullptr;
+  const int32_t* rpos_dev = nullptr;  // rpos on the card, [3][n]
 };
 
 // What Qwen 4 adds to Qwen3.6's family. Every method only enqueues on the in-order queue the engine runs on.
@@ -156,6 +169,8 @@ class Engine {
   // Forgets a slot's sequence.
   void release(int slot);
   int64_t length(int slot) const { return length_[size_t(slot)]; }
+  // The slot's rope_delta after its last step (see Chunk::images): what the next chunk starts with.
+  int64_t rope_delta(int slot) const { return rope_delta_[size_t(slot)]; }
 
   // ---- Q3: snapshots (prefix reuse, rewind) and verify blocks.
   // A slot's whole state at its length (DeltaNet state and conv, the Extras' K/V pages, pooled keys, indexer ring, n-gram history), kept in
@@ -235,6 +250,7 @@ class Engine {
   std::vector<int64_t> length_;
   // A slot's verify block: rows left pending (unresolved until accept), and the rows accepted whose DeltaNet update the next step applies.
   std::vector<int64_t> pending_, accepted_;
+  std::vector<int64_t> rope_delta_;
   struct Snap;
   std::map<SnapshotId, std::unique_ptr<Snap>> snaps_;
   SnapshotId next_snap_ = 1;
