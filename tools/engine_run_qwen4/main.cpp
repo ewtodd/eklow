@@ -576,14 +576,7 @@ int main(int argc, char** argv) {
       const auto ts = std::chrono::steady_clock::now();
       const bool trace_now = std::getenv("EKLOW_TRACE") && s == 4096;  // the second chunk of the prompt (SYCL_UR_USE_LEVEL_ZERO_V2=0)
       if (trace_now) q.wait(), g_tr.names.clear(), g_tr.on = true;
-      // EKLOW_TRACE=1 EKLOW_TRACE_PREFILL=k: the kernels of the k-th chunk of the prompt (v1 adapter; the same table as the decode step's)
-      static int chunk_no = 0;
-      static const char* tp = std::getenv("EKLOW_TRACE_PREFILL");
-      const bool trace_chunk = std::getenv("EKLOW_TRACE") && tp && chunk_no == std::atoi(tp);
-      if (trace_chunk) q.wait(), g_tr.names.clear(), g_tr.on = true;
       const std::vector<float> lg = eng.step({c}, predump ? nullptr : &sink, teacher_on || teacher_attn ? &teacher : nullptr);
-      if (trace_chunk) q.wait(), g_tr.on = false, tracer_print();
-      ++chunk_no;
       if (trace_now) q.wait(), g_tr.on = false, tracer_print();
       if (!lg.empty() && q0.has("result_output")) {
         const int64_t V = mc.n_vocab, R = c.logits_rows;
