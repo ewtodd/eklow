@@ -25,7 +25,7 @@ let
           example = lib.literalExpression "inputs.eklow.packages.x86_64-linux.inkling-2-mini";
           description = ''
             The chat model's GGUF: Inkling 2 Mini as Unsloth publishes it (UD-Q4_K_M, the flake's `inkling-2-mini`; set
-            `expertProfile`), or Gemma 4 E4B as NVIDIA publishes Nemotron-3.5-Bolt-E4B (Q4_K_M, the flake's `bolt-e4b`).
+            `expertProfile`), Qwen 4 35B-A3B (the flake's `qwen4-35b-a3b`: both shards in one directory, this is the first; set `expertProfile`), or Gemma 4 E4B as NVIDIA publishes Nemotron-3.5-Bolt-E4B (Q4_K_M, the flake's `bolt-e4b`).
           '';
         };
 
@@ -121,9 +121,19 @@ let
           default = null;
           example = lib.literalExpression ''"''${inputs.eklow.packages.x86_64-linux.default}/share/eklow/inkling-2-mini-experts.json"'';
           description = ''
-            Inkling 2 Mini's routing profile (`--expert-profile`, the package's share/eklow/inkling-2-mini-experts.json): its
+            A routing profile (`--expert-profile`, the package's share/eklow/inkling-2-mini-experts.json or qwen4-35b-a3b-experts.json): its
             experts do not all fit the card, and the busiest go on it while the card has room (what the side models leave,
-            less a 1 GiB margin); the rest run on the CPU. Required for Inkling; Bolt takes none.
+            less a 1 GiB margin); the rest run on the CPU. Required for Inkling and Qwen 4; Bolt takes none.
+          '';
+        };
+
+        kvPool = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          example = 300000;
+          description = ''
+            Positions the slots share in one K/V pool (`--kv-pool`): Qwen 4 35B-A3B keeps its K/V in host memory, two slots of
+            262,144 positions sharing 300,000. null: the server's default (Qwen 4: 300,000; Inkling: one slot's room).
           '';
         };
 
@@ -181,7 +191,7 @@ in
         ];
 
   options.services.eklow = {
-    enable = lib.mkEnableOption "eklow: Inkling 2 Mini or Nemotron-3.5-Bolt-E4B, EmbeddingGemma 2, vega's end-of-turn checker and Qwen3-Reranker on an Intel Arc A770M behind OpenAI-compatible APIs";
+    enable = lib.mkEnableOption "eklow: Qwen 4 35B-A3B, Inkling 2 Mini or Nemotron-3.5-Bolt-E4B, EmbeddingGemma 2, vega's end-of-turn checker and Qwen3-Reranker on an Intel Arc A770M behind OpenAI-compatible APIs";
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -542,6 +552,10 @@ in
             ++ lib.optionals (inst.imageMaxTokens != null) [
               "--image-max-tokens"
               (toString inst.imageMaxTokens)
+            ]
+            ++ lib.optionals (inst.kvPool != null) [
+              "--kv-pool"
+              (toString inst.kvPool)
             ]
             ++ lib.optionals (inst.expertProfile != null) [
               "--expert-profile"

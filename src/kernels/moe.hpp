@@ -24,7 +24,7 @@
 
 namespace eklow::moe {
 
-enum class Format : uint8_t { NVFP4, Q5_K, Q8_0 };
+enum class Format : uint8_t { NVFP4, Q5_K, Q8_0, Q4_K, Q6_K, IQ4_XS };
 
 // One expert matrix: k inputs, n outputs; expert e's records at base + offset + e * expert_bytes. `cg` records of the
 // same K step sit together (the gate and up halves of gate_up, which are interleaved by 8-column group; down's pairs).
@@ -57,7 +57,14 @@ struct Layer {
 Layer upload(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_up_stride, const float* gate_up_scale,
              const ref::Weight& down_raw, uint64_t down_stride, const float* down_scale, int64_t n_expert,
              const std::vector<bool>* hot = nullptr);
+// The same for a GGUF whose gate and up matrices are tensors of their own (Qwen 4's ffn_gate_exps and ffn_up_exps, n_ff rows
+// an expert each, the same format): they are laid out as the merged tensor's rows would be (gate, then up). gate_up Q4_K, IQ4_XS,
+// Q5_K or NVFP4; down Q5_K, Q6_K, Q8_0 or NVFP4. No scales (Qwen has none).
+Layer upload_split(sycl::queue& q, const ref::Weight& gate_raw, uint64_t gate_stride, const ref::Weight& up_raw, uint64_t up_stride,
+                   const ref::Weight& down_raw, uint64_t down_stride, int64_t n_expert, const std::vector<bool>* hot = nullptr);
 // Frees L.base (not for a rebased layer: its bytes are the engine's).
+// The bytes an expert takes on the card in these layouts (both matrices; the layer's tables and rounding come on top).
+uint64_t expert_card_bytes(gguf::Type gate_up, gguf::Type down, int64_t n_embd, int64_t n_ff);
 void free_layer(sycl::queue& q, Layer& L);
 // Points L at a copy of its bytes at new_base (the engine has copied base..base + bytes there): the tables' addresses and the
 // scale pointers follow. Host-side only; L.base is not freed.
@@ -80,6 +87,7 @@ void profile_print(bool print = true);
 // device. Enqueues only (in-order queue).
 // Pairs whose expert is cold are skipped; cold_rows (device fp32 [n_tok][n_embd], when given) is added to each token's sum
 // after the hot experts' (the caller's sum of w * the cold experts' outputs).
+// The activation between gate_up and down: SITU with situ_beta > 0 (Inkling), SwiGLU, silu(gate) * up, with situ_beta <= 0 (Qwen).
 void ffn(sycl::queue& q, const Layer& L, const float* x, int64_t n_tok, const int32_t* ids, const float* w, int64_t n_used,
          float situ_beta, float situ_linear_beta, Scratch& s, float* out, const float* cold_rows = nullptr);
 

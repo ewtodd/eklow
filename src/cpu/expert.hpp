@@ -16,12 +16,14 @@ namespace eklow::cpu {
 struct ExpertRef {
   QType gu_type, dn_type;
   const uint8_t* gu;
+  const uint8_t* up = nullptr;  // the up rows [n_ff][n_embd] when the GGUF has them as a tensor of their own (Qwen 4); gu is then the gate's
   const uint8_t* dn;
   float gu_scale, dn_scale;
 };
 
 // y[j][i] = dn_scale * down(situ(gu_scale * gate_up(x[j]))) for j < nx, i < n_embd (fp32 rows of n_embd), with
-// situ(g, u) = beta tanh(g / beta) sigmoid(g) * (lb > 0 ? lb tanh(u / lb) : u): beta = situ_beta, lb = situ_linear_beta.
+// situ(g, u) = beta tanh(g / beta) sigmoid(g) * (lb > 0 ? lb tanh(u / lb) : u): beta = situ_beta, lb = situ_linear_beta; with beta <= 0
+// the activation is SwiGLU, silu(g) * u (Qwen 4).
 // n_embd must be a multiple of 256 (Q5_K) and n_ff of 64 (NVFP4) or 32 (Q8_0). The activations (x, and situ's output
 // before the down matrix) are quantized to int8: per 16 for NVFP4, per 32 for Q8_0 and Q5_K.
 // Rows split over `pool` in grains of 16; each weight row is read once for groups of four inputs, so a prefill chunk's

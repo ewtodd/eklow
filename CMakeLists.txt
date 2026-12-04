@@ -2,6 +2,10 @@ cmake_minimum_required(VERSION 3.28)
 
 project(eklow LANGUAGES CXX)
 
+# QSA's K/V page format (src/kernels/qsa.hpp): 0 int8 per 64, 1 int8 with the Hadamard rotation, 2 fp16, 3 K fp16 V int8, 4 K int8 V fp16
+set(EKLOW_QSA_KV 4 CACHE STRING "QSA K/V page format")
+add_compile_definitions(EKLOW_QSA_KV=${EKLOW_QSA_KV})
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -64,6 +68,7 @@ target_link_libraries(eklow_text PUBLIC eklow_host)
 add_library(eklow_image STATIC
   src/image/gemma4_image.cpp
   src/image/inkling_image.cpp
+  src/image/qwen3vl_image.cpp
   src/image/stb_image.cpp
 )
 target_include_directories(eklow_image PUBLIC src third_party)
@@ -87,6 +92,8 @@ add_library(eklow_model STATIC
   src/kernels/fast.cpp
   src/kernels/dense.cpp
   src/kernels/gdn_seq.cpp
+  src/kernels/gdn.cpp
+  src/kernels/qwen4_fast.cpp
   src/kernels/gemma_fast.cpp
   src/kernels/qwen_fast.cpp
   src/kernels/ref.cpp
@@ -106,6 +113,8 @@ add_library(eklow_model STATIC
   src/model/vision_gemma4v.cpp
   src/model/vision_gemma4v_fast.cpp
   src/model/vision_inkling2v.cpp
+  src/model/vision_qwen3vl.cpp
+  src/model/vision_qwen3vl_fast.cpp
   src/kernels/vision_attn.cpp
   src/model/gemma4.cpp
   src/model/inkling2.cpp
@@ -125,6 +134,10 @@ eklow_sycl(eklow-embed)
 add_executable(eklow-vision tools/vision/main.cpp)
 target_link_libraries(eklow-vision PRIVATE eklow_model)
 eklow_sycl(eklow-vision)
+
+add_executable(eklow-vision-qwen tools/vision/qwen_main.cpp)
+target_link_libraries(eklow-vision-qwen PRIVATE eklow_model)
+eklow_sycl(eklow-vision-qwen)
 
 add_executable(eklow-attn-test tools/attn_test/main.cpp tools/attn_test/inkling.cpp)
 target_link_libraries(eklow-attn-test PRIVATE eklow_model)
@@ -247,13 +260,18 @@ add_library(eklow_serve_inkling STATIC src/serve/openai_inkling.cpp src/serve/sc
 target_link_libraries(eklow_serve_inkling PUBLIC eklow_serve_gemma4 eklow_grammar_inkling eklow_inkling)
 eklow_sycl(eklow_serve_inkling)
 
+# Qwen 4 35B-A3B's request layer and scheduler (Q4); its responses are written by Bolt's ChatResponse.
+add_library(eklow_serve_qwen4 STATIC src/serve/openai_qwen4.cpp src/serve/scheduler_qwen4.cpp)
+target_link_libraries(eklow_serve_qwen4 PUBLIC eklow_serve_gemma4 eklow_grammar_qwen4 eklow_qwen4_engine)
+eklow_sycl(eklow_serve_qwen4)
+
 add_executable(eklow-prompt-gemma4 tools/prompt_gemma4/main.cpp)
 target_link_libraries(eklow-prompt-gemma4 PRIVATE eklow_serve_gemma4)
 eklow_sycl(eklow-prompt-gemma4)
 
 add_executable(eklow-server tools/server/main.cpp)
 target_include_directories(eklow-server PRIVATE ${HTTPLIB_INCLUDE_DIR})
-target_link_libraries(eklow-server PRIVATE eklow_serve_gemma4 eklow_serve_inkling eklow_vega eklow_rerank Threads::Threads)
+target_link_libraries(eklow-server PRIVATE eklow_serve_gemma4 eklow_serve_inkling eklow_serve_qwen4 eklow_vega eklow_rerank Threads::Threads)
 eklow_sycl(eklow-server)
 # The streams' keep-alive (tools/server/keepalive.hpp), host only.
 add_executable(eklow-keepalive-test tools/server/keepalive_test.cpp)
@@ -377,3 +395,42 @@ target_link_libraries(eklow_grammar_qwen4 PUBLIC eklow_text)
 
 add_executable(eklow-grammar-test-qwen4 tools/grammar_test_qwen4/main.cpp)
 target_link_libraries(eklow-grammar-test-qwen4 PRIVATE eklow_grammar_qwen4)
+add_executable(eklow-qsa-mrope-test tools/qwen4_test/qsa_mrope_test.cpp)
+target_link_libraries(eklow-qsa-mrope-test PRIVATE eklow_qwen4)
+eklow_sycl(eklow-qsa-mrope-test)
+
+# Qwen 4 35B-A3B (llama.cpp's qwen4exp, DECISIONS 2026-12-03): the reference's GGUF reader (shards) and ggml's dequantization,
+# and the experts' formats on the card against them.
+add_executable(eklow-moe-qwen4-test tools/moe_qwen4_test/main.cpp)
+target_link_libraries(eklow-moe-qwen4-test PRIVATE eklow_qwen4 eklow_model eklow_cpu)
+eklow_sycl(eklow-moe-qwen4-test)
+
+# Qwen 4 35B-A3B's serving engine (Q2, DECISIONS 2026-12-03) and its driver over Q0's prompts.
+add_library(eklow_qwen4_engine STATIC src/engine/engine_qwen4.cpp src/engine/extras_qwen4.cpp src/engine/qsa_extras.cpp src/engine/mtp_qwen4.cpp)
+target_link_libraries(eklow_qwen4_engine PUBLIC eklow_qwen4 eklow_model eklow_cpu)
+eklow_sycl(eklow_qwen4_engine)
+add_executable(eklow-engine-run-qwen4 tools/engine_run_qwen4/main.cpp)
+target_link_libraries(eklow-engine-run-qwen4 PRIVATE eklow_qwen4_engine)
+eklow_sycl(eklow-engine-run-qwen4)
+# Qwen 4 35B-A3B's routing profile from real traffic (--expert-profile) and its text tools.
+install(FILES data/qwen4-35b-a3b-experts.json DESTINATION share/eklow)
+install(TARGETS eklow-chat-qwen4 eklow-parse-qwen4 eklow-grammar-test-qwen4 eklow-engine-run-qwen4 RUNTIME DESTINATION bin)
+add_executable(eklow-engine-q3-qwen4 tools/engine_q3_qwen4/main.cpp)
+target_link_libraries(eklow-engine-q3-qwen4 PRIVATE eklow_qwen4_engine)
+eklow_sycl(eklow-engine-q3-qwen4)
+
+add_executable(eklow-engine-run-qwen4-image tools/engine_run_qwen4_image/main.cpp)
+target_link_libraries(eklow-engine-run-qwen4-image PRIVATE eklow_qwen4_engine)
+eklow_sycl(eklow-engine-run-qwen4-image)
+
+# The 4090's decode picks through an LRU cache of QSA's pages: misses a step.
+add_executable(eklow-qsa-replay tools/qsa_replay/main.cpp)
+target_link_libraries(eklow-qsa-replay PRIVATE eklow_host)
+# Qwen 4 35B-A3B's image rows and M-RoPE positions (model/image_rows.hpp): constructed cases and llama.cpp's own (host code only).
+add_executable(eklow-qwen4-image-pos-test tools/qwen4_image_pos_test/main.cpp)
+target_include_directories(eklow-qwen4-image-pos-test PRIVATE src)
+
+# Qwen 4's MTP draft in the engine (DECISIONS 2026-12-04): the checks, the acceptance and the verify cost by rows.
+add_executable(eklow-engine-mtp-qwen4 tools/engine_mtp_qwen4/main.cpp)
+target_link_libraries(eklow-engine-mtp-qwen4 PRIVATE eklow_qwen4_engine)
+eklow_sycl(eklow-engine-mtp-qwen4)

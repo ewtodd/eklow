@@ -29,6 +29,15 @@ let
       "Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf"
       "8103aa42fd31fb661c3fbe8701d04d698ea2c5d09351dc3e8c9da639958de989";
 
+  qwen4Rev = "85a51187d937d87d799be9a10fa30732ee31432c";
+  qwen4Shard =
+    name: sha256:
+    fetchurl {
+      inherit name sha256;
+      url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/${qwen4Rev}/UD-Q4_K_M/${name}";
+    };
+  qwen4Shard1 = qwen4Shard "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf" "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76";
+  qwen4Shard2 = qwen4Shard "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf" "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4";
   qwen35Rev = "2fc06364715b967f1860aea9cf38778875588b17";
   # What tools/vega/make-reader.sh downloads: the repo's *.json, *.safetensors and *.jinja.
   qwen35Files =
@@ -89,6 +98,22 @@ in
     hf "ethanwtodd/Inkling-2-Mini-DFlash2-Q8_0-GGUF" "0f5f662b8da9569064a0d1b469849e719d1dc50b"
       "Inkling-2-Mini-DFlash2-Q8_0.gguf"
       "17b1eebdd35a37a5b8fae519314056a6ab8e021c318861a9501f0bc5223f14f9";
+
+  # Qwen 4 35B-A3B, unsloth's UD-Q4_K_M as the replay scored it (DECISIONS 2026-12-03). Hugging Face squashed the repo's history on 2026-12-04:
+  # the revision is 85a51187 (the old 742bc191 is gone; the bytes are the same). A split GGUF: eklow opens the first shard and
+  # finds the second beside it, so `qwen4-35b-a3b` is one directory of symlinks to both, and the module is given
+  # `${qwen4-35b-a3b}/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`. Fetching with curl crawls: seed the store from copies fetched with
+  # `hf download` (`nix-store --add-fixed sha256 FILE` gives each shard's path). 22 GB and 11.5 GB (the n-gram table).
+  qwen4-35b-a3b = runCommand "Qwen4-35B-A3B-UD-Q4_K_M" { } ''
+    mkdir -p $out
+    ln -s ${qwen4Shard1} $out/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+    ln -s ${qwen4Shard2} $out/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf
+  '';
+
+  # Its vision projector (F16), from the same revision; seed the store as above. Not used by the server yet (--mmproj is refused for Qwen 4).
+  qwen4-35b-a3b-mmproj =
+    hf "unsloth/Qwen4-35B-A3B-GGUF" qwen4Rev "mmproj-F16.gguf"
+      "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6";
 
   bolt-e4b =
     hf "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB" "1db54d5b12533ff1bcaa8e42cf4c667988a1f1be"

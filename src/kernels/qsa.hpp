@@ -35,9 +35,30 @@ constexpr int kBlock = 4;       // cells a block (a page)
 constexpr int kTop = 512;       // blocks picked
 constexpr int kEntries = kTop + 1;  // the picks and the tail block
 constexpr int kScaleGroup = 64;
-constexpr int kPageBytes = 4096 + 128;  // [kv head][K | V][cell][256] int8, then fp16 scales [kv head][K | V][cell][4]
-constexpr int kScaleOffset = 4096;
+// The K/V format of the pages (a build choice while it is being measured; DECISIONS 2026-12-04):
+//   0  int8, an fp16 scale per 64 values: [kv head][K | V][cell][256] int8, then fp16 scales [kv head][K | V][cell][4] (4,224 B)
+//   1  as 0, with llama.cpp's Hadamard rotation before the int8: q and k by a 256-point one, v by 64-point blocks (undone on the output)
+//   2  fp16: [kv head][K | V][cell][256] half (8,192 B), no scales
+//   3  K fp16, V int8 (6,272 B);  4  K int8, V fp16 (6,272 B). A page is [kv head][K | V] regions of kKb / kVb bytes, then the scales.
+#ifndef EKLOW_QSA_KV
+#define EKLOW_QSA_KV 4
+#endif
+constexpr int kKvMode = EKLOW_QSA_KV;
+constexpr bool kHadamard = kKvMode == 1, kKf16 = kKvMode == 2 || kKvMode == 3, kVf16 = kKvMode == 2 || kKvMode == 4;
+constexpr int kKb = kKf16 ? 2048 : 1024, kVb = kVf16 ? 2048 : 1024;  // bytes of a K or V region (4 cells x 256) of one kv head
+constexpr int kScaleOffset = 2 * (kKb + kVb);
+constexpr int kPageBytes = kScaleOffset + (kKf16 && kVf16 ? 0 : 128);
+constexpr bool isv_f16(bool v) { return v ? kVf16 : kKf16; }
 constexpr float kEps = 1e-6f;
+
+// M-RoPE positions of a call's tokens (images, DECISIONS "Qwen 4 images"): component c of token r is p[c * stride + r], c = 0 the time,
+// 1 the row, 2 the column (device memory, as qwenk::attn_heads' `pos`); null: text, all three the sequence position. IMRoPE's sections
+// [11, 11, 10] interleave the 32 pairs of a rotary head: pair ic turns by component ic % 3 of the position. A sequence that uses RPos
+// anywhere must use it for every call (the indexer remembers the first member of a block in progress from the positions it was given).
+struct RPos {
+  const int32_t* p = nullptr;
+  int64_t stride = 0;
+};
 
 // IMRoPE for text (all of t, h, w the position): pair i of the first kRot dims turns by pos * theta_scale^i, the angle formed by
 // repeated float multiplication as llama.cpp's rope does.
@@ -77,8 +98,9 @@ void free_cache(sycl::queue& q, Cache& c);
 // The card-side indexer state of one (layer, sequence): the 4 raw keys of the block in progress, by position % 4.
 // The pooled keys are the layer's, indexed by page (`pooled` of `pages` rows of 128 fp32).
 struct Indexer {
-  float* ring = nullptr;    // [4][128]
-  float* pooled = nullptr;  // [pages][128]
+  float* ring = nullptr;      // [4][128]
+  float* pooled = nullptr;    // [pages][128]
+  int32_t* ring_pos = nullptr;  // [3]: the M-RoPE position (t, row, column) of the first member of the block in progress (RPos calls only)
 };
 Indexer alloc_indexer(sycl::queue& q, float* pooled_shared);  // only the ring; the pooled array is the layer's, shared
 void free_indexer(sycl::queue& q, Indexer& i);
@@ -95,18 +117,18 @@ struct Mirror {
 // projections' outputs. Writes q [R][16][256] (normed, roped), gate [R][16][256] (as projected), and the quantized K/V of each token
 // into page ptab[pos / 4] of `host` at cell pos % 4 and into `mirror`.
 void prep(sycl::queue& q, const Weights& w, const Rope& rope, const float* qfull, const float* k, const float* v, int64_t pos0, int R,
-          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out);
+          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out, RPos rpos = {});
 
 // The indexer's raw keys kraw [R][128] of the same tokens: into the ring, and for each block the call completes, its pooled key
 // into pooled[ptab[block]]. R == 1 is one launch, more are two.
 void idx_pool(sycl::queue& q, const Weights& w, const Rope& rope, const float* kraw, int64_t pos0, int R, const int32_t* ptab,
-              Indexer& idx);
+              Indexer& idx, RPos rpos = {});
 
 // Scores of the blocks 0 .. n_vis(i) - 1 for each of R queries (query i is at position pos0 + i; n_vis = (pos + 1) / 4):
 // scores [R][stride], stride >= the largest n_vis. qraw [R][512] is the indexer's q projection (4 heads x 128) before its norm
 // and rope.
 void idx_scores(sycl::queue& q, const Weights& w, const Rope& rope, const float* qraw, int64_t pos0, int R, const int32_t* ptab,
-                const Indexer& idx, float* scores, int64_t stride);
+                const Indexer& idx, float* scores, int64_t stride, RPos rpos = {});
 
 // The top min(n_vis, 512) blocks of each query by score (ties broken arbitrarily): sel [R][512] logical block ids (unordered),
 // n_sel [R].

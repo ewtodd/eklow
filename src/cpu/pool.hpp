@@ -1,5 +1,5 @@
 // The host CPU's side of the cold experts: a thread pool tuned for fiona's mixed cores, and the int8 activations the
-// AVX-VNNI GEMVs take (qgemv.hpp: Q8_0 and Q5_K; nvfp4.hpp: NVFP4). The weights come out of RAM (fiona's two DDR4
+// AVX-VNNI GEMVs take (qgemv.hpp: Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS; nvfp4.hpp: NVFP4). The weights come out of RAM (fiona's two DDR4
 // channels).
 #pragma once
 

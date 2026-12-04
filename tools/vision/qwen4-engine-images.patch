@@ -1,0 +1,1077 @@
+From bbb35b098b98fb62e8026327648c468ada3f3eb3 Mon Sep 17 00:00:00 2001
+From: son-of-anton-bot <307402699+son-of-anton-bot@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 23:51:43 -0600
+Subject: [PATCH 1/2] qwen4 engine: image rows and M-RoPE positions
+ (Chunk::images, rope_delta, Rows::rpos), QSA rope by three components
+
+The engine takes spans of image rows in place of embedding lookups and the
+rotary positions of a chunk from model::mrope_positions; QSA's q/k rope,
+the indexer's pooled keys (rope at the first member's position, kept in the
+ring across chunks) and its scores take them through qsa::RPos. Text (RPos
+all equal to the sequence position) is bit for bit the null path's.
+eklow-qsa-mrope-test checks the three against a CPU reference.
+
+Model: claude-sonnet-5-5
+---
+ CMakeLists.txt                      |   4 +
+ src/engine/engine_qwen4.cpp         |  33 ++++-
+ src/engine/engine_qwen4.hpp         |  14 +-
+ src/engine/qsa_extras.cpp           |  14 +-
+ src/kernels/qsa.cpp                 |  69 ++++++----
+ src/kernels/qsa.hpp                 |  20 ++-
+ src/model/image_rows.hpp            |  92 ++++++++++++-
+ tools/qwen4_test/qsa_mrope_test.cpp | 202 ++++++++++++++++++++++++++++
+ 8 files changed, 405 insertions(+), 43 deletions(-)
+ create mode 100644 tools/qwen4_test/qsa_mrope_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7666dee..b720121 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -362,6 +362,10 @@ add_executable(eklow-qsa-test tools/qwen4_test/qsa_test.cpp)
+ target_link_libraries(eklow-qsa-test PRIVATE eklow_qwen4)
+ eklow_sycl(eklow-qsa-test)
+ 
++add_executable(eklow-qsa-mrope-test tools/qwen4_test/qsa_mrope_test.cpp)
++target_link_libraries(eklow-qsa-mrope-test PRIVATE eklow_qwen4)
++eklow_sycl(eklow-qsa-mrope-test)
++
+ # Qwen 4 35B-A3B (llama.cpp's qwen4exp, DECISIONS 2026-12-03): the reference's GGUF reader (shards) and ggml's dequantization,
+ # and the experts' formats on the card against them.
+ add_executable(eklow-moe-qwen4-test tools/moe_qwen4_test/main.cpp)
+diff --git a/src/engine/engine_qwen4.cpp b/src/engine/engine_qwen4.cpp
+index 13e97e0..939b8a2 100644
+--- a/src/engine/engine_qwen4.cpp
++++ b/src/engine/engine_qwen4.cpp
+@@ -442,6 +442,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
+ 
+   Rows rows;
+   std::vector<int32_t> pos32, logit_rows;
++  std::vector<std::vector<int32_t>> rpos_chunks;  // per chunk [3][n]
+   std::vector<gdn::SlotStep> gslots;
+   std::vector<int64_t> in_step(size_t(c_.n_slots), 0);
+   for (const auto& c : chunks) {
+@@ -450,6 +451,12 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
+     const int64_t n = int64_t(c.tokens.size());
+     if (n > c_.max_chunk) throw std::runtime_error("qwen4 engine: chunk longer than max_chunk");
+     if (n == 0) continue;
++    try {
++      model::check_image_spans(c.images, n);
++    } catch (const std::exception& e) {
++      throw std::runtime_error(std::string("qwen4 engine: ") + e.what());
++    }
++    if (c.rope_delta < 0 || c.start_pos - c.rope_delta < 0) throw std::runtime_error("qwen4 engine: bad rope_delta");
+     if (in_step[size_t(c.slot)] > 0) throw std::runtime_error("qwen4 engine: a slot twice in a step");
+     rows.chunks.push_back({c.slot, rows.n, n, c.start_pos});
+     gslots.push_back(gbook_[size_t(c.slot)].next(c.slot, int32_t(rows.n), int32_t(n), -1, -1, c_.max_pending));
+@@ -459,6 +466,12 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
+       rows.pos.push_back(c.start_pos + i);
+       pos32.push_back(int32_t(c.start_pos + i));
+     }
++    {
++      // the rotary positions (time, row, column) of this chunk's tokens
++      std::vector<int32_t> rp(size_t(3 * n));
++      model::mrope_positions(c.start_pos, n, c.rope_delta, c.images, rp.data());
++      rpos_chunks.push_back(std::move(rp));  // laid out as [3][rows.n] below
++    }
+     for (int64_t r = std::max<int64_t>(0, n - c.logits_rows); r < n; ++r) logit_rows.push_back(int32_t(rows.n + r));
+     rows.n += n;
+     in_step[size_t(c.slot)] += n;
+@@ -479,8 +492,16 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
+       segs.push_back({dst, up_host_ + used, uint32_t(words)});
+       used += words;
+     };
+-    std::vector<int32_t> p3(size_t(3 * T));
+-    for (int64_t i = 0; i < 3; ++i) std::copy(pos32.begin(), pos32.end(), p3.begin() + i * T);
++    std::vector<int32_t>& p3 = rows.rpos;
++    p3.assign(size_t(3 * T), 0);
++    {
++      int64_t at = 0;
++      for (const auto& rc : rpos_chunks) {
++        const int64_t n = int64_t(rc.size() / 3);
++        for (int64_t k = 0; k < 3; ++k) std::copy(rc.begin() + k * n, rc.begin() + (k + 1) * n, p3.begin() + k * T + at);
++        at += n;
++      }
++    }
+     put(tok_, rows.token.data(), size_t(T));
+     put(slot_, rows.slot.data(), size_t(T));
+     put(pos_, pos32.data(), size_t(T));
+@@ -490,6 +511,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
+   }
+   rows.slot_dev = slot_;
+   rows.pos_dev = pos_;
++  rows.rpos_dev = pos3_;
+   gdn::Plan plan = gdn::make_plan(q_, gslots);
+ 
+   auto emit = [&](const std::string& name, const float* p, std::vector<int64_t> ne) {
+@@ -533,6 +555,13 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
+       if (rows.token[size_t(t)] < 0 || rows.token[size_t(t)] >= V) throw std::runtime_error("qwen4 engine: token id out of range");
+       model::dequantize_row(embd_->type, embd_->data + uint64_t(rows.token[size_t(t)]) * rb, E, emb_host_ + t * E);
+     }
++    {  // an image's rows stand in for the lookups of its span (llama.cpp feeds them unscaled, as it does the token rows)
++      int64_t row = 0;
++      for (const auto& c : chunks) {
++        for (const model::ImageRows& im : c.images) std::memcpy(emb_host_ + (row + im.offset) * E, im.rows, size_t(im.n * E) * sizeof(float));
++        row += int64_t(c.tokens.size());
++      }
++    }
+     kcopy::copy(q_, e0_, emb_host_, size_t(T * E) * sizeof(float));
+     eklow::qwen4::replicate_streams(q_, e0_, T, E, HC, x_);
+     emit("model.input_embed", e0_, {E, T});
+diff --git a/src/engine/engine_qwen4.hpp b/src/engine/engine_qwen4.hpp
+index 6c25d2d..ca28933 100644
+--- a/src/engine/engine_qwen4.hpp
++++ b/src/engine/engine_qwen4.hpp
+@@ -37,6 +37,7 @@
+ #include "kernels/moe.hpp"
+ #include "kernels/xmx.hpp"
+ #include "model/dump.hpp"
++#include "model/image_rows.hpp"
+ #include "model/qwen4.hpp"
+ #include "rt/copy_engine.hpp"
+ 
+@@ -63,13 +64,23 @@ struct Chunk {
+   int64_t start_pos;  // position of tokens[0]
+   std::vector<int32_t> tokens;
+   int64_t logits_rows = 1;
++  // Images (Qwen3-VL's family: model/image_rows.hpp, DECISIONS "Qwen 4 images"). Spans of `tokens` whose input rows are given (host fp32
++  // [n][n_embd], unscaled) in place of embedding lookups; the tokens of a span are the image pad (248056), which is what the n-gram embedding
++  // hashes for them as llama.cpp does. The spans are in order, never split by a chunk, and an image takes max(nx, ny) positions of the text
++  // for its nx * ny rows: the rotary positions are (t, row, column) = (p, p + i / nx, p + i % nx) from its first, the text after it continues at
++  // p + max(nx, ny). rope_delta is the slot's sequence index minus its rotary position at start_pos (0 until an image has passed; the caller
++  // adds each image's n - max(nx, ny) as `model::mrope_positions` returns it for the chunk). K/V cells and the attention mask stay by the
++  // sequence index start_pos + i.
++  std::vector<model::ImageRows> images = {};
++  int64_t rope_delta = 0;
+ };
+ 
+ // A step's rows, chunk after chunk, for the Extras.
+ struct Rows {
+   int64_t n = 0;
+   std::vector<int32_t> token, slot;  // per row, host
+-  std::vector<int64_t> pos;          // per row: position in its slot's sequence
++  std::vector<int64_t> pos;          // per row: position in its slot's sequence (the K/V cell)
++  std::vector<int32_t> rpos;         // [3][n]: the rotary positions (time, row, column; all equal for text), model::mrope_positions
+   struct Span {
+     int slot;
+     int64_t row0, n, start_pos;
+@@ -77,6 +88,7 @@ struct Rows {
+   std::vector<Span> chunks;
+   const int32_t* slot_dev = nullptr;  // the same on the card (pos as int32)
+   const int32_t* pos_dev = nullptr;
++  const int32_t* rpos_dev = nullptr;  // rpos on the card, [3][n]
+ };
+ 
+ // What Qwen 4 adds to Qwen3.6's family. Every method only enqueues on the in-order queue the engine runs on.
+diff --git a/src/engine/qsa_extras.cpp b/src/engine/qsa_extras.cpp
+index 09c7c55..7abe931 100644
+--- a/src/engine/qsa_extras.cpp
++++ b/src/engine/qsa_extras.cpp
+@@ -175,9 +175,10 @@ class Qsa final : public Extras {
+       if (ch.n == 1) {
+         Cache& cache = L.cache[size_t(ch.slot)];
+         const int64_t pos = ch.start_pos;
+-        prep(q, L.w, rope_, qf, kk, vv, pos, 1, ptab, L.host, Mirror{cache.data, cache.map}, qo, go);
+-        idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos, 1, ptab, idx);
+-        idx_scores(q, L.w, rope_, qraw_ + ch.row0 * 512, pos, 1, ptab, idx, scores_, stride_);
++        const RPos rp{rows.rpos_dev + ch.row0, rows.n};
++        prep(q, L.w, rope_, qf, kk, vv, pos, 1, ptab, L.host, Mirror{cache.data, cache.map}, qo, go, rp);
++        idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos, 1, ptab, idx, rp);
++        idx_scores(q, L.w, rope_, qraw_ + ch.row0 * 512, pos, 1, ptab, idx, scores_, stride_, rp);
+         select(q, scores_, stride_, pos, 1, sel_, nsel_);
+         resolve(q, cache, sel_, nsel_, pos, ++L.step[size_t(ch.slot)], slots_, tc_, miss_);
+         gather(q, cache, miss_, ptab, L.host);
+@@ -196,15 +197,16 @@ class Qsa final : public Extras {
+         const int64_t pos0 = ch.start_pos;
+         const int64_t before = (pos0 + kBlock - 1) / kBlock;
+         if (before > 0) stage_from_host(q, stage_, ptab, before, L.host);
+-        prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{stage_, nullptr}, qo, go);
+-        idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos0, int(ch.n), ptab, idx);
++        const RPos rp{rows.rpos_dev + ch.row0, rows.n};
++        prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{stage_, nullptr}, qo, go, rp);
++        idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos0, int(ch.n), ptab, idx, rp);
+         for (int64_t b0 = 0; b0 < ch.n; b0 += kBatch) {
+           const int nb = int(std::min<int64_t>(kBatch, ch.n - b0));
+           std::vector<int32_t> ts(static_cast<size_t>(nb)), tc(static_cast<size_t>(nb));
+           for (int i = 0; i < nb; ++i) ts[size_t(i)] = int32_t((pos0 + b0 + i) / kBlock), tc[size_t(i)] = int32_t((pos0 + b0 + i + 1) % kBlock);
+           q.memcpy(ts_, ts.data(), size_t(nb) * 4);
+           q.memcpy(tc_, tc.data(), size_t(nb) * 4);
+-          idx_scores(q, L.w, rope_, qraw_ + (ch.row0 + b0) * 512, pos0 + b0, nb, ptab, idx, scores_, stride_);
++          idx_scores(q, L.w, rope_, qraw_ + (ch.row0 + b0) * 512, pos0 + b0, nb, ptab, idx, scores_, stride_, RPos{rows.rpos_dev + ch.row0 + b0, rows.n});
+           select(q, scores_, stride_, pos0 + b0, nb, sel_, nsel_);
+           Picks pk{sel_, kTop, nsel_, ts_, tc_};
+           attend(q, stage_, qo + b0 * 4096, go + b0 * 4096, pk, nb, asx_, out + b0 * 4096);
+diff --git a/src/kernels/qsa.cpp b/src/kernels/qsa.cpp
+index a7b46f7..40db7f1 100644
+--- a/src/kernels/qsa.cpp
++++ b/src/kernels/qsa.cpp
+@@ -35,7 +35,7 @@ inline void cos_sin(float pos, float theta_scale, int ic, float& c, float& s) {
+ // A work-group (256 lanes, a lane a dim) a (token, head): 16 q heads, 2 K heads, 2 V heads.
+ sycl::event prep_kernel(sycl::queue& q, const Weights& w, float theta_scale, const float* qfull, const float* k, const float* v, int64_t pos0,
+                         int R, const int32_t* ptab, uint8_t* host, uint8_t* mdata, const int32_t* mmap, bool midentity, float* q_out,
+-                        float* gate_out) {
++                        float* gate_out, const int32_t* rp, int64_t rs) {
+   constexpr int kWg = 256, kKinds = kHeads + 2 * kKvHeads;
+   const float *qn = w.q_norm, *kn = w.k_norm;
+   return q.submit([&](sycl::handler& h) {
+@@ -64,7 +64,9 @@ sycl::event prep_kernel(sycl::queue& q, const Weights& w, float theta_scale, con
+         sycl::group_barrier(grp);
+         if (i < kRot) {
+           float c, s;
+-          cos_sin(float(pos), theta_scale, i & 31, c, s);
++          const int ic = i & 31;
++          const float pc = rp ? float(rp[(ic % 3) * rs + r]) : float(pos);
++          cos_sin(pc, theta_scale, ic, c, s);
+           if (i < 32) x = xs[i] * c - xs[i + 32] * s;
+           else x = xs[i - 32] * s + xs[i] * c;
+         }
+@@ -111,7 +113,7 @@ sycl::event prep_kernel(sycl::queue& q, const Weights& w, float theta_scale, con
+ // One block's pooled key from its four raw keys (member j at m[j]): mean, rmsnorm with weight, rope at the first member's position.
+ // A work-group of 128 lanes.
+ inline float pooled_value(sycl::nd_item<1>& it, const sycl::local_accessor<float, 1>& xs, const float (&m)[4], const float* kn, float theta_scale,
+-                          float pos_first) {
++                          const float (&pf)[3]) {
+   const int i = int(it.get_local_id(0));
+   float mean = m[0];
+   mean += m[1];
+@@ -124,7 +126,7 @@ inline float pooled_value(sycl::nd_item<1>& it, const sycl::local_accessor<float
+   sycl::group_barrier(it.get_group());
+   if (i < kRot) {
+     float c, s;
+-    cos_sin(pos_first, theta_scale, i & 31, c, s);
++    cos_sin(pf[(i & 31) % 3], theta_scale, i & 31, c, s);
+     if (i < 32) x = xs[i] * c - xs[i + 32] * s;
+     else x = xs[i - 32] * s + xs[i] * c;
+   }
+@@ -132,7 +134,7 @@ inline float pooled_value(sycl::nd_item<1>& it, const sycl::local_accessor<float
+ }
+ 
+ sycl::event pool_fused(sycl::queue& q, const float* kn, float theta_scale, const float* kraw, int64_t pos, const int32_t* ptab, float* ring,
+-                       float* pooled) {
++                       float* pooled, const int32_t* rp, int64_t rs, int32_t* ring_pos) {
+   return q.submit([&](sycl::handler& h) {
+     sycl::local_accessor<float, 1> xs(sycl::range<1>(kIdxDim), h);
+     h.parallel_for(sycl::nd_range<1>(kIdxDim, kIdxDim), [=](sycl::nd_item<1> it) {
+@@ -141,16 +143,18 @@ sycl::event pool_fused(sycl::queue& q, const float* kn, float theta_scale, const
+       const float cur = kraw[i];
+       if (slot == 3) {
+         const float m[4] = {ring[i], ring[kIdxDim + i], ring[2 * kIdxDim + i], cur};
+-        const float x = pooled_value(it, xs, m, kn, theta_scale, float(pos - 3));
++        const float pf[3] = {rp ? float(ring_pos[0]) : float(pos - 3), rp ? float(ring_pos[1]) : float(pos - 3), rp ? float(ring_pos[2]) : float(pos - 3)};
++        const float x = pooled_value(it, xs, m, kn, theta_scale, pf);
+         pooled[int64_t(ptab[pos / 4]) * kIdxDim + i] = x;
+       }
+       ring[slot * kIdxDim + i] = cur;
++      if (rp && slot == 0 && i < 3) ring_pos[i] = rp[i * rs];
+     });
+   });
+ }
+ 
+ sycl::event pool_blocks(sycl::queue& q, const float* kn, float theta_scale, const float* kraw, int64_t pos0, int64_t b_lo, int n_blocks,
+-                        const int32_t* ptab, const float* ring, float* pooled) {
++                        const int32_t* ptab, const float* ring, float* pooled, const int32_t* rp, int64_t rs, const int32_t* ring_pos) {
+   return q.submit([&](sycl::handler& h) {
+     sycl::local_accessor<float, 1> xs(sycl::range<1>(kIdxDim), h);
+     h.parallel_for(sycl::nd_range<1>(size_t(n_blocks) * kIdxDim, kIdxDim), [=](sycl::nd_item<1> it) {
+@@ -161,17 +165,22 @@ sycl::event pool_blocks(sycl::queue& q, const float* kn, float theta_scale, cons
+         const int64_t p = 4 * b + j;
+         m[j] = p >= pos0 ? kraw[(p - pos0) * kIdxDim + i] : ring[j * kIdxDim + i];
+       }
+-      const float x = pooled_value(it, xs, m, kn, theta_scale, float(4 * b));
++      float pf[3] = {float(4 * b), float(4 * b), float(4 * b)};
++      if (rp) {
++        for (int c = 0; c < 3; ++c) pf[c] = float(4 * b >= pos0 ? rp[c * rs + (4 * b - pos0)] : ring_pos[c]);
++      }
++      const float x = pooled_value(it, xs, m, kn, theta_scale, pf);
+       pooled[int64_t(ptab[b]) * kIdxDim + i] = x;
+     });
+   });
+ }
+ 
+-sycl::event ring_update(sycl::queue& q, const float* kraw, int64_t pos0, int R, float* ring) {
++sycl::event ring_update(sycl::queue& q, const float* kraw, int64_t pos0, int R, float* ring, const int32_t* rp, int64_t rs, int32_t* ring_pos) {
+   const int n = std::min(R, 4);
+   return q.parallel_for(sycl::range<2>(size_t(n), size_t(kIdxDim)), [=](sycl::id<2> id) {
+     const int64_t p = pos0 + R - n + int64_t(id[0]);
+     ring[(p & 3) * kIdxDim + int64_t(id[1])] = kraw[(p - pos0) * kIdxDim + int64_t(id[1])];
++    if (rp && (p & 3) == 0 && id[1] < 3) ring_pos[id[1]] = rp[int64_t(id[1]) * rs + (p - pos0)];
+   });
+ }
+ 
+@@ -182,7 +191,7 @@ sycl::event ring_update(sycl::queue& q, const float* kraw, int64_t pos0, int R,
+ constexpr int kScoreChunk = 32;
+ 
+ sycl::event score_kernel(sycl::queue& q, const float* qn, float theta_scale, const float* qraw, int64_t pos0, int R, const int32_t* ptab,
+-                         const float* pooled, float* scores, int64_t stride, int64_t n_vis_max) {
++                         const float* pooled, float* scores, int64_t stride, int64_t n_vis_max, const int32_t* rp, int64_t rs) {
+   const int64_t chunks = (n_vis_max + kScoreChunk - 1) / kScoreChunk;
+   return q.parallel_for(sycl::nd_range<1>(size_t(R) * size_t(chunks) * 64, 64), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+     const auto sg = it.get_sub_group();
+@@ -199,13 +208,21 @@ sycl::event score_kernel(sycl::queue& q, const float* qn, float theta_scale, con
+     {
+       float cs[8], sn[8];
+       {  // pair ic = 8 (l & 3) + j for the lanes holding dims 0..63; one chain of products
+-        float th = float(pos);
+-        for (int j = 0; j < 8 * (l & 3); ++j) th *= theta_scale;
++        // one chain of products a component (t, row, column); pair ic takes component ic % 3 (all equal for text)
++        float th[3] = {rp ? float(rp[r]) : float(pos), rp ? float(rp[rs + r]) : float(pos), rp ? float(rp[2 * rs + r]) : float(pos)};
++        for (int j = 0; j < 8 * (l & 3); ++j) {
++          th[0] *= theta_scale;
++          th[1] *= theta_scale;
++          th[2] *= theta_scale;
++        }
+ #pragma unroll
+         for (int j = 0; j < 8; ++j) {
+-          cs[j] = sycl::cos(th);
+-          sn[j] = sycl::sin(th);
+-          th *= theta_scale;
++          const float t = th[(8 * (l & 3) + j) % 3];
++          cs[j] = sycl::cos(t);
++          sn[j] = sycl::sin(t);
++          th[0] *= theta_scale;
++          th[1] *= theta_scale;
++          th[2] *= theta_scale;
+         }
+       }
+ #pragma unroll
+@@ -664,35 +681,41 @@ Indexer alloc_indexer(sycl::queue& q, float* pooled_shared) {
+   Indexer i;
+   i.ring = dev_alloc<float>(q, 4 * kIdxDim);
+   q.memset(i.ring, 0, 4 * kIdxDim * 4).wait();
++  i.ring_pos = dev_alloc<int32_t>(q, 3);
++  q.memset(i.ring_pos, 0, 3 * 4).wait();
+   i.pooled = pooled_shared;
+   return i;
+ }
+ void free_indexer(sycl::queue& q, Indexer& i) {
+   if (i.ring) sycl::free(i.ring, q);
++  if (i.ring_pos) sycl::free(i.ring_pos, q);
+   i = Indexer{};
+ }
+ 
+ void prep(sycl::queue& q, const Weights& w, const Rope& rope, const float* qfull, const float* k, const float* v, int64_t pos0, int R,
+-          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out) {
+-  note(prep_kernel(q, w, rope.theta_scale, qfull, k, v, pos0, R, ptab, host.data, mirror.data, mirror.map, mirror.map == nullptr, q_out, gate_out));
++          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out, RPos rpos) {
++  note(prep_kernel(q, w, rope.theta_scale, qfull, k, v, pos0, R, ptab, host.data, mirror.data, mirror.map, mirror.map == nullptr, q_out, gate_out,
++                   rpos.p, rpos.stride));
+ }
+ 
+-void idx_pool(sycl::queue& q, const Weights& w, const Rope& rope, const float* kraw, int64_t pos0, int R, const int32_t* ptab, Indexer& idx) {
++void idx_pool(sycl::queue& q, const Weights& w, const Rope& rope, const float* kraw, int64_t pos0, int R, const int32_t* ptab, Indexer& idx,
++              RPos rpos) {
+   if (R == 1) {
+-    note(pool_fused(q, w.idx_k_norm, rope.theta_scale, kraw, pos0, ptab, idx.ring, idx.pooled));
++    note(pool_fused(q, w.idx_k_norm, rope.theta_scale, kraw, pos0, ptab, idx.ring, idx.pooled, rpos.p, rpos.stride, idx.ring_pos));
+     return;
+   }
+   const int64_t b_lo = pos0 / 4, b_hi = (pos0 + R) / 4 - 1;
+-  if (b_hi >= b_lo) note(pool_blocks(q, w.idx_k_norm, rope.theta_scale, kraw, pos0, b_lo, int(b_hi - b_lo + 1), ptab, idx.ring, idx.pooled));
+-  note(ring_update(q, kraw, pos0, R, idx.ring));
++  if (b_hi >= b_lo) note(pool_blocks(q, w.idx_k_norm, rope.theta_scale, kraw, pos0, b_lo, int(b_hi - b_lo + 1), ptab, idx.ring, idx.pooled, rpos.p, rpos.stride,
++                     idx.ring_pos));
++  note(ring_update(q, kraw, pos0, R, idx.ring, rpos.p, rpos.stride, idx.ring_pos));
+ }
+ 
+ void idx_scores(sycl::queue& q, const Weights& w, const Rope& rope, const float* qraw, int64_t pos0, int R, const int32_t* ptab,
+-                const Indexer& idx, float* scores, int64_t stride) {
++                const Indexer& idx, float* scores, int64_t stride, RPos rpos) {
+   const int64_t n_vis_max = (pos0 + R) / kBlock;
+   if (n_vis_max < 1) return;
+   if (n_vis_max > stride) throw std::runtime_error("qsa: score stride too small");
+-  note(score_kernel(q, w.idx_q_norm, rope.theta_scale, qraw, pos0, R, ptab, idx.pooled, scores, stride, n_vis_max));
++  note(score_kernel(q, w.idx_q_norm, rope.theta_scale, qraw, pos0, R, ptab, idx.pooled, scores, stride, n_vis_max, rpos.p, rpos.stride));
+ }
+ 
+ void select(sycl::queue& q, const float* scores, int64_t stride, int64_t pos0, int R, int32_t* sel, int32_t* n_sel) {
+diff --git a/src/kernels/qsa.hpp b/src/kernels/qsa.hpp
+index 9fa2e93..9bb0078 100644
+--- a/src/kernels/qsa.hpp
++++ b/src/kernels/qsa.hpp
+@@ -39,6 +39,15 @@ constexpr int kPageBytes = 4096 + 128;  // [kv head][K | V][cell][256] int8, the
+ constexpr int kScaleOffset = 4096;
+ constexpr float kEps = 1e-6f;
+ 
++// M-RoPE positions of a call's tokens (images, DECISIONS "Qwen 4 images"): component c of token r is p[c * stride + r], c = 0 the time,
++// 1 the row, 2 the column (device memory, as qwenk::attn_heads' `pos`); null: text, all three the sequence position. IMRoPE's sections
++// [11, 11, 10] interleave the 32 pairs of a rotary head: pair ic turns by component ic % 3 of the position. A sequence that uses RPos
++// anywhere must use it for every call (the indexer remembers the first member of a block in progress from the positions it was given).
++struct RPos {
++  const int32_t* p = nullptr;
++  int64_t stride = 0;
++};
++
+ // IMRoPE for text (all of t, h, w the position): pair i of the first kRot dims turns by pos * theta_scale^i, the angle formed by
+ // repeated float multiplication as llama.cpp's rope does.
+ struct Rope {
+@@ -77,8 +86,9 @@ void free_cache(sycl::queue& q, Cache& c);
+ // The card-side indexer state of one (layer, sequence): the 4 raw keys of the block in progress, by position % 4.
+ // The pooled keys are the layer's, indexed by page (`pooled` of `pages` rows of 128 fp32).
+ struct Indexer {
+-  float* ring = nullptr;    // [4][128]
+-  float* pooled = nullptr;  // [pages][128]
++  float* ring = nullptr;      // [4][128]
++  float* pooled = nullptr;    // [pages][128]
++  int32_t* ring_pos = nullptr;  // [3]: the M-RoPE position (t, row, column) of the first member of the block in progress (RPos calls only)
+ };
+ Indexer alloc_indexer(sycl::queue& q, float* pooled_shared);  // only the ring; the pooled array is the layer's, shared
+ void free_indexer(sycl::queue& q, Indexer& i);
+@@ -95,18 +105,18 @@ struct Mirror {
+ // projections' outputs. Writes q [R][16][256] (normed, roped), gate [R][16][256] (as projected), and the quantized K/V of each token
+ // into page ptab[pos / 4] of `host` at cell pos % 4 and into `mirror`.
+ void prep(sycl::queue& q, const Weights& w, const Rope& rope, const float* qfull, const float* k, const float* v, int64_t pos0, int R,
+-          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out);
++          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out, RPos rpos = {});
+ 
+ // The indexer's raw keys kraw [R][128] of the same tokens: into the ring, and for each block the call completes, its pooled key
+ // into pooled[ptab[block]]. R == 1 is one launch, more are two.
+ void idx_pool(sycl::queue& q, const Weights& w, const Rope& rope, const float* kraw, int64_t pos0, int R, const int32_t* ptab,
+-              Indexer& idx);
++              Indexer& idx, RPos rpos = {});
+ 
+ // Scores of the blocks 0 .. n_vis(i) - 1 for each of R queries (query i is at position pos0 + i; n_vis = (pos + 1) / 4):
+ // scores [R][stride], stride >= the largest n_vis. qraw [R][512] is the indexer's q projection (4 heads x 128) before its norm
+ // and rope.
+ void idx_scores(sycl::queue& q, const Weights& w, const Rope& rope, const float* qraw, int64_t pos0, int R, const int32_t* ptab,
+-                const Indexer& idx, float* scores, int64_t stride);
++                const Indexer& idx, float* scores, int64_t stride, RPos rpos = {});
+ 
+ // The top min(n_vis, 512) blocks of each query by score (ties broken arbitrarily): sel [R][512] logical block ids (unordered),
+ // n_sel [R].
+diff --git a/src/model/image_rows.hpp b/src/model/image_rows.hpp
+index 51b631d..7002b8a 100644
+--- a/src/model/image_rows.hpp
++++ b/src/model/image_rows.hpp
+@@ -1,9 +1,12 @@
+-// Input rows given as embeddings instead of token ids: an image's rows from the vision encoder, which stand in for
+-// the text model's embedding of a token (llama.cpp feeds them unscaled, where a Gemma-family token embedding is multiplied by
+-// sqrt(n_embd); Qwen's is not scaled). A span of a chunk or an embedding input.
++// Input rows given as embeddings instead of token ids: an image's rows from the vision encoder, which stand in for the text
++// model's embedding of a token (llama.cpp feeds them unscaled, where a Gemma-family token embedding is multiplied by
++// sqrt(n_embd); Qwen's is not scaled), and the M-RoPE positions of a chunk that holds such rows (Qwen3-VL's family: Qwen3.6,
++// Qwen 4 35B-A3B). A span of a chunk or an embedding input.
+ #pragma once
+ 
+ #include <cstdint>
++#include <stdexcept>
++#include <vector>
+ 
+ namespace eklow::model {
+ 
+@@ -11,11 +14,88 @@ struct ImageRows {
+   int64_t offset = 0;  // the first token of the span within its chunk or input
+   int64_t n = 0;       // tokens (rows)
+   const float* rows = nullptr;  // host memory, fp32 [n][n_embd]; must outlive the step
+-  // The grid of rows for an M-RoPE text model (Qwen3.6): nx columns by ny rows, n = nx * ny, in raster order. The span takes
+-  // max(nx, ny) positions of the text, not n (mtmd_image_tokens_get_n_pos), and its rows' positions are (t, row, column) from
+-  // the span's first position. 0: no grid (the span is n consecutive positions).
++  // The grid of rows for an M-RoPE text model (Qwen3.6, Qwen 4): nx columns by ny rows, n = nx * ny, in raster order. The span
++  // takes max(nx, ny) positions of the text, not n (mtmd_image_tokens_get_n_pos), and its rows' positions are (t, row, column)
++  // from the span's first position. 0: no grid (the span is n consecutive positions).
+   int64_t nx = 0, ny = 0;
+   int64_t n_pos() const { return nx > 0 ? (nx > ny ? nx : ny) : n; }
+ };
+ 
++// Throws unless the spans of a chunk of `n` tokens lie inside it, in order, without overlap, with rows and a grid of n = nx * ny.
++inline void check_image_spans(const std::vector<ImageRows>& images, int64_t n) {
++  int64_t at = 0;
++  for (const ImageRows& im : images) {
++    if (im.n <= 0 || im.offset < at || im.offset + im.n > n || !im.rows || im.nx <= 0 || im.ny <= 0 || im.nx * im.ny != im.n)
++      throw std::runtime_error("bad image span (rows, grid, order or place)");
++    at = im.offset + im.n;
++  }
++}
++
++// The rotary positions of a chunk's tokens as llama.cpp's mtmd and graph give them (mtmd_image_tokens_get_decoder_pos,
++// mtmd_image_tokens_get_n_pos): the chunk's first token has the sequence index `start_pos` and `rope_delta` is the sequence
++// index minus the rotary position there (0 until an image has passed). A text token at sequence index s has (p, p, p) with
++// p = s - delta; an image's rows, from p = s - delta of its first row, (p, p + i / nx, p + i % nx) for row i, after which delta
++// grows by n - max(nx, ny) (the image's cells hold n sequence indices but max(nx, ny) positions). Writes out[3 * n]: the time
++// components, then the rows', then the columns' (the layout of qwenk::attn_heads' `pos`); returns the rope_delta that the next
++// chunk of the slot starts with.
++inline int64_t mrope_positions(int64_t start_pos, int64_t n, int64_t rope_delta, const std::vector<ImageRows>& images,
++                               int32_t* out) {
++  int32_t *t = out, *y = out + n, *x = out + 2 * n;
++  int64_t delta = rope_delta;
++  size_t k = 0;
++  for (int64_t j = 0; j < n;) {
++    if (k < images.size() && j == images[k].offset) {
++      const ImageRows& im = images[k];
++      const int64_t p = start_pos + j - delta;
++      for (int64_t r = 0; r < im.n; ++r) {
++        t[j + r] = int32_t(p);
++        y[j + r] = int32_t(p + r / im.nx);
++        x[j + r] = int32_t(p + r % im.nx);
++      }
++      delta += im.n - im.n_pos();
++      j += im.n;
++      ++k;
++    } else {
++      t[j] = y[j] = x[j] = int32_t(start_pos + j - delta);
++      ++j;
++    }
++  }
++  return delta;
++}
++
++// The rope_delta after a chunk of `images` spans (what mrope_positions returns), without the positions.
++inline int64_t rope_delta_after(int64_t rope_delta, const std::vector<ImageRows>& images) {
++  for (const ImageRows& im : images) rope_delta += im.n - im.n_pos();
++  return rope_delta;
++}
++
++// Prompt ids with one image pad (<|image_pad|>, 248056) between <|vision_start|> and <|vision_end|> for each image (what the
++// chat template renders; llama-server's rendering has its media marker there and mtmd puts <|vision_start|>, the rows and
++// <|vision_end|> in its place: the same ids) to the ids the engine takes: each pad repeated for the image's rows. `grids` is
++// (nx, ny) per image in order; the spans (offset, n, nx, ny; no rows yet) go to `spans`. The pad id stands in for the rows in the
++// token history: Qwen 4's n-gram embedding hashes an image row as that token (its GGUF's ple.image_token_id), which is what
++// llama.cpp stores for a cell that came from an embedding.
++inline std::vector<int32_t> expand_image_pads(const std::vector<int32_t>& ids, int32_t pad_id,
++                                              const std::vector<std::pair<int64_t, int64_t>>& grids, std::vector<ImageRows>* spans) {
++  std::vector<int32_t> out;
++  size_t k = 0;
++  for (int32_t id : ids) {
++    if (id != pad_id) {
++      out.push_back(id);
++      continue;
++    }
++    if (k >= grids.size()) throw std::runtime_error("more image pads than images");
++    ImageRows im;
++    im.offset = int64_t(out.size());
++    im.nx = grids[k].first;
++    im.ny = grids[k].second;
++    im.n = im.nx * im.ny;
++    out.insert(out.end(), size_t(im.n), pad_id);
++    if (spans) spans->push_back(im);
++    ++k;
++  }
++  if (k != grids.size()) throw std::runtime_error("fewer image pads than images");
++  return out;
++}
++
+ }  // namespace eklow::model
+diff --git a/tools/qwen4_test/qsa_mrope_test.cpp b/tools/qwen4_test/qsa_mrope_test.cpp
+new file mode 100644
+index 0000000..219c71c
+--- /dev/null
++++ b/tools/qwen4_test/qsa_mrope_test.cpp
+@@ -0,0 +1,202 @@
++// eklow-qsa-mrope-test: Qwen 4's QSA kernels with M-RoPE positions (qsa::RPos, for image tokens) against a CPU reference, and the
++// text path against itself.
++//   A prompt of 40 tokens: 6 text tokens, a 4 x 3 image (12 rows, 4 positions), 22 text tokens, in chunks (7, 16, then single decode-like
++//   tokens, then 9) so that blocks complete across chunks (the indexer's ring remembers the first member's position), checked:
++//   q (norm, rope by the position's components), the indexer's pooled keys (rope at the first member's position) and its scores.
++//   With RPos set to (pos, pos, pos) everything equals the null path bit for bit.
++#include "common.hpp"
++
++#include <algorithm>
++#include <numeric>
++
++#include "kernels/qsa.hpp"
++#include "rt/device.hpp"
++
++using namespace q4t;
++using namespace eklow;
++using namespace eklow::qsa;
++
++namespace {
++
++constexpr float kThetaBase = 1e7f;
++float theta_scale() { return std::pow(kThetaBase, -2.0f / 64.0f); }
++
++// The first 64 dims, pairs (i, i + 32); pair ic turns by component ic % 3 of the position, llama.cpp's float recurrence per chain.
++void rope3(float* v, const int p[3]) {
++  const float ts = theta_scale();
++  float th[3] = {float(p[0]), float(p[1]), float(p[2])};
++  for (int ic = 0; ic < 32; ++ic) {
++    const float c = std::cos(th[ic % 3]), s = std::sin(th[ic % 3]);
++    const float x0 = v[ic], x1 = v[ic + 32];
++    v[ic] = x0 * c - x1 * s;
++    v[ic + 32] = x0 * s + x1 * c;
++    for (float& t : th) t *= ts;
++  }
++}
++void rms_ref(float* v, const float* w, int n) {
++  float ss = 0;
++  for (int i = 0; i < n; ++i) ss += v[i] * v[i];
++  const float inv = 1.0f / std::sqrt(ss / float(n) + kEps);
++  for (int i = 0; i < n; ++i) v[i] = v[i] * inv * w[i];
++}
++
++struct Out {
++  std::vector<float> q, scores, pooled;  // q [T][4096] (for the chunk rows), scores [T][stride], pooled [pages][128]
++};
++
++constexpr int kT = 40, kStride = 16;
++
++// The prompt's rotary positions: [3][kT]
++std::vector<int32_t> prompt_positions(bool text_only) {
++  std::vector<int32_t> p(size_t(3 * kT));
++  int delta = 0;
++  for (int s = 0; s < kT; ++s) {
++    int t, y, x;
++    if (!text_only && s >= 6 && s < 18) {
++      const int i = s - 6;
++      t = 6, y = 6 + i / 4, x = 6 + i % 4;
++      if (i == 11) delta = 12 - 4;
++    } else {
++      t = y = x = s - delta;
++    }
++    p[size_t(s)] = t, p[size_t(kT + s)] = y, p[size_t(2 * kT + s)] = x;
++  }
++  return p;
++}
++
++}  // namespace
++
++int main() {
++  sycl::queue q(rt::pick_device(), sycl::property_list{sycl::property::queue::in_order{}});
++  std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
++  const auto qn = [&] { auto v = randn(256, 1, 0.3f); for (auto& e : v) e += 1.f; return v; }();
++  const auto kn = [&] { auto v = randn(256, 2, 0.3f); for (auto& e : v) e += 1.f; return v; }();
++  const auto iqn = [&] { auto v = randn(128, 3, 0.3f); for (auto& e : v) e += 1.f; return v; }();
++  const auto ikn = [&] { auto v = randn(128, 4, 0.3f); for (auto& e : v) e += 1.f; return v; }();
++  const auto qfull = randn(size_t(kT) * 16 * 512, 11), kk = randn(size_t(kT) * 512, 12), vv = randn(size_t(kT) * 512, 13);
++  const auto kraw = randn(size_t(kT) * 128, 14), qraw = randn(size_t(kT) * 512, 15);
++  Weights w;
++  w.q_norm = dev_copy(q, qn), w.k_norm = dev_copy(q, kn), w.idx_q_norm = dev_copy(q, iqn), w.idx_k_norm = dev_copy(q, ikn);
++  float *d_qfull = dev_copy(q, qfull), *d_k = dev_copy(q, kk), *d_v = dev_copy(q, vv), *d_kraw = dev_copy(q, kraw), *d_qraw = dev_copy(q, qraw);
++  const Rope rope = make_rope(kThetaBase);
++  const int pages = kT / 4 + 2;
++  std::vector<int32_t> ptab(static_cast<size_t>(pages));
++  std::iota(ptab.begin(), ptab.end(), 0);
++  std::reverse(ptab.begin(), ptab.end());
++  int32_t* d_ptab = dev_copy(q, ptab);
++  float* d_qo = sycl::malloc_device<float>(size_t(kT) * 4096, q);
++  float* d_go = sycl::malloc_device<float>(size_t(kT) * 4096, q);
++  float* d_sc = sycl::malloc_device<float>(size_t(kT) * kStride, q);
++
++  // chunks: (start, n)
++  const std::vector<std::pair<int, int>> chunks = {{0, 7}, {7, 16}, {23, 1}, {24, 1}, {25, 1}, {26, 1}, {27, 1}, {28, 1}, {29, 1}, {30, 1}, {31, 9}};
++  auto run = [&](const std::vector<int32_t>* rp, Out& out) {
++    HostPool host = alloc_host_pool(q, pages);
++    std::memset(host.data, 0, size_t(pages) * kPageBytes);
++    float* pooled = sycl::malloc_device<float>(size_t(pages) * 128, q);
++    q.memset(pooled, 0, size_t(pages) * 128 * 4).wait();
++    Indexer idx = alloc_indexer(q, pooled);
++    int32_t* d_rp = rp ? dev_copy(q, *rp) : nullptr;
++    out.q.assign(size_t(kT) * 4096, 0.f);
++    out.scores.assign(size_t(kT) * kStride, -1.f);
++    for (auto [s, n] : chunks) {
++      const RPos r{d_rp ? d_rp + s : nullptr, kT};
++      prep(q, w, rope, d_qfull + size_t(s) * 8192, d_k + size_t(s) * 512, d_v + size_t(s) * 512, s, n, d_ptab, host, Mirror{nullptr, nullptr}, d_qo + size_t(s) * 4096,
++           d_go + size_t(s) * 4096, r);
++      idx_pool(q, w, rope, d_kraw + size_t(s) * 128, s, n, d_ptab, idx, r);
++      idx_scores(q, w, rope, d_qraw + size_t(s) * 512, s, n, d_ptab, idx, d_sc + size_t(s) * kStride, kStride, r);
++      q.wait();
++    }
++    q.memcpy(out.q.data(), d_qo, out.q.size() * 4).wait();
++    // the scores of query s are at row (s) of d_sc (offset s * kStride, then r * stride within the chunk)
++    std::vector<float> sc(size_t(kT) * kStride);
++    q.memcpy(sc.data(), d_sc, sc.size() * 4).wait();
++    out.pooled.resize(size_t(pages) * 128);
++    q.memcpy(out.pooled.data(), pooled, out.pooled.size() * 4).wait();
++    // scores per chunk were written chunk-relative: row r of chunk (s, n) is at (s + r) * kStride
++    out.scores = sc;
++    if (d_rp) sycl::free(d_rp, q);
++    free_indexer(q, idx);
++    sycl::free(pooled, q);
++    free_host_pool(q, host);
++  };
++
++  bool ok = true;
++  // 1. M-RoPE against the reference
++  const auto P = prompt_positions(false);
++  Out got;
++  run(&P, got);
++  double qe = 0, qr = 0, pe = 0, pr = 0, se = 0, sr = 0;
++  const int ptab_inv = 0;
++  (void)ptab_inv;
++  for (int s = 0; s < kT; ++s) {
++    const int p3[3] = {P[size_t(s)], P[size_t(kT + s)], P[size_t(2 * kT + s)]};
++    for (int h = 0; h < 16; ++h) {
++      float x[256];
++      std::memcpy(x, &qfull[(size_t(s) * 16 + h) * 512], 1024);
++      rms_ref(x, qn.data(), 256);
++      rope3(x, p3);
++      for (int d = 0; d < 256; ++d) {
++        const double e = double(got.q[size_t(s) * 4096 + h * 256 + d]) - x[d];
++        qe += e * e, qr += double(x[d]) * x[d];
++      }
++    }
++  }
++  // pooled keys: block b's first member is token 4b
++  std::vector<float> ref_pooled(size_t(kT / 4) * 128);
++  for (int b = 0; b < kT / 4; ++b) {
++    float m[128];
++    for (int i = 0; i < 128; ++i) m[i] = ((kraw[size_t(4 * b) * 128 + i] + kraw[size_t(4 * b + 1) * 128 + i]) + kraw[size_t(4 * b + 2) * 128 + i] + kraw[size_t(4 * b + 3) * 128 + i]) * 0.25f;
++    rms_ref(m, ikn.data(), 128);
++    const int p3[3] = {P[size_t(4 * b)], P[size_t(kT + 4 * b)], P[size_t(2 * kT + 4 * b)]};
++    rope3(m, p3);
++    std::memcpy(&ref_pooled[size_t(b) * 128], m, 512);
++    for (int i = 0; i < 128; ++i) {
++      const double e = double(got.pooled[size_t(ptab[size_t(b)]) * 128 + i]) - m[i];
++      pe += e * e, pr += double(m[i]) * m[i];
++    }
++  }
++  // scores: query s sees blocks 0 .. (s + 1) / 4 - 1
++  size_t n_sc = 0;
++  for (int s = 0; s < kT; ++s) {
++    const int p3[3] = {P[size_t(s)], P[size_t(kT + s)], P[size_t(2 * kT + s)]};
++    float qq[512];
++    std::memcpy(qq, &qraw[size_t(s) * 512], 2048);
++    for (int h = 0; h < 4; ++h) {
++      rms_ref(&qq[h * 128], iqn.data(), 128);
++      rope3(&qq[h * 128], p3);
++    }
++    for (int b = 0; b < (s + 1) / 4; ++b) {
++      float sc = 0;
++      for (int h = 0; h < 4; ++h) {
++        double d = 0;
++        for (int i = 0; i < 128; ++i) d += double(qq[h * 128 + i]) * ref_pooled[size_t(b) * 128 + i];
++        sc += std::max(float(d), 0.f) * (1.0f / std::sqrt(128.0f));
++      }
++      const double e = double(got.scores[size_t(s) * kStride + b]) - sc;
++      se += e * e, sr += double(sc) * sc;
++      ++n_sc;
++    }
++  }
++  std::printf("M-RoPE q (norm, rope)        rms err/rms ref %.2e\n", std::sqrt(qe / qr));
++  std::printf("M-RoPE pooled keys           rms err/rms ref %.2e\n", std::sqrt(pe / pr));
++  std::printf("M-RoPE indexer scores (%zu)  rms err/rms ref %.2e\n", n_sc, std::sqrt(se / sr));
++  ok &= std::sqrt(qe / qr) < 1e-5 && std::sqrt(pe / pr) < 1e-5 && std::sqrt(se / sr) < 1e-4;
++
++  // 2. the text path: RPos all equal to the sequence position against no RPos, bit for bit
++  const auto T0 = prompt_positions(true);
++  Out a, b;
++  run(&T0, a);
++  run(nullptr, b);
++  const bool same = a.q == b.q && a.scores == b.scores && a.pooled == b.pooled;
++  std::printf("text positions as RPos vs null: %s\n", same ? "identical" : "DIFFERENT");
++  ok &= same;
++  // and that the images changed something (the test would pass with the positions ignored otherwise)
++  Out txt;
++  run(nullptr, txt);
++  const bool differs = txt.q != got.q && txt.pooled != got.pooled && txt.scores != got.scores;
++  std::printf("image positions differ from text ones: %s\n", differs ? "yes" : "NO");
++  ok &= differs;
++  std::printf("%s\n", ok ? "qsa mrope: all within tolerance" : "qsa mrope: FAILED");
++  return ok ? 0 : 1;
++}
+-- 
+2.56.1
+
+
+From e0297e6aeb2613a0df3e0a006e42ebc0689df3f4 Mon Sep 17 00:00:00 2001
+From: son-of-anton-bot <307402699+son-of-anton-bot@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 00:23:37 -0600
+Subject: [PATCH 2/2] qwen4 engine: eklow-engine-run-qwen4-image, a prompt with
+ images against llama.cpp's own run
+
+Model: claude-sonnet-5-5
+---
+ CMakeLists.txt                        |   4 +
+ tools/engine_run_qwen4_image/main.cpp | 276 ++++++++++++++++++++++++++
+ 2 files changed, 280 insertions(+)
+ create mode 100644 tools/engine_run_qwen4_image/main.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b720121..e231dd9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -380,6 +380,10 @@ add_executable(eklow-engine-run-qwen4 tools/engine_run_qwen4/main.cpp)
+ target_link_libraries(eklow-engine-run-qwen4 PRIVATE eklow_qwen4_engine)
+ eklow_sycl(eklow-engine-run-qwen4)
+ 
++add_executable(eklow-engine-run-qwen4-image tools/engine_run_qwen4_image/main.cpp)
++target_link_libraries(eklow-engine-run-qwen4-image PRIVATE eklow_qwen4_engine)
++eklow_sycl(eklow-engine-run-qwen4-image)
++
+ # The 4090's decode picks through an LRU cache of QSA's pages: misses a step.
+ add_executable(eklow-qsa-replay tools/qsa_replay/main.cpp)
+ target_link_libraries(eklow-qsa-replay PRIVATE eklow_host)
+diff --git a/tools/engine_run_qwen4_image/main.cpp b/tools/engine_run_qwen4_image/main.cpp
+new file mode 100644
+index 0000000..12b4662
+--- /dev/null
++++ b/tools/engine_run_qwen4_image/main.cpp
+@@ -0,0 +1,276 @@
++// eklow-engine-run-qwen4-image: Qwen 4 35B-A3B's engine (engine/engine_qwen4, QSA wired) on a prompt with images against llama.cpp's
++// own run of it (eklow-oracle --mmproj ... --image ... --prompt-file ..., case directory CASE: tokens.json with -1 for an image's
++// rows and each image's first sequence index, rotary start, grid; image_K.f32, the oracle's rows; logits.f32 for the last
++// --logits-last positions; index.json).
++//
++//   eklow-engine-run-qwen4-image --model FIRST_SHARD.gguf --case CASE [--rows DIR] [--chunk N] [--logits N] [--gen N] [--kv-pool N]
++//                                [--experts PROFILE.json] [--experts-per-layer N] [--cpu-threads N]
++//
++// --rows DIR: eklow-vision-qwen's rows (image_K.f32 and images.json, --out DIR) instead of the oracle's. The prompt runs in chunks cut
++// at image boundaries (an image is never split; --chunk must hold the largest). Reports the last positions' logits against llama.cpp's
++// (top-1 agreement, mean KL), then --gen greedy tokens (ids) fed back with the rope_delta the images left.
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <iterator>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "core/json.hpp"
++#include "core/json_value.hpp"
++#include "engine/engine_qwen4.hpp"
++#include "engine/extras_qwen4.hpp"
++#include "engine/qsa_extras.hpp"
++#include "model/image_rows.hpp"
++#include "model/qwen4.hpp"
++#include "rt/device.hpp"
++
++using namespace eklow;
++
++namespace {
++
++std::vector<std::string> shards_of(const std::string& first) {
++  const size_t of = first.rfind("-of-");
++  if (of == std::string::npos || of < 6) return {first};
++  const int n = std::atoi(first.c_str() + of + 4);
++  std::vector<std::string> out;
++  for (int i = 1; i <= n; ++i) {
++    char buf[32];
++    std::snprintf(buf, sizeof buf, "-%05d-of-%05d.gguf", i, n);
++    out.push_back(first.substr(0, of - 6) + buf);
++  }
++  return out;
++}
++
++json::Value read_json(const std::string& path) {
++  std::ifstream in(path);
++  if (!in) throw std::runtime_error("cannot read " + path);
++  return json::parse(std::string((std::istreambuf_iterator<char>(in)), {}));
++}
++int64_t num(const json::Value& v, const char* k) { return std::atoll(v.find(k)->int_digits().c_str()); }
++
++std::vector<float> read_f32(const std::string& path, int64_t n) {
++  std::vector<float> v(static_cast<size_t>(n));
++  std::ifstream in(path, std::ios::binary);
++  in.read(reinterpret_cast<char*>(v.data()), std::streamsize(n * 4));
++  if (!in) throw std::runtime_error("short read of " + path);
++  return v;
++}
++
++void compare_logits(const float* ref, const float* got, int64_t V, bool& agree, double& kl) {
++  int64_t ia = 0, ib = 0;
++  double ma = ref[0], mb = got[0];
++  for (int64_t v = 1; v < V; ++v) {
++    if (ref[v] > ma) ma = ref[v], ia = v;
++    if (got[v] > mb) mb = got[v], ib = v;
++  }
++  agree = ia == ib;
++  double za = 0, zb = 0;
++  for (int64_t v = 0; v < V; ++v) za += std::exp(double(ref[v]) - ma), zb += std::exp(double(got[v]) - mb);
++  kl = 0;
++  for (int64_t v = 0; v < V; ++v) {
++    const double pa = std::exp(double(ref[v]) - ma) / za, lpb = double(got[v]) - mb - std::log(zb);
++    if (pa > 1e-12) kl += pa * (std::log(pa) - lpb);
++  }
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++  std::string model_path, case_dir, rows_dir, profile;
++  int64_t chunk = 512, logits = 16, gen = 0, kv_pool = 4096, epl = -1;
++  bool verbose = false;
++  std::string ref_logits;  // another run's case directory whose logits.f32 is the reference (the CUDA run, where --case is the CPU run)
++  bool band_only = false;  // compare --case's logits with --ref-logits's and stop (llama.cpp's own CPU / CUDA spread)
++  int sabotage = 0;  // test: 1 the grid as one row (nx = n, ny = 1), 2 the grid transposed (nx, ny swapped)
++  int cpu_threads = 8;
++  for (int i = 1; i < argc; ++i) {
++    const std::string a = argv[i];
++    auto next = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
++    if (a == "--model") model_path = next();
++    else if (a == "--case") case_dir = next();
++    else if (a == "--rows") rows_dir = next();
++    else if (a == "--chunk") chunk = std::atoll(next().c_str());
++    else if (a == "--logits") logits = std::atoll(next().c_str());
++    else if (a == "--verbose") verbose = true;
++    else if (a == "--ref-logits") ref_logits = next();
++    else if (a == "--band-only") band_only = true;
++    else if (a == "--sabotage") sabotage = std::atoi(next().c_str());
++    else if (a == "--gen") gen = std::atoll(next().c_str());
++    else if (a == "--kv-pool") kv_pool = std::atoll(next().c_str());
++    else if (a == "--experts") profile = next();
++    else if (a == "--experts-per-layer") epl = std::atoll(next().c_str());
++    else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
++    else {
++      std::fprintf(stderr, "unknown argument %s\n", a.c_str());
++      return 2;
++    }
++  }
++  if (model_path.empty() || case_dir.empty()) {
++    std::fprintf(stderr, "usage: eklow-engine-run-qwen4-image --model FIRST_SHARD --case CASE [--rows DIR] [--chunk N] [--logits N] [--gen N]\n");
++    return 2;
++  }
++  try {
++    const json::Value tk = read_json(case_dir + "/tokens.json"), ix = read_json(case_dir + "/index.json");
++    std::vector<int32_t> ids;
++    for (const auto& v : tk.find("ids")->items()) ids.push_back(int32_t(std::atoll(v.int_digits().c_str())));
++    const int64_t N = int64_t(ids.size()), V = num(ix, "n_vocab"), n_logit_rows = num(ix, "logits_rows");
++    const int64_t R = std::min(logits, n_logit_rows);
++    constexpr int32_t kPad = 248056;
++    // the images: spans, rows
++    std::vector<model::ImageRows> spans;
++    std::vector<std::vector<float>> rows;
++    const model::Qwen4Config* mcp = nullptr;
++    (void)mcp;
++    int64_t k = 0;
++    for (const auto& im : tk.find("images")->items()) {
++      model::ImageRows s;
++      s.offset = num(im, "pos"), s.n = num(im, "n"), s.nx = num(im, "nx"), s.ny = num(im, "ny");
++      for (int64_t j = 0; j < s.n; ++j) {
++        if (ids[size_t(s.offset + j)] != -1) throw std::runtime_error("an image's rows are not -1 in tokens.json");
++        ids[size_t(s.offset + j)] = kPad;
++      }
++      rows.push_back(read_f32((rows_dir.empty() ? case_dir : rows_dir) + "/image_" + std::to_string(k) + ".f32", s.n * 2048));
++      spans.push_back(s);
++      ++k;
++    }
++    for (size_t i = 0; i < spans.size(); ++i) spans[i].rows = rows[i].data();
++    for (int32_t t : ids)
++      if (t < 0) throw std::runtime_error("negative ids left (an image row not covered by images)");
++    std::printf("prompt: %lld tokens, %zu images\n", (long long)N, spans.size());
++
++    if (band_only) {
++      auto load = [&](const std::string& d) {
++        std::vector<float> v(static_cast<size_t>(n_logit_rows * V));
++        std::ifstream in(d + "/logits.f32", std::ios::binary);
++        in.read(reinterpret_cast<char*>(v.data()), std::streamsize(v.size() * 4));
++        if (!in) throw std::runtime_error("short read of " + d + "/logits.f32");
++        return v;
++      };
++      const auto a = load(ref_logits.empty() ? case_dir : ref_logits), b = load(case_dir);
++      int64_t agree = 0;
++      double klsum = 0, klmax = 0;
++      for (int64_t r = R > 0 ? n_logit_rows - R : 0; r < n_logit_rows; ++r) {
++        bool ag;
++        double kl;
++        compare_logits(&a[size_t(r * V)], &b[size_t(r * V)], V, ag, kl);
++        agree += ag, klsum += kl, klmax = std::max(klmax, kl);
++        if (verbose) std::printf("  position %lld: top-1 %s, KL %.3e\n", (long long)(N - n_logit_rows + r), ag ? "agrees" : "differs", kl);
++      }
++      std::printf("%s against %s: last %lld positions, top-1 agrees at %lld, mean KL %.3e, worst %.3e\n", case_dir.c_str(), ref_logits.c_str(), (long long)R, (long long)agree,
++                  klsum / double(std::max<int64_t>(R, 1)), klmax);
++      return 0;
++    }
++    sycl::queue q(rt::pick_device(), sycl::property::queue::in_order());
++    model::Qwen4Model model(shards_of(model_path));
++    const model::Qwen4Config& mc = model.config();
++    engine::qwen4::Config cfg;
++    cfg.n_slots = 1;
++    cfg.max_batch = cfg.max_chunk = chunk;
++    cfg.expert_profile = profile;
++    cfg.experts_per_layer = epl;
++    cfg.cpu_threads = cpu_threads;
++    cfg.max_logits = std::max<int64_t>(64, R);
++    engine::qwen4::QsaConfig qc;
++    qc.n_slots = cfg.n_slots;
++    qc.pool_positions = std::max<int64_t>(kv_pool, N + gen + 64);
++    qc.max_rows = cfg.max_batch;
++    auto qsa = engine::qwen4::make_qsa(q, model, qc);
++    auto extras = std::make_unique<engine::qwen4::KernelExtras>(q, model, cfg.n_slots, cfg.max_batch, shards_of(model_path).back(), 8, std::move(qsa));
++    engine::qwen4::Engine eng(q, model, cfg, std::move(extras));
++    std::printf("engine up: %lld experts on the card, %lld on the CPU\n", (long long)eng.hot_experts(), (long long)eng.cold_experts());
++
++    // prefill in chunks cut at image boundaries
++    std::vector<float> last;
++    int64_t delta = 0;
++    const auto t0 = std::chrono::steady_clock::now();
++    for (int64_t s = 0; s < N;) {
++      int64_t n = std::min<int64_t>(chunk, N - s);
++      std::vector<model::ImageRows> cs;
++      for (const auto& im : spans) {
++        if (im.offset + im.n <= s) continue;
++        if (im.offset >= s + n) break;
++        if (im.offset > s) {
++          n = im.offset - s;  // the chunk ends where the image starts
++          break;
++        }
++        if (im.offset + im.n > s + n) throw std::runtime_error("an image is larger than --chunk");
++        model::ImageRows c = im;
++        c.offset -= s;
++        cs.push_back(c);
++      }
++      // (a chunk cut before an image ends before it: recompute the spans inside the shortened chunk)
++      cs.clear();
++      for (const auto& im : spans)
++        if (im.offset >= s && im.offset + im.n <= s + n) {
++          model::ImageRows c = im;
++          c.offset -= s;
++          cs.push_back(c);
++        }
++      if (sabotage == 1) for (auto& m : cs) m.nx = m.n, m.ny = 1;
++      if (sabotage == 2) for (auto& m : cs) std::swap(m.nx, m.ny);
++      engine::qwen4::Chunk c;
++      c.slot = 0;
++      c.start_pos = s;
++      c.tokens.assign(ids.begin() + s, ids.begin() + s + n);
++      c.images = cs;
++      c.rope_delta = delta;
++      if (sabotage == 2 || sabotage == 3) c.rope_delta = 0;
++      if (sabotage == 3) for (auto& m : c.images) m.nx = 1, m.ny = m.n;
++      c.logits_rows = s + n >= N ? std::min<int64_t>(R, n) : 0;
++      auto lg = eng.step({c});
++      delta = model::rope_delta_after(delta, cs);
++      if (!lg.empty()) last = std::move(lg);
++      s += n;
++    }
++    std::printf("prefill: %.2f s, rope_delta %lld (next rotary position %lld)\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
++                (long long)delta, (long long)(N - delta));
++    // llama.cpp's logits of the last positions
++    std::vector<float> ref(static_cast<size_t>(n_logit_rows * V));
++    {
++      std::ifstream in((ref_logits.empty() ? case_dir : ref_logits) + "/logits.f32", std::ios::binary);
++      in.read(reinterpret_cast<char*>(ref.data()), std::streamsize(ref.size() * 4));
++      if (!in) throw std::runtime_error("short read of logits.f32");
++    }
++    const int64_t have = int64_t(last.size()) / V;
++    int64_t agree = 0;
++    double klsum = 0, klmax = 0;
++    for (int64_t r = 0; r < have; ++r) {
++      bool a;
++      double kl;
++      compare_logits(&ref[size_t(n_logit_rows - have + r) * size_t(V)], &last[size_t(r * V)], V, a, kl);
++      agree += a;
++      if (verbose) std::printf("  row %lld (position %lld): top-1 %s, KL %.3e\n", (long long)r, (long long)(N - have + r), a ? "agrees" : "differs", kl);
++      klsum += kl;
++      klmax = std::max(klmax, kl);
++    }
++    std::printf("logits of the last %lld positions: top-1 agrees at %lld, mean KL(llama.cpp || eklow) %.3e, worst %.3e\n", (long long)have, (long long)agree,
++                klsum / double(std::max<int64_t>(have, 1)), klmax);
++    // greedy tokens
++    if (gen > 0 && have > 0) {
++      auto argmax = [&](const float* p) { return int32_t(std::max_element(p, p + V) - p); };
++      std::printf("greedy ids:");
++      int32_t t = argmax(&last[size_t((have - 1) * V)]);
++      for (int64_t g = 0; g < gen; ++g) {
++        std::printf(" %d", t);
++        engine::qwen4::Chunk c;
++        c.slot = 0;
++        c.start_pos = N + g;
++        c.tokens = {t};
++        c.rope_delta = delta;
++        c.logits_rows = 1;
++        const auto lg = eng.step({c});
++        t = argmax(lg.data());
++      }
++      std::printf("\n");
++    }
++    return 0;
++  } catch (const std::exception& e) {
++    std::fprintf(stderr, "error: %s\n", e.what());
++    return 1;
++  }
++}
+-- 
+2.56.1
+

@@ -12,7 +12,7 @@
 
 namespace eklow::cpu {
 
-enum class QType { Q8_0, Q5_K, NVFP4 };
+enum class QType { Q8_0, Q5_K, NVFP4, Q4_K, Q6_K, IQ4_XS };
 
 const char* qtype_name(QType t);
 int qtype_block(QType t);        // weights per block (32, 256 or 64)

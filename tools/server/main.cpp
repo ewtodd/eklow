@@ -75,16 +75,26 @@
 #include "core/json_value.hpp"
 #include "engine/engine_gemma4.hpp"
 #include "engine/engine_inkling.hpp"
+#include "engine/engine_qwen4.hpp"
+#include "engine/extras_qwen4.hpp"
+#include "engine/qsa_extras.hpp"
+#include "model/qwen4.hpp"
 #include "image/gemma4_image.hpp"
 #include "model/dflash2.hpp"
 #include "model/embed_gemma2.hpp"
 #include "model/gguf.hpp"
 #include "model/vision_gemma4v.hpp"
 #include "model/vision_inkling2v.hpp"
+#include "model/vision_qwen3vl.hpp"
+#include "image/qwen3vl_image.hpp"
 #include "image/inkling_image.hpp"
 #include "rt/device.hpp"
 #include "serve/openai_gemma4.hpp"
 #include "serve/openai_inkling.hpp"
+#include "serve/openai_qwen4.hpp"
+#include "serve/scheduler_qwen4.hpp"
+#include "text/chat_qwen4.hpp"
+#include "text/tokenizer_qwen.hpp"
 #include "serve/scheduler_gemma4.hpp"
 #include "serve/scheduler_inkling.hpp"
 #include "text/chat_gemma4.hpp"
@@ -203,6 +213,19 @@ std::string file_identity(const std::string& path) {
   return real.string() + " " + std::to_string(size) + " " + serve::chain_root(ends).hex();
 }
 
+std::vector<std::string> shards_of(const std::string& first) {
+  const size_t of = first.rfind("-of-");
+  if (of == std::string::npos || of < 6) return {first};
+  const int n = std::atoi(first.c_str() + of + 4);
+  std::vector<std::string> out;
+  for (int i = 1; i <= n; ++i) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "-%05d-of-%05d.gguf", i, n);
+    out.push_back(first.substr(0, of - 6) + buf);
+  }
+  return out;
+}
+
 void reply_error(httplib::Response& res, const serve::gemma4::ApiError& e) {
   log_line(fmt("error %d (%s): ", e.status, e.type.c_str()) + e.what());
   res.status = e.status;
@@ -287,6 +310,65 @@ class ImageService {
   int64_t n_embd_;
   std::function<image::Patches(const image::Rgb&)> prepare_;
   std::function<std::shared_ptr<std::vector<float>>(const image::Patches&)> encode_;
+  std::function<std::shared_ptr<void>()> hold_;
+  std::mutex enc_mu_, cache_mu_;
+  std::list<Entry> cache_;
+};
+
+// Qwen 4's tower (Qwen3-VL's): the same service for its rows and their grids. Decoded and cut on the host, encoded on the card
+// with the scheduler held, one at a time, the rows copied to host memory; a few encoded images kept by the hash of their bytes.
+class QwenImageService {
+ public:
+  QwenImageService(model::VisionQwen3VL& v, int tokens) : v_(v), tokens_(tokens), spec_(v.spec(tokens)) {}
+  void bind(std::function<std::shared_ptr<void>()> hold) { hold_ = std::move(hold); }
+
+  serve::qwen4::EncodedImage operator()(std::span<const uint8_t> bytes) {
+    uint64_t h = 0xcbf29ce484222325ull ^ uint64_t(tokens_);  // FNV-1a over the bytes, from the budget
+    for (uint8_t b : bytes) h = (h ^ b) * 0x100000001b3ull;
+    {
+      std::lock_guard lk(cache_mu_);
+      for (auto it = cache_.begin(); it != cache_.end(); ++it)
+        if (it->image.hash == h && it->n_bytes == int64_t(bytes.size())) {
+          cache_.splice(cache_.begin(), cache_, it);
+          return it->image;
+        }
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    std::lock_guard lk(enc_mu_);
+    std::shared_ptr<void> hold;
+    if (hold_) hold = hold_();
+    const auto t1 = std::chrono::steady_clock::now();
+    model::QwenHostRows rows;
+    try {
+      rows = v_.encode_host(bytes, spec_);
+    } catch (const std::invalid_argument& e) {
+      throw serve::gemma4::ApiError(400, "invalid_request_error", "unsupported_content", std::string("image_url: ") + e.what());
+    }
+    hold.reset();  // the rows are on the host: the scheduler goes on while they are checked and cached
+    size_t bad = 0;
+    for (float x : rows.rows) bad += !std::isfinite(x);
+    if (bad) log_line(fmt("image: %zu of %zu row values are not finite", bad, rows.rows.size()));
+    log_line(fmt("image: %dx%d tokens | wait %.2f s, encoded in %.2f s", rows.grid_w, rows.grid_h, seconds(t1 - t0),
+                 seconds(std::chrono::steady_clock::now() - t1)));
+    serve::qwen4::EncodedImage e;
+    e.hash = h, e.nx = rows.grid_w, e.ny = rows.grid_h;
+    e.rows = std::make_shared<std::vector<float>>(std::move(rows.rows));
+    {
+      std::lock_guard ck(cache_mu_);
+      cache_.push_front({e, int64_t(bytes.size())});
+      if (cache_.size() > 6) cache_.pop_back();
+    }
+    return e;
+  }
+
+ private:
+  struct Entry {
+    serve::qwen4::EncodedImage image;
+    int64_t n_bytes;
+  };
+  model::VisionQwen3VL& v_;
+  int tokens_;
+  image::QwenSpec spec_;
   std::function<std::shared_ptr<void>()> hold_;
   std::mutex enc_mu_, cache_mu_;
   std::list<Entry> cache_;
@@ -444,12 +526,16 @@ int main(int argc, char** argv) {
   int64_t draft_full_context = 0;  // a plain draft's full-attention layer: positions per slot it keeps (0: the draft code's 32,768)
   int draft_sliding_causal = -1;   // -1 the draft's own, 0 or 1: to measure the difference (Dflash2::Options::sliding_causal)
   int port = 8081, slots = 2, embed_port = 8082;
-  int64_t ctx = 65536, batch = 0, chunk = 0;  // 0: the model's default (Bolt 2,048, Inkling 1,024)
+  int64_t ctx = 0, batch = 0, chunk = 0;  // 0: the model's default (Bolt 2,048 and 65,536, Inkling 1,024 and 65,536, Qwen 4 2,048 and 262,144)
   // Inkling's experts (engine/engine_inkling.hpp): the routing profile that ranks them for the card, the card memory left
   // free after them, and the CPU pool that runs the cold ones.
   std::string expert_profile;
   int64_t card_margin_mib = 1024;
   int cpu_threads = 8, checkpoints = 2;
+  bool mtp = false;                   // Qwen 4: speculative decoding with the model's own MTP head (in the main GGUF)
+  int mtp_k = 1;                      // drafted tokens a verify round
+  int snapshots = 8;                  // Qwen 4: kept snapshots (~68 MB of pinned host memory each)
+  int64_t snapshot_positions = 16384;  // Qwen 4: positions between a long prompt's snapshots
   int64_t cpu_max_tokens = 128;
   // Inkling: tokens a step may carry, run layer by layer over sub-batches of --batch. 8,192: each layer application's
   // cold set is copied to the card once a step, and the copies cost the card ~61 ms a GB, so longer steps copy less a
@@ -521,6 +607,10 @@ int main(int argc, char** argv) {
     else if (a == "--card-margin-mib") card_margin_mib = std::atoll(next().c_str());
     else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
     else if (a == "--cpu-max-tokens") cpu_max_tokens = std::atoll(next().c_str());
+    else if (a == "--mtp") mtp = true;
+    else if (a == "--mtp-k") mtp_k = std::atoi(next().c_str());
+    else if (a == "--snapshots") snapshots = std::atoi(next().c_str());
+    else if (a == "--snapshot-positions") snapshot_positions = std::atoll(next().c_str());
     else if (a == "--checkpoints") checkpoints = std::atoi(next().c_str());
     else if (a == "--step-tokens") step_tokens = std::atoll(next().c_str());
     else if (a == "--kv-pool") kv_pool = std::atoll(next().c_str());
@@ -537,7 +627,7 @@ int main(int argc, char** argv) {
                            "[--checker-reader GGUF --checker-vega DIR [--checker-policy DIR] --checker-port N [--checker-alias NAME] [--checker-max-tokens N]] "
                            "[--rerank-model GGUF --rerank-port N [--rerank-alias NAME] [--rerank-max-tokens N]] [--log-interval S] [--keepalive S] "
                            "[--prefix-cache DIR --prefix-cache-key FILE [--prefix-cache-gib N] [--prefix-cache-buffers N]] "
-                           "[--expert-profile JSON] [--card-margin-mib N] [--cpu-threads N] [--cpu-max-tokens N] [--checkpoints N] [--step-tokens N] [--kv-pool N] [--loopcd W]\n");
+                           "[--expert-profile JSON] [--card-margin-mib N] [--cpu-threads N] [--cpu-max-tokens N] [--checkpoints N] [--snapshots N] [--mtp [--mtp-k K]] [--snapshot-positions N] [--step-tokens N] [--kv-pool N] [--loopcd W]\n");
       return 2;
     }
   }
@@ -580,14 +670,16 @@ int main(int argc, char** argv) {
     const gguf::Value* arch_v = file.find("general.architecture");
     const std::string arch = arch_v ? arch_v->as_string() : std::string("(none)");
     const bool inkling = arch == "inkling2_loop";
+    const bool qwen4 = arch == "qwen4exp";
     // Inkling runs on Level Zero's v2 adapter (before any SYCL call: the runtime reads it once): its kernels cost ~2 us a
     // launch there against ~4.5 on the default one, decode +10% and prefill +7%, the same accuracy against llama.cpp,
     // checked with the side models and the vision tower (DECISIONS 2026-11-26). SYCL_UR_USE_LEVEL_ZERO_V2=0 keeps the
     // default.
     if (inkling && !std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2")) setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "1", 1);
-    if (arch != "gemma4" && !inkling)
+    if (arch != "gemma4" && !inkling && !qwen4)
       throw std::runtime_error(model_path + ": architecture " + arch +
-                               "; eklow serves gemma4 (Gemma 4 E4B: Nemotron-3.5-Bolt-E4B) and inkling2_loop (Inkling 2 Mini), and no longer qwen35moe (2026-11-11)");
+                               "; eklow serves gemma4 (Gemma 4 E4B: Nemotron-3.5-Bolt-E4B), inkling2_loop (Inkling 2 Mini) and qwen4exp (Qwen 4 35B-A3B), and no longer qwen35moe (2026-11-11)");
+    if (ctx <= 0) ctx = qwen4 ? 262144 : 65536;
     if (batch <= 0) batch = inkling ? 1024 : 2048;
     if (chunk <= 0) chunk = inkling ? 1024 : 2048;
     const int64_t max_ctx = (ctx + attn::kPage - 1) / attn::kPage * attn::kPage;
@@ -596,7 +688,24 @@ int main(int argc, char** argv) {
     std::optional<text::Gemma4Template> which;
     std::unique_ptr<text::Tokenizer> gtok;
     std::unique_ptr<text::InklingTokenizer> itok;
-    if (inkling) {
+    std::unique_ptr<text::QwenTokenizer> qtok;
+    if (qwen4) {
+      // Q4 of the port (DECISIONS 2026-12-03): text and tools through the ported template, parser and tool grammar. Its vision
+      // tower and the MTP head / DFlash 2 draft are later milestones; its K/V lives in the QSA pool (--kv-pool), not on a disk cache.
+      if (mtp && (mtp_k < 1 || mtp_k > 7)) throw std::runtime_error("--mtp-k is 1 to 7");
+      if (!prefix_dir.empty() || kv_int8 || preserve_thinking || !draft_path.empty())
+        throw std::runtime_error("Qwen 4 35B-A3B is served without --prefix-cache, --kv-int8, --preserve-thinking (a request's own preserve_thinking works) and --draft (it comes later)");
+      if (!mmproj_path.empty() && chunk < image_max_tokens + slots)
+        throw std::runtime_error("--image-max-tokens " + std::to_string(image_max_tokens) + " needs --chunk >= " + std::to_string(image_max_tokens + slots) +
+                                 " (an image goes in one chunk, with the decode tokens)");
+      if (!tmpl || !text::is_qwen4_template(tmpl->as_string()))
+        throw std::runtime_error(model_path + ": its chat template is not Qwen 4 35B-A3B's, which eklow ports");
+      if (const gguf::Value* n = file.find("qwen4exp.context_length"); n && ctx > n->as_int())
+        throw std::runtime_error("--ctx " + std::to_string(ctx) + " is beyond the model's context of " + std::to_string(n->as_int()));
+      if (expert_profile.empty())
+        throw std::runtime_error("Qwen 4 35B-A3B needs --expert-profile: its experts do not all fit the card");
+      qtok = std::make_unique<text::QwenTokenizer>(text::QwenTokenizer::from_gguf(file));
+    } else if (inkling) {
       // M4 of the port (DECISIONS 2026-11-24): text and tools; M5 vision; M6 speculative decoding with a DFlash 2 draft
       // (--draft). It keeps no disk prefix cache (its sliding rings and convolution states are rewound from checkpoints,
       // engine_inkling.hpp).
@@ -623,6 +732,7 @@ int main(int argc, char** argv) {
       gtok = std::make_unique<text::Tokenizer>(text::Tokenizer::from_gguf(file));
     }
     sycl::queue q(rt::pick_device(), sycl::property::queue::in_order());
+    if (qwen4 && ctx > 262144) throw std::runtime_error("--ctx for Qwen 4 35B-A3B is at most 262144 (the QSA engine's)");
     engine::gemma4::Config ec;
     ec.n_slots = slots;
     ec.max_ctx = max_ctx;
@@ -669,7 +779,19 @@ int main(int argc, char** argv) {
     std::unique_ptr<model::VisionGemma4V> vision, embed_vision;
     std::unique_ptr<model::VisionInkling2V> ivision;
     std::unique_ptr<ImageService> images, embed_images;
-    if (!mmproj_path.empty() && inkling) {
+    std::unique_ptr<model::VisionQwen3VL> qvision;
+    std::unique_ptr<QwenImageService> qimages;
+    if (!mmproj_path.empty() && qwen4) {
+      vision_file = std::make_unique<gguf::File>(gguf::File::open(mmproj_path));
+      vision_q = std::make_unique<sycl::queue>(q.get_device(), sycl::property::queue::in_order());
+      qvision = std::make_unique<model::VisionQwen3VL>(*vision_q, *vision_file);
+      // The encoder's activations for the largest image, reserved before the engine so that placement counts them; weights stream from host memory.
+      qvision->reserve(image_max_tokens);
+      qvision->warm(std::min(image_max_tokens, 256));
+      std::fprintf(stderr, "eklow-server: vision projector %s, %.0f MiB on the card for images of up to %d tokens\n", mmproj_path.c_str(),
+                   double(qvision->bytes()) / 1048576.0, image_max_tokens);
+      qimages = std::make_unique<QwenImageService>(*qvision, image_max_tokens);
+    } else if (!mmproj_path.empty() && inkling) {
       vision_file = std::make_unique<gguf::File>(gguf::File::open(mmproj_path));
       vision_q = std::make_unique<sycl::queue>(q.get_device(), sycl::property::queue::in_order());
       // The weights in pinned host memory, copied in a layer at a time per encode, and the activations in the engine's
@@ -746,7 +868,48 @@ int main(int argc, char** argv) {
     std::unique_ptr<serve::gemma4::Scheduler> gsched;
     std::unique_ptr<engine::inkling::Engine> ieng;
     std::unique_ptr<serve::inkling::Scheduler> isched;
-    if (inkling) {
+    std::unique_ptr<model::Qwen4Model> qmodel;
+    std::unique_ptr<engine::qwen4::Engine> qeng;
+    std::unique_ptr<serve::qwen4::Scheduler> qsched;
+    if (qwen4) {
+      // The side models are on the card already, so the experts' placement sees what they left. The QSA extras (the K/V pool in
+      // host memory, a cache of picked blocks a (layer, slot) and the prefill stage on the card) go on before the engine too.
+      qmodel = std::make_unique<model::Qwen4Model>(shards_of(model_path));
+      const int64_t pool = kv_pool > 0 ? kv_pool : 300000;
+      engine::qwen4::QsaConfig qc;
+      qc.n_slots = slots;
+      qc.pool_positions = pool;
+      qc.max_ctx = max_ctx;
+      qc.max_rows = batch;
+      qc.mtp = mtp;
+      auto qsa = engine::qwen4::make_qsa(q, *qmodel, qc);
+      auto extras = std::make_unique<engine::qwen4::KernelExtras>(q, *qmodel, slots, batch, shards_of(model_path).back(), 8, std::move(qsa), mtp);
+      engine::qwen4::Config qcfg;
+      qcfg.mtp = mtp;
+      qcfg.n_slots = slots;
+      qcfg.max_ctx = max_ctx;
+      qcfg.max_batch = batch;
+      qcfg.max_chunk = chunk;
+      qcfg.max_logits = std::max<int64_t>(slots, 4);
+      qcfg.expert_profile = expert_profile;
+      qcfg.card_margin_bytes = uint64_t(std::max<int64_t>(0, card_margin_mib)) << 20;
+      qcfg.cpu_threads = cpu_threads;
+      qeng = std::make_unique<engine::qwen4::Engine>(q, *qmodel, qcfg, std::move(extras));
+      std::fprintf(stderr, "eklow-server: %s on %s, %.2f GiB of weights on the card, %lld cold experts (%.2f GiB) on the CPU with %d threads, %d slots of %lld sharing a K/V pool of %lld positions, %.1f s\n",
+                   alias.c_str(), q.get_device().get_info<sycl::info::device::name>().c_str(), qeng->weight_bytes() / GiB, (long long)qeng->cold_experts(),
+                   qeng->host_expert_bytes() / GiB, cpu_threads, slots, (long long)max_ctx, (long long)pool,
+                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+      serve::qwen4::SchedulerConfig sc{batch, chunk, max_ctx, (pool + 3) / 4 - 2, [](const serve::gemma4::RequestLog& l) { log_line(request_line(l)); }};
+      sc.max_snapshots = snapshots;
+      sc.mtp_k = mtp ? mtp_k : 0;
+      sc.snapshot_every = snapshot_positions;
+      if (qvision && qvision->n_embd() != qeng->model().n_embd)
+        throw std::runtime_error(mmproj_path + ": projects to " + std::to_string(qvision->n_embd()) + " but the model's width is " + std::to_string(qeng->model().n_embd));
+      qsched = std::make_unique<serve::qwen4::Scheduler>(*qeng, *qtok, sc);
+      chat_stats = [&] { return qsched->stats(); };
+      hold = [&] { return std::static_pointer_cast<void>(std::make_shared<serve::qwen4::Scheduler::Hold>(*qsched)); };
+      run_engine = [&] { qsched->run(g_stop); };
+    } else if (inkling) {
       // The side models are on the card already, so the experts' placement sees what they left (DECISIONS 2026-11-24, M4).
       engine::inkling::Config ic;
       ic.n_slots = slots;
@@ -864,6 +1027,7 @@ int main(int argc, char** argv) {
       run_engine = [&] { gsched->run(g_stop); };
     }
     if (images) images->bind(hold);
+    if (qimages) qimages->bind(hold);
     if (embed_images) embed_images->bind(hold);
     std::thread engine_thread(run_engine);
     EmbedStats embed_stats;
@@ -871,7 +1035,7 @@ int main(int argc, char** argv) {
     // back to zero).
     std::thread stats_thread;
     if (log_interval > 0)
-      stats_thread = std::thread([&, capacity = int64_t(slots) * max_ctx] {
+      stats_thread = std::thread([&, capacity = qwen4 ? (kv_pool > 0 ? kv_pool : int64_t(300000)) : int64_t(slots) * max_ctx] {
         const auto every = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(log_interval));
         auto prev = chat_stats();
         auto eprev = embed_stats.snapshot();
@@ -907,6 +1071,10 @@ int main(int argc, char** argv) {
     serve::apply_gguf_sampling(file, sampling);
     serve::gemma4::ChatDefaults defaults{sampling, max_ctx, which.value_or(text::Gemma4Template::Bolt), preserve_thinking};
     const serve::inkling::ChatDefaults idefaults{sampling};
+    // Qwen 4: the GGUF carries temperature 1, top-k 20 and top-p 0.95 (read above); its thinking-mode recommendation adds a min-p
+    // of 0, where llama.cpp's default is 0.05.
+    serve::qwen4::ChatDefaults qdefaults{sampling};
+    if (qwen4 && !file.find("general.sampling.min_p")) qdefaults.sampling.min_p = sampling.min_p = 0.0f;
     const serve::gemma4::ImageEncoder encode_image = [&](std::span<const uint8_t> bytes) { return (*images)(bytes); };
     std::fprintf(stderr, "eklow-server: sampling defaults: temperature %.2f, top_k %d, top_p %.2f, min_p %.2f, penalty_last_n %d, repeat %.2f\n",
                  double(sampling.temperature), int(sampling.top_k), double(sampling.top_p), double(sampling.min_p), int(sampling.penalty_last_n),
@@ -979,6 +1147,41 @@ int main(int argc, char** argv) {
         ++http_errors;
         reply_error(res, e);
       };
+      if (qwen4) {
+        serve::qwen4::ChatRequest cr;
+        try {
+          json::Value body;
+          try {
+            body = text::parse_llama_json(req.body);  // as llama-server reads it (nlohmann's numbers and refusals)
+          } catch (const std::exception& e) {
+            throw serve::gemma4::ApiError(400, "invalid_request_error", "", std::string("the body is not JSON: ") + e.what());
+          }
+          const serve::qwen4::ImageEncoder enc = [&](std::span<const uint8_t> bytes) { return (*qimages)(bytes); };
+          cr = serve::qwen4::parse_chat(body, *qtok, qdefaults, qimages ? &enc : nullptr);
+        } catch (const serve::gemma4::ApiError& e) {
+          return fail(e);
+        }
+        auto r = std::make_shared<serve::qwen4::Request>();
+        r->prompt = std::move(cr.prompt);
+        r->prefill = std::move(cr.prefill);
+        r->continuation = cr.continuation;
+        r->sampling = cr.sampling;
+        r->max_tokens = cr.max_tokens;
+        r->prefill_only = cr.prefill_only;
+        r->stop = cr.stop;
+        r->no_draft = cr.no_draft;
+        r->grammar = std::move(cr.grammar);
+        r->images = std::move(cr.images);
+        r->mode = std::move(cr.mode);
+        r->tag = serve::gemma4::new_completion_id();
+        try {
+          qsched->submit(r);
+        } catch (const std::invalid_argument&) {
+          return fail(serve::gemma4::context_exceeded(int64_t(r->prompt.size()), max_ctx));
+        }
+        return respond(r, res, std::make_shared<serve::gemma4::ChatResponse>(r->tag, cr.model.empty() ? alias : cr.model, now_s()), cr.stream,
+                       cr.include_usage, fail);
+      }
       if (inkling) {
         serve::inkling::ChatRequest cr;
         try {

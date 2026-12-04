@@ -132,3 +132,14 @@ void predecessor_ids(sycl::queue& q, const int32_t* cand, const int32_t* anchors
 }
 
 }  // namespace eklow::dflash
+
+namespace eklow::dflash {
+void mean_streams(sycl::queue& q, const float* src, int64_t rows, int hc, int64_t E, float* out, int64_t ld, int64_t col) {
+  q.parallel_for(sycl::range<2>(size_t(rows), size_t(E)), [=](sycl::id<2> id) {
+    const int64_t t = int64_t(id[0]), e = int64_t(id[1]);
+    float s = 0;
+    for (int h = 0; h < hc; ++h) s += src[(t * hc + h) * E + e];
+    out[t * ld + col + e] = s / float(hc);
+  });
+}
+}  // namespace eklow::dflash

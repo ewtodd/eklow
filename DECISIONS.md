@@ -5271,6 +5271,67 @@ slots and pool; Q4 the server, whose replay must reproduce the 4090's 109/126; Q
 RadixArk's DFlash 2 draft); then Nix and /etc/nixos (maitred's efforts mapped to Qwen 4's four), the owner deploys,
 Inkling's code leaves.
 
+## 2026-12-03 — Qwen 4 Q2: the engine on the A770M (branch qwen4/engine)
+
+`src/engine/engine_qwen4.{hpp,cpp}` and `eklow-engine-run-qwen4` run Qwen 4 35B-A3B's forward on the card from unsloth's UD-Q4_K_M as it is
+(the two shards, `model::GgufSet`), in steps of chunks (prefill) and decode tokens. It is the Qwen3.6 engine's shape (9548266^) on today's
+main: the dense matrices on the matrix units in their formats (Q8_0 as Q8_0I, int8 activations up to 32 rows, fp16 above), `gdn::step`
+for the 30 DeltaNet layers (the removed kernels, back, with the output gate a sigmoid), the 10 attention layers' projections, norms and
+rope (`qwenk::attn_heads`, IMRoPE), the router (`qwen4::route`: softmax, top 8, renormalised), `moe::ffn` for the hot experts, the cold ones on the
+CPU, the shared expert (`matmul_geglu` SwiGLU, under its one-row sigmoid gate), the head. What Qwen 4 adds comes in through `Extras`:
+hyper-connections and the n-gram embedding from `qwen4/kernels` (`kernels/hc.*`, `ple.*`, cherry-picked with history), the QSA attention
+not yet (the engine's default and `KernelExtras::attention` fail loudly, naming the missing piece).
+
+**The experts' formats** (`kernels/moe.*`, `cpu/qgemv.*`, `cpu/expert.*`): gate and up as tensors of their own (`moe::upload_split`),
+Q4_K (320 B a record of 8 columns x 64 K), IQ4_XS (288 B; the byte-pair table in shared local memory as the dense GEMV's), Q5_K and Q6_K
+(448 B: nibbles, then two high bits a K, an fp16 scale a K16) beside the Inkling ones; SwiGLU when `situ_beta <= 0`; the grouping over
+256 experts (ranges of 128); down's K split in 4 (8 steps). On the CPU Q4_K, Q6_K and IQ4_XS are the removed GEMVs, merged with main's Q5_K form;
+`ExpertRef::up` for a separate up tensor. `eklow-moe-qwen4-test` against fp32 arithmetic on ggml's own dequantization (`model::dequantize_row`),
+on real layers of the file, 256 experts, hot 100%, 50% (card + CPU summed, against the reference over all experts) and 0% (CPU alone):
+
+| path | relative L2 (median, max over tokens) | gate |
+|---|---|---|
+| card, IQ4_XS gate/up + Q5_K down (layers 0-7) | 7.5e-4 .. 1.0e-3, max 1.9e-3 | 3e-3 / 1e-2 |
+| card, Q4_K + Q5_K (layers 8-31) | 1.3e-3 .. 1.5e-3, max 1.9e-3 | |
+| card, Q5_K + Q6_K (layers 32-39) | 1.2e-3 .. 1.3e-3, max 2.3e-3 | |
+| card + CPU (50% cold) | 7.8e-3 .. 1.0e-2, max 1.2e-2 | 2e-2 / 3e-2 |
+| CPU alone | 1.1e-2 .. 1.2e-2, max 1.3e-2 | |
+
+The CPU's error is its int8 activations (both stages), the same for every format. A layer of 256 hot experts takes 108-128 us at one token,
+1.7-2.1 ms at 64, 4.2-5.8 ms at 512 (the GEMM above 256 tokens); the CPU, 20 us a (token, expert) pair at 64+ tokens with the experts in cache.
+The IQ4_XS GEMM first read its byte-pair table before the barrier that follows the fill (one token in 512 wrong by 0.2): fixed.
+
+**Per module on llama.cpp's own inputs** (`--teacher`: hc_mixed, hc_inject, hc_combine, attn_output and l_last replaced by Q0's, 59b71652 on the
+4090, case `short`, 75 tokens, all 40 layers, 100 experts a layer on the card): with steps of at most 32 tokens (int8 activations, as llama.cpp's
+Q8_0 matmuls) the dense matmuls agree with Q0 to rounding: z 1e-7, Q/K/V 1e-7 (K compared as Q0's `Kcur-L#1`, the rotated one), the shared expert
+2.5e-7, router logits 2e-5, expert weights 6e-5, the router's top-8 sets equal to llama.cpp's in 2,997 of 3,000 (token, layer) pairs; the DeltaNet scan output 3.8e-4 (worst layer 6.5e-4) and its layer's output (`linear_attn_out`)
+2.5e-3; the experts 6.8e-3 (worst 2.3e-2), the FFN 6.4e-3. With chunks above 32 tokens (fp16 activations, closer to exact arithmetic than
+llama.cpp's int8) z, alpha and beta differ from Q0 by 2e-3, llama.cpp's own activation rounding. llama.cpp's CPU run against its CUDA run
+(Q0 against Q0/cpu, free-running): layer 0 `linear_attn_out` 1.8e-3, `ffn_moe_out` 2.0e-2, layer 1 3.8e-2: eklow's modules sit inside that band.
+The tools prompt (1,644 tokens, Q0 dumps its last 512 positions): the same numbers for the position-wise modules at 512-token chunks (the DeltaNet
+layers cannot be checked there: their state needs the earlier positions).
+
+**Free-running with llama.cpp's attention blocks** (`--teacher-attn`: hyper-connections, n-gram embedding, DeltaNet, experts, head all eklow's;
+only the 10 attention layers' o-projection outputs are Q0's, since the QSA kernel is not in this tree): `short`, all 75 positions, logits top-1 agrees
+at 62-63 of 75 with a mean KL 1.00-1.06e-1 (it moves a little between runs: the CPU experts' threads sum in different orders); llama.cpp's CPU against CUDA on the same prompt: 63 of 75, KL 1.19e-1. The per-layer drift of every tensor is the
+same size as llama.cpp's CPU/CUDA drift (l_last median 7.9e-2 against 8.3e-2, hc_mixed 1.21e-1 against 1.22e-1, the same worst layer). The router's top-8 sets agree in 60.2% of the pairs there, llama.cpp's CPU against CUDA in 59.9%. The last 4
+positions: 4 of 4. The full free-running check (attention included) waits for QSA.
+
+**Speed**, fiona, 6,064 of 10,240 routed experts on the card (the routing profile of Q0's dumped positions, `data` not committed: `--profile-from`),
+the rest on the CPU (16 threads), 14.2 GiB of weights on the card, real hyper-connections, n-gram embedding and head, **attention layers' blocks
+replaced by Q0's rows (their cost is not in these numbers)**: decode 31.4 ms a token (median of 100; 32 tokens/s); prefill at 512-token chunks
+0.642 s a chunk, 797 tokens/s (cold experts on the CPU 329 ms, hot 127 ms, hyper-connections 68 ms, DeltaNet 59 ms of it). Decode's time by stage
+(with a host wait at each, 36 ms): DeltaNet 8.3, hot experts 8.5, shared expert 5.0, hyper-connection mixes 4.9, cold experts 4.1, router 1.5.
+Unoptimised so far: the shared expert, the grouping and the DeltaNet's input matmuls at one token, the hyper-connections' fused `pre` combine.
+
+**Open.** (1) QSA: `kernels/qsa.*` (qwen4/kernels a8ba4cb) is cherry-picked and builds, but not wired: its `prep` norms and rotates q and k itself from the raw projections
+(`[q | gate]` a head, k, v as separate arrays), where the engine's `Extras::attention` is handed the heads `attn_heads` made; the wiring is the
+host pool a layer, a cache a (layer, slot), the indexer's BF16 projections as F16 matrices, the prefill stage and the page tables, with the hook
+`Extras::attention` (or its signature changed to take `qkv_` and skip `attn_heads`). Until then the attention layers' blocks, hence the full
+free-running check, speed with attention, and K/V in host memory, are open. (2) Cold sets copied to the
+card for prefill (layer-major steps, the copy engine) as the Inkling engine does: here the CPU runs every cold pair at any step size. (3) Two slots with
+the pooled K/V, snapshots/rewind, verify blocks (the DeltaNet kernels have them), the MTP layer, images. (4) The routing profile is Q0's 971 rows:
+the owner's traffic should make the real one.
 ## 2026-12-03 — Qwen 4 35B-A3B: Q0 (llama.cpp's ground truth) and Q1 (the host reference)
 
 **Q0**, llama.cpp 59b71652 (CUDA, the 4090) on unsloth's UD-Q4_K_M, in `~/Software/eklow-data/qwen4/q0/`
@@ -5444,3 +5505,547 @@ sampler); the tools `eklow-chat-qwen4`, `eklow-parse-qwen4`, `eklow-grammar-test
 output after each token as llama.cpp does (linear per token); fine for turns of thousands of tokens, to be made incremental if the server shows it. (4) Images:
 the media marker becomes `<|vision_start|><|image_pad|><|vision_end|>` (mtmd's chunk), untested without an mmproj; the vision worker confirms. (5) Wiring into the server
 (Nix, the scheduler) is not done.
+
+## 2026-12-03 — Qwen 4 Q2: QSA wired into the engine, free-running against Q0
+
+`kernels/qsa.*` (qwen4/kernels a8ba4cb, 2e8530f cherry-picked) is the whole attention block of the ten full layers: `Extras::attention` now gets the stacked
+projection `qkv_` ([q | gate] x 16, k, v as the matmul wrote them) and the layer's input, and `qsa::prep` norms and rotates (the engine's `attn_heads`
+is out of that path; the output gate is applied inside `attend`, so the engine goes straight to the output projection). `src/engine/qsa_extras.*`: one
+host pool of pages (a page a block of 4 cells, int8 with a scale per 64, 4,224 B) a layer, one page table a slot shared by all layers (pages from one
+free list, `--kv-pool` positions: 70,000 in these runs; the owner's 300k is 316 MB a layer pinned), a card cache of 2,048 pages per (layer, slot)
+for decode (`prep`, `idx_pool`, `idx_scores`, `select`, `resolve`, `gather`, `attend`), and for a chunk of several rows the layer's stage
+(`stage_from_host` of the blocks before it, `prep` into the stage and the host, `idx_pool`, then the queries 256 at a time: `idx_scores`, `select`,
+`attend`). The indexer's BF16 projections run as F16 matrices on the matrix units (fp16 activations); the picks agree as below, so fp32 was not needed.
+
+**Free-running, no teacher** (`--qsa`, the whole prompt run, Q0's dumps compared where it has them; 5,226-5,734 experts on the card; logits over the last 64
+positions, `short` over all 75; llama.cpp's CPU against CUDA where Q0/cpu has the case):
+
+| case (tokens) | top-1 | mean KL | llama.cpp CPU vs CUDA | QSA picks vs indexer_top_k (mean overlap) | router top-8 sets |
+|---|---|---|---|---|---|
+| short (75) | 64 of 75 | 0.134 | 63 of 75, 0.119 | trivial (< 512 blocks) | 59.5% (CPU/CUDA 59.9%) |
+| tools (1,644) | 52 of 64 | 0.335 | 55 of 64, 0.100 | trivial (411 blocks) | 49.7% (51.5%) |
+| long (11,991) | 57-58 of 64 | 0.102-0.109 | not dumped | 0.947 of Q0's blocks | 52.4% |
+| deep (32,999) | 58-60 of 64 | 0.064-0.264 (chunk 2,048 / 4,096) | not dumped | 0.928 | 53.7% |
+
+The hidden states drift as llama.cpp's own CPU does against its CUDA (tools, l_last at the layers sampled: 0.017 at layer 2, 0.045 at 11, 0.28 at 23, 0.32 at 39; CPU/CUDA over all layers: median 0.13, worst 0.32 at layer 39; hc_mixed at 39 0.37 against a worst of 0.41); the KL on tools (0.335 against 0.10) is above the band on those 64 positions and moves a factor of 4 between chunk sizes on deep, so it is
+one prompt's noise or the int8 K/V (not separated: no fp16 K/V switch exists). The picks: where selection matters (long, deep) 93-95% of Q0's blocks, never
+the identical set (int8 K/V, fp16 projections, drift, ties). **Decode fed llama.cpp's greedy tokens** (`--gen`, logits_gen.f32): short 58 of 63, KL 3.1e-2;
+tools 37 of 40, 3.3e-2; long 29 of 31, 2.6e-2; deep 30 of 31, 3.3e-3.
+
+**Speed with attention** (fiona; 5,226 of 10,240 experts on the card, the rest on 16 CPU threads; real everything; 4,096-token chunks, no dumps but the last 512 positions'):
+decode **39.1 ms a token at 12k** and **40.6 ms at 33k** (about 25 tokens/s; 31.4 ms was the same engine with the attention blocks left out); prefill
+**748 tokens/s at 12k and 778 at 33k** (5.3-5.5 s a 4,096 chunk, the whole run 16.0 s and 42.4 s; the cold experts are on the CPU for every step size). Not measured:
+contexts beyond 33k (the pool here was 70,000 positions), two slots at once, 8k.
+
+**Misses of the cache** (`eklow-qsa-replay`: the 4090's decode picks, six sessions of 25-42k positions, 511 steps each, ten layers, LRU as `resolve` keeps it,
+the picks and the tail block): misses a (layer, step) at 512 / 1,024 / 2,048 / 4,096 slots: 270-312 / 67-127 / 21-59 / 8-24; a token over ten layers at 2,048 slots
+mean 209-588 blocks (0.84-2.4 MiB), p95 615-1,254, max 1,669-2,547; at 4,096 slots mean 78-238 (0.3-1.0 MiB). The live decode in the runs above, on llama.cpp's own
+tokens, missed 10.5 a (layer, step) at 1.6k depth.
+
+**Open.** Two slots and the shared pool at 300k are built but only slot 0 was run; snapshots/rewind of the QSA state (the pages are a sequence's, the pooled keys and
+ring follow them); the cold-expert copy for prefill (this prefill is CPU-bound: 329 of 642 ms a 512 chunk); K/V in fp16 to separate the int8's share of the KL; the
+indexer in fp32 to see whether any pick flips (the overlap says it is small). The MTP layer, vision, the server.
+
+## 2026-12-04 — Qwen 4 Q2: where tools' free-running KL comes from (ablations)
+
+tools (1,644 tokens, every block picked), last 64 positions, free-running, same placement, against llama.cpp 59b71652 (CPU against CUDA: top-1 55 of 64,
+KL 0.100). One thing at a time (`eklow-engine-run-qwen4`, logits for every chunk's rows inside the last 64):
+
+| run | top-1 | mean KL | l_last median / worst over layers | router top-8 sets |
+|---|---|---|---|---|
+| as it was: QSA, int8 K/V scale per 64, 512-token chunks | 52 | 0.335 | 0.144 / 0.321 | 49.7% |
+| single-token steps (decode paths of hyper-connections, DeltaNet, matmuls: fp32, int8 activations; 280 s) | 56 | 0.276 | 0.151 / 0.323 | 48.7% |
+| 32-token chunks (int8 activations) | 55 | 0.292 | 0.150 / 0.325 | 49.0% |
+| llama.cpp's own attention blocks for the last 512 positions (`--teacher-attn`, QSA elsewhere) | 58 | 0.047 | 0.102 / 0.206 | 54.0% |
+| **fp32 dense causal attention over fp32 K/V** (`EKLOW_QWEN4_DENSE_ATTN=1`, `ref::attention` over `attn_heads`' Q/K/V; the same set of cells as QSA here) | 56 | 0.142 | - | - |
+| QSA with the K/V scale per 16 (page 4,608 B; patch in `docs/bench/qsa-scale16-ablation.patch`, not the default) | 53 | 0.302 | 0.147 / 0.320 | 49.5% |
+
+So the prefill paths (fp16 against fp32, int8 or fp16 activations) and the chunk size cost little (0.28-0.34); the attention block is where the KL is: the same prompt with
+fp32 attention is 0.142 (llama.cpp's band 0.100), with QSA 0.335, with QSA's scale per 16 0.302. The int8 K/V's scale granularity is a small part of it, not the cause.
+Teacher-forced attention blocks (llama.cpp's hc_mixed in, `--teacher-noattn`, `short`, every position): attn_output against Q0 is 1.0e-2 (layer 3), 1.3e-2 (7), 1.7e-2 (11),
+2.0e-2 (23), 1.7e-2 (39) with the fp32 dense attention and 1.2e-2, 1.7e-2, 3.1e-2, 2.7e-2, 1.8e-2 with QSA: fp32 attention itself is ~1-2e-2 off llama.cpp's (its f16 K/V, its
+int8 matmuls), QSA adds up to ~2.5e-2 in quadrature at layer 11 on this 75-token prompt where picks are trivial. Not found: which stage of QSA's path (prep's rope by the
+float recurrence against powf, the q/k norm, the quantization, attend, the gate) holds the rest; the kernels' own test (2e-7 against double over the same dequantized
+pages) says attend is right, so the suspects are prep's rope/norm and the quantization; they need a per-stage dump (Qcur/Kcur_normed against Q0, which `prep` does not expose).
+Found and fixed on the way: stage/gather copy lanes were a constant 272 (264 uint4 a page); they now follow kPageBytes.
+
+## 2026-12-04 — Qwen 4 Q4: eklow-server serves Qwen 4 35B-A3B (branch qwen4/server)
+
+**What serves.** `eklow-server --model Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --expert-profile P.json --kv-pool 300000 ...` (architecture `qwen4exp`;
+`src/serve/{openai,scheduler}_qwen4.*`, `tools/server/main.cpp`, `tools/server/serve_test_qwen4.py`). Per slot 262,144 positions by default, two slots on one pool
+of 300,000, batch and chunk 2,048, the side models (EmbeddingGemma 2 with its projector, the reranker) loaded before the QSA extras and the engine so placement
+sees what they leave (with them: 10.0 GiB of weights on the card, 6,236 of 10,240 experts on the CPU; alone 12.1 GiB, 5,216). Requests: llama-server's
+handling through `render_qwen4_request` (efforts xhigh/high/low/off, `reasoning_effort` "none" = off, others and conflicting thinking settings a 400, `enable_thinking`
+and `preserve_thinking` through `chat_template_kwargs`), request text never read as special tokens; tools and response formats under the grammar llama-server builds
+(`Qwen4ToolGrammar`, from the first token, the generation prompt fed first); `reasoning_content`, usage, the per-request log line, `/health`, `/v1/models`, `/metrics`
+as Inkling's. Sampling: the GGUF's (temperature 1, top-k 20, top-p 0.95) and min-p 0 (llama.cpp's own default would be 0.05; the 4090 run used `--min-p 0`).
+`--draft`, `--mmproj`, `--prefix-cache`, `--kv-int8`, `--preserve-thinking` are refused for now. The end-of-generation token is not part of the parsed text
+(llama-server's generated text has none): the parser gets `finish()` on it, `finish_with(token)` only on a token-limit stop. A request's sampling or grammar failure
+ends that request alone; a failed engine step ends the requests in the engine (it cannot say which was at fault).
+
+**Prefix reuse is the open problem.** The engine has no snapshots or rewind yet (qwen4/q3), and DeltaNet state cannot be cut back, so the scheduler reuses a slot
+only when the prompt continues its sequence exactly; anything else (a prompt that parts earlier, or the same prompt again) is prefilled again from position 0. In the
+replay's tool loops that is every turn: the template drops a previous turn's reasoning (no `preserve_thinking`), so the new prompt parts from the slot's sequence
+exactly where the previous generation began (the previous prompt's end, `</think>` against the sampled text) and the whole 10-30k conversation is prefilled again
+(prefill through the server 300-340 tok/s at 10-20k, 52 s for 15.8k). The Inkling scheduler checkpoints every prompt's end for this; that is what q3's snapshots
+are for. Until they land, a replay episode costs minutes a turn.
+
+**Checks** (fiona, test server with the side models, `serve_test_qwen4.py`): health, models, metrics; whole and streamed chat (reasoning apart from content, usage,
+stream equals whole at temperature 0); all four efforts, minimal/medium/max/bogus a 400, enable_thinking and kwargs, conflicting settings a 400; a tool call whole
+and streamed with typed arguments, `tool_choice` required and none; the answer after a tool result (321 of 347 prompt tokens from the slot); stop strings; a seed's
+repeat; two at once; a cancelled stream; prefill-only; the end of a turn under the tool grammar x6: all ok. Speed through the server: decode 24-25 tok/s (22 with a
+tool call's grammar), prefill 340 tok/s at 20k depth (the engine measured 797 at short depth), short prompt ttft 0.17-0.2 s.
+
+**The replay through the server, first session (partial).** One 45-minute session with production's side models, profile-q0 placement, no snapshots, and
+before qwen4/qsa-acc's fix of QSA's accuracy (tools' free-running KL is above llama.cpp's band until it lands): `sandbox.py --set 1 -n 6`
+got through 23 episodes of set 1: **23 of 23 pass, no failed request**; episodes took 70-170 s each (a first turn of 10-20k prompt tokens is prefilled in
+35-60 s, and so is every later turn that parts from the slot's sequence). The session's timeout then stopped the server (the harness recorded errors for the
+episodes it was in; resuming with the same `--out` redoes them). The full gate (set 1 x 6, then all moments x 6, target 109/126) waits for q3's snapshots
+(without them ~6 sessions of 45 minutes) and qsa-acc.
+
+## 2026-12-04 — Qwen 4 packaging (nix/, data/)
+
+- `data/qwen4-35b-a3b-experts.json`: the real-traffic routing profile (llama.cpp 59b71652 top-8 over 31 real conversations: 28,672 prompt rows and 7,905 sampled decode steps; its
+  `source` line says so), installed to `share/eklow/` with the profile of Inkling.
+- `nix/models.nix`: `qwen4-35b-a3b` (one directory of symlinks to both UD-Q4_K_M shards, which is how a split GGUF's first shard finds the second in the store; the module is given
+  `${qwen4-35b-a3b}/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`), `qwen4-35b-a3b-shard1/2` and `qwen4-35b-a3b-mmproj`, pinned to unsloth/Qwen4-35B-A3B-GGUF at `85a51187` (history
+  squashed 2026-12-04; the old `742bc191` bytes are the same), the hashes the lead gave, which match the copies on fiona. Seed the store with `nix-store --add-fixed sha256 FILE` (curl crawls).
+- `nix/module.nix`: `kvPool` (`--kv-pool`), the model and profile descriptions name Qwen 4. `CMakeLists.txt` installs the profile and `eklow-chat-qwen4`, `eklow-parse-qwen4`,
+  `eklow-grammar-test-qwen4`, `eklow-engine-run-qwen4` (`eklow-server` was installed already).
+- Checked on fiona: `nix build path:.#default path:.#qwen4-35b-a3b path:.#qwen4-35b-a3b-mmproj` builds; a NixOS evaluation of an instance with `kvPool = 300000`, the profile and the
+  first shard gives `eklow-server --model .../Qwen4-...-00001-of-00002.gguf --alias qwen4-35b-a3b --host 127.0.0.1 --port 8081 --slots 2 --kv-pool 300000 --expert-profile .../qwen4-35b-a3b-experts.json --embed-model ...`.
+  Not run: the packaged server on the card (the test server ran from the build tree).
+## 2026-12-04 — Qwen 4 Q3: two slots on one pool, snapshots, rewind, verify rows (branch qwen4/q3)
+
+**Interface (engine_qwen4.hpp).** `Chunk::verify` (a verify block: row 0 the anchor, DeltaNet rows left pending, at most `max_pending`
+16 rows; logits for every row with `logits_rows = n`), `Engine::accept(slot, a)` (keeps the first a rows: length = p + a, the rejected
+rows' K/V, indexer ring, n-gram state go at once, DeltaNet's pending rows are applied by the slot's next step or by a snapshot; a slot
+with an unresolved block may not step), `snapshot(slot) -> id`, `restore(slot, id)` (any slot; releases what the slot held), `rewind`
+(= restore into the same slot), `drop(id)`, `snapshot_length/_host_bytes`, `free_positions()`, and `set_layer_tap(fn)` (called after
+every layer with the streams and the step's rows: the draft's taps; written, not exercised here). `PoolFull` (a `runtime_error`) is
+thrown by `step` before it changes anything, and by `restore` (slot then empty): the request ends with `length`. `Extras` gained
+`reserve / free_positions / snapshot / restore / truncate` (defaults do nothing).
+
+**QSA (qsa_extras.cpp, the part to merge with qwen4/qsa-acc).** K/V pages are shared by reference count: a snapshot holds a reference to
+each full block (no copy) and a private copy of its partial tail block, so a snapshot costs 67.7 MB of host memory (DeltaNet state and
+conv 66 MB, the rest small) however long the context is, and 13 ms to take, 6 ms to restore. A page a snapshot also holds is copied
+(copy-on-write) only when a rollback makes it the tail again. The page allocation moved out of `attention` into `reserve` (all or
+nothing; `attention` keeps an `ensure_pages`). New: per (layer, slot) the last 32 raw indexer keys (`hist`), from which `truncate`
+restores the 4-key ring; `invalidate_blocks` (a tiny kernel) drops decode-cache entries for blocks a prefill-path chunk rewrote or a
+truncate forgot (before, a decode after a chunk on the same slot could read stale cached cells); a verify block's rows run through the
+decode path one row after the other (the cache and picks as plain decodes have them, no whole-layer stage for 8 rows). Merge risk: the
+`attention` body (decode loop factored over rows) and the constructor/release.
+n-gram state (extras_qwen4.cpp): per slot token history, the conv history is snapshotted; a verify block keeps the history before it and
+its normed rows, so a rollback to any row of the last block is the last 9 of the two. Fixed on the way: with two chunks in a step the n-gram
+rows' staging buffers were shared (host gather of chunk 2 overwrote chunk 1's before its upload ran).
+
+**Checks** (tools/engine_q3_qwen4, one engine, pool 20,000 or 4,096, real profile, fiona; each also bit-for-bit repeatable):
+- Two slots: slot 1 vs slot 0 on the same tokens, A beside B vs A beside A, B beside A vs B beside B (prefill chunks together, then
+  decodes together): 96 rows each, exact. B decoding beside A's 128-row prefill chunks vs beside B's: exact. A slot reused after release:
+  exact vs its straight run. Releases return every page.
+- Snapshots at 1001, 1000, 999, 998, 64, 4, 0 (all residues mod 4): restore into the other slot and rewind into the own, then a 200-row
+  chunk and 24 decodes: exact (25 rows each) against the run that was not interrupted. Five snapshots of a growing slot keep their pages
+  after the slot is released; dropping them returns the pool.
+- Verify: 8-row blocks on slot 0, oracle drafts (perfect: 8.0 tokens a round; random cut: 4.2; cut at 0-1: 1.5; garbage after the cut),
+  slot 1 holding the same sequence processes only the accepted tokens as a plain chunk in the same step: 136/117/83 verify rows exact
+  vs those, every decode after each accept exact (17/28/57), and snapshot-decode-rewind-decode exact (3/5/11 times).
+- Pool: slot 0 grows in 128-row steps until the pool is short: `PoolFull` at 3,712 of 4,096, state unchanged, the other slot's decodes
+  exact, 80 single tokens still fit in the last pages.
+
+**Finding that is not Q3's (open, for the lead).** A step of ONE row (the decode kernels) and any step of 2+ rows (verify rows, a chunk
+of 8, two slots decoding) disagree by far more than rounding: against the 1-row straight decode of the same tokens the worst row's
+logits differ by rel L2 0.17-0.96 (first decode row after the prefill ~1e-2), argmax differs in ~12-15% of rows (e.g. 133/153); the
+2+-row shapes agree with each other bit for bit and so do repeated 1-row runs. The 1-row/2-row split is in the engine already (the
+Q2 prefill is chunked, decode was only checked free-running). Candidates: the cold experts' 1-token CPU path vs the pair path, the
+1-row MoE/GEMV kernels, router ties. It matters for speculative decoding: verify rows are 2+-row numerics, the plain decode the
+draft's acceptance is judged against is 1-row. Not chased here.
+**Not done:** the draft's taps are only the callback; DeltaNet snapshot memory is pinned (malloc_host) per snapshot (67.7 MB each, 19
+at 16k spacing to 300k is 1.3 GB); the 300k pool itself was not allocated in these runs (20k and 4k pools; 300k = 3.2 GB pinned).
+
+## 2026-12-04 — Qwen 4 Q3 continued: one-row steps against chunks against llama.cpp, and the images merged in
+
+**One row against many, each against Q0** (`eklow-engine-run-qwen4 --qsa --gen 40 --gen-both 8`: the prompt prefilled in 512-row chunks or one row a step, then
+the gen steps from llama.cpp's greedy tokens run twice from one snapshot, one row a step and in chunks of 8; real profile, 5.6-5.8k experts on the card; the
+placement differs a little between runs, which moves the numbers as below):
+
+| case | llama.cpp CPU vs CUDA | prefill 512-row chunks | prefill one row a step | gen, one row | gen, 8-row chunks |
+|---|---|---|---|---|---|
+| short, last 75 | 63/75, KL 0.119 | 63/75, 0.127 | 62/75, 0.128 (65/75, 0.137 another placement) | 36/40, 0.027 (37/40, 0.030) | 38/40, 0.028 (37/40, 0.037) |
+| tools, last 64 | 55/64, KL 0.100 | 53/64, 0.171 | 55/64, 0.376 (56/64, 0.283 another placement) | 38/40, 0.028 (37/40, 0.026) | 38/40, 0.027 (37/40, 0.030) |
+
+Neither path is clearly further from llama.cpp: on short both sit at its CPU-against-CUDA distance; on tools both are above it, and the spread between two
+placements of the same path (0.28-0.38 one-row, 0.17-0.34 chunked) is as large as the gap between the paths; the decode steps on llama.cpp's own tokens agree
+to 0.026-0.037 KL whichever shape. So the 0.2-0.9 relative logits difference between one-row and 2+-row runs of the same tokens (entry above) is the model's
+sensitivity to rounding (near-tied routing, the sparse picks), not a bug in either path; the extra KL of tools over the band is QSA attention's (the fp32
+dense-attention ablation gets 0.142), which qwen4/qsa-acc works on. For speculative decoding the consequence is that verify rows (2+ rows) and plain decode
+(one row) are two draws of that noise, equally close to the model.
+
+**Images.** `qwen4/vision-engine` (bbb35b0, e0297e6) merged into qwen4/q3 (conflicts only in `Chunk` and the decode/prefill branches of `Qsa::attention`, both
+resolved by keeping the verify loop and passing `RPos{rows.rpos_dev + row, rows.n}` to prep/idx_pool/idx_scores). Additions on top: `Chunk::rope_delta` defaults to -1 =
+the slot's own, which the engine tracks (`Engine::rope_delta(slot)`; the vision driver's explicit values still work), snapshots carry it and restore sets it;
+a verify block may not hold image rows. The indexer's `ring_pos` (the M-RoPE position of the block in progress's first member) is part of QSA's snapshot,
+and a rollback restores it from a per-(layer, slot) history of the last 32 rows' positions (`hist_rp`), as it does the ring's raw keys. Checks through the merge
+(`eklow-engine-run-qwen4-image`, case one and two, oracle's rows and eklow's rows, 16 logits rows, 12 greedy tokens): bit for bit the numbers and ids of the
+vision branch's own build run in the same session (one: 15/16, KL 0.0496 and 14/16, 0.0514; two: 11/16, 0.619 and 14/16, 0.535; the same greedy ids), and a
+snapshot after the prefill, rewind and the same greedy steps with the engine's own rope_delta: ids identical, logits bit for bit, 4 of 4. The Q3 checks run
+again on the merged build: all pass as above. Not covered: a snapshot or rollback with an image block in progress at a position that is not a multiple of 4
+(both prompts end on a block boundary, 280 and 204), so `ring_pos`'s restore and rollback paths are written but unexercised.
+## 2026-12-04 — Qwen 4 35B-A3B's vision (Q5): the Qwen3-VL tower back, checked against llama.cpp's mtmd; the engine's side as a patch
+
+Branch `qwen4/vision` (the tower) and `qwen4/vision-engine` (a patch on `qwen4/engine`'s tip `829de56`, also kept as
+`tools/vision/qwen4-engine-images.patch`).
+
+**The tower is Qwen3.6's.** unsloth's `mmproj-F16.gguf` (rev `85a51187`) is projector `qwen3vl_merger` with the same
+shapes as Ornith's (27 layers of 1,152, 16 heads of 72, FFN 4,304, 48 x 48 position table, merge 2, out 2,048, mean and
+std 0.5, no deepstack layers): `src/model/vision_qwen3vl{,_fast}.*`, `src/image/qwen3vl_image.*` and `eklow-vision-qwen`
+came back from `9548266^` byte for byte, only `CMakeLists.txt` and `tools/vision/prep_main.cpp` (its `qwen` mode) rewired.
+Nothing in them was adapted.
+
+**Ground truth.** The pinned oracle (llama.cpp `59b71652`, CUDA build) with `--mmproj mmproj-F16.gguf --image ...
+--encode-only`: mtmd's clip encoder runs on the CPU in the oracle (`use_gpu = false`), on the F16 projector; the 4090 was
+used only for the language model's logits below. Images: Inkling M5's synthetic set (60 x 44, 517 x 333, 640 x 640 shapes,
+800 x 480 gray invoice, 1,280 x 640, 240 x 488 JPEG, a 3,200 x 2,400 JPEG) and eight generated edge cases (1 x 1, 17 x 9,
+2,400 x 60, 20 x 3,000, grayscale, RGBA PNG, palette GIF, 1,600 x 1,200); no photographs.
+- **Preparation** (stb decode, mtmd's `dyn_size` resize with align 32 and the pixel limits, Pillow bicubic, normalize): the
+  token grid equals mtmd's on all 15 images at budgets 64 / 256 / 1,024 (1 x 1 -> 3 x 3 under the 8-token minimum, 2,400 x
+  60 -> 75 x 2, 20 x 3,000 -> 1 x 94, ...), and the rows below agree, so the pixels are the same.
+- **Rows** (relative L2 over all rows of an image / worst row, mean cosine >= 0.99999 throughout): fast path at 64 tokens
+  1.2e-3..4.2e-3; at 256 0.9e-3..5.5e-3 (worst row 3.2e-2); at 1,024 (the largest 972 rows, 800 rows, 400 rows) 1.7e-3..5.2e-3,
+  worst row 0.10 (cosine 0.9946, 1,280 x 640); reference path (fp32) at 64 tokens 0.7e-3..4.7e-3. The encoder is chaotic in
+  single rows (a pixel level moves them 0.5-1.0, Qwen3.6 entry of 2026-11-02), so the band is the one set then: mean cosine
+  >= 0.9993, total <= 4e-2. Time on fiona (fast, streamed weights): 96-100 ms at 12-64 rows, 130 ms at 240, 160 ms at 400, 300 at
+  800, 365 ms at 972.
+- **Card memory.** Now two modes. Own buffers (as before): 3.2 MiB at rest, reserve(64 / 256 / 1,024 / 2,048 tokens) holds
+  144 / 210 / 283 / 348 MiB (activations, the two 30.6 MiB weight slots, the rows). **In a workspace the engine owns**
+  (`VisionQwen3VL::use_workspace(regions, drain)`, as Inkling's tower, 2026-11-25): the activations, the two weight slots
+  and the rows go into idle device regions; the tower then holds 3.2 MiB (the patch kernel and small vectors), and rows
+  are bit for bit those of the own-buffer run (7 images at a 1,024 budget, same speed). It needs 151 / 220 / 301 / 378 MiB
+  of regions at 64 / 256 / 1,024 / 2,048 tokens (`workspace_bytes`, `fits`): the Qwen 4 engine at 2,048 rows a step has
+  larger buffers than that (`qkvz_` 100 MB, `qkv_` 75, `x_` 67, `att_` 33, ...; each buffer needs a region of its own, the largest
+  item is the 64 MB attention scratch). Not wired to the engine: the engine worker passes its idle buffers and a drain.
+
+**What llama.cpp does with an image** (mtmd.cpp and mtmd-helper.cpp at the oracle's revision; checked on `tokens.json` of
+three prompts): the media marker is `<|vision_start|>` (248053), the rows, `<|vision_end|>` (248054), no newlines; row i of an
+nx x ny image has rotary positions (t, y, x) = (p, p + i / nx, p + i % nx) (`mtmd_image_tokens_get_decoder_pos`), the image
+takes max(nx, ny) positions (`get_n_pos`), the text after continues at p + max(nx, ny). Qwen 4 sets `mrope_interleaved`,
+sections [11, 11, 10]: rotary pair ic of the 32 turns by component ic % 3 of the position. Its decode is causal. Two
+Qwen 4 specifics beyond Qwen3.6: (1) the n-gram embedding hashes an image row as token `qwen4exp.ple.image_token_id` =
+248056 (the image pad; the KV cell's `ext.tok` for an embedding input is `ple_embd_token`), so the caller's token ids for
+a span are the pad; (2) the QSA indexer ropes by the same M-RoPE positions: its query, and a pooled key at the position
+(t, y, x) of the block's first member (`new_pool_pos`), while block membership and visibility go by sequence order
+(`indexer_kpool_by_order = true`), as eklow's K/V cells do. llama-server renders an image part as the text marker
+(`<__media_RANDOM__>` per process, text parts joined with newlines but none around a marker; the chat oracle printed it for
+three requests) and mtmd expands it: the text worker's `<|vision_start|><|image_pad|><|vision_end|>` placeholder, expanded
+to the rows' pads, gives the same ids (`model::expand_image_pads`).
+
+**Interface for the engine** (`src/model/image_rows.hpp`, on `qwen4/vision`): `model::ImageRows {offset, n, rows (host fp32
+[n][2048]), nx, ny}`; `mrope_positions(start_pos, n, rope_delta, spans, out[3][n])` returns the rope_delta after the chunk
+(`rope_delta_after` without the positions); `expand_image_pads(ids, pad, grids, &spans)`; `check_image_spans`. A slot's
+`rope_delta` (sequence index minus rotary position) is the scheduler's, starting at 0; a prefix reuse cuts at an image's start
+and restores it. Tower side: `enc.encode_host(bytes, spec)` -> `{rows, grid_w, grid_h}` (or `encode`, rows on the card);
+the grid is known before encoding from `image::qwen3vl_size`. `eklow-qwen4-image-pos-test` checks the positions on
+constructed cases (chunks cut at spans carry rope_delta; decode continues at n - delta) and on the oracle's `tokens.json`
+(each image's sequence index, rotary start and grid equal llama.cpp's `pos`/`npos` for 1- and 2-image prompts).
+
+**The patch** (`qwen4/vision-engine`, two commits on `qwen4/engine`): `Chunk::images` and `Chunk::rope_delta`; the engine puts a
+span's rows in place of the embedding lookups and builds the rotary positions per chunk (`Rows::rpos`, `rpos_dev`, the
+engine's `pos3_`); `qsa::RPos` (`kernels/qsa.*`): q/k rope in `prep`, the indexer's query in `idx_scores`, and the pooled key's
+rope in `idx_pool`, whose ring now remembers the first member's position across chunks. With RPos equal to the sequence
+position everything is bit for bit the old path's (`eklow-qsa-mrope-test`: q 1.4e-7, pooled keys 1.2e-7, scores 1.7e-7 against a
+CPU reference with image positions over a 40-token prompt cut in 11 chunks, text RPos identical to null, image positions differ;
+`eklow-qsa-test --no-real` unchanged). A sequence that uses RPos once must use it every call (the engine always does).
+
+**The language model with an image in the prompt** (`eklow-engine-run-qwen4-image`: the oracle's prompt, its rows or
+eklow's, chunks cut at image boundaries; fiona, 4,560 of 10,240 experts on the CPU, QSA on, Q4_K_M as it is). llama.cpp's CPU
+and CUDA runs of the same prompt differ by the band below; the last 40 positions are compared (image and text after it):
+
+| prompt (rows) | llama.cpp CPU vs CUDA | eklow, oracle's rows vs CUDA | eklow, eklow's rows vs CUDA |
+|---|---|---|---|
+| one: shapes 16 x 16 (256), 280 tokens | 34/40, KL 0.175 | 35/40, 0.205 | 34/40, 0.203 |
+| two: 4 x 3 and 16 x 10 in a chat, 204 tokens | 32/40, KL 0.408 | 31/40, 0.466 | 35/40, 0.374 |
+
+Prompt two cut at its images (chunks of 19, 170 and 15 tokens, rope_delta 0 -> 8 -> 152 carried; positions 189-203 only, the last chunk's): 14/15 against CUDA, KL 0.345.
+
+(CPU vs CUDA for prompt two is the chaotic kind the 26B had, 2026-10-27; the text worker's replay is the check that
+matters.) The engine reads the pictures: for the invoice (800 x 480, 240 rows) the greedy answer to "What is the invoice
+number, the total and the due date?" is `Invoice number: 4721 / Total: 38.50 / Due date: December 3` with the oracle's rows
+and with eklow's; a 972-row JPEG in one 1,024-row chunk (989 tokens, 10.8 s the first time) is described correctly (an
+abstract gradient from warm upper-left to cool lower-right), 37/40 against llama.cpp's CPU run, KL 0.25. **Not a sharp check
+of the positions:** swapping row and column, or giving every image one row (nx = n), changes the logits within the same
+noise (KL 0.43-0.45 against 0.44, and the invoice is still read), so the positions rest on the equality of the rotary
+starts with llama.cpp's `npos` (above), the formulas from mtmd's source, and the kernel test; a shapes prompt shows the
+one-row grid worse (KL 0.35 against 0.155 and 36/40 to 33/40 top-1). A llama.cpp dump of Qcur/Kcur on an image prompt would
+settle it (the oracle's image path does not dump the language model's tensors; a rebuild of the oracle is a nix-build of
+llama.cpp).
+
+**Open.** (1) Wire the tower to the engine's buffers and the server (scheduler: rope_delta per slot, pad tokens in the
+history, prefix reuse cutting at an image's start, snapshots not inside an image, rows cached by hash). (2) The oracle's
+language-model dumps on an image prompt. (3) The chat template: the text worker's placeholder matches; a test of a request
+with images through `render_qwen4_request(allow_image)` against the chat oracle's prompt (marker replaced) is theirs.
+
+## 2026-12-04 — Qwen 4 Q4: snapshots in the scheduler, the replay through the server with them, images
+
+**Snapshots** (`scheduler_qwen4.*`, on qwen4/q3's engine). Every prompt is snapshotted one token before its end (the last token goes in a step of its own for its
+logits, so that the same prompt again, or the next turn whose prompt parts from the sampled text exactly there, resumes at P - 1) and every 16,384 positions of a long
+prompt (`--snapshot-positions`); prompts under 512 positions take none. Up to `--snapshots` (8; 67.7 MB of pinned host memory each, the K/V pages shared by reference)
+are kept, the least recently used going first, and they give their pages up before an idle slot does when a step needs room. A new request takes the longest of:
+a free slot whose whole sequence prefixes the prompt, or a snapshot that does (restored into the least recently used free slot). `PoolFull` from a step: snapshots
+and idle slots give up their pages and the step goes again. Snapshots are dropped when the engine thread stops (a test server whose stop found a request in flight
+once hung for 12 minutes holding fiona's lock, with the snapshots held; killed by hand; it has not recurred since the drop, but the supervisor kills a server that
+stops answering for 90 s).
+
+**The replay through the server** (fiona, production's side models, `profile-q0.json` placement for the first 23 episodes of the earlier run and `profile-real.json` for this one,
+engine and QSA as of qwen4/q3 d5ff276, before qwen4/qsa-acc; effort high by default; llama.cpp's 4090 run is 109/126 excluding the membership moment). After 3 server sessions
+(two stopped by the 45-minute limit, the third stopped by me at the lead's request): **132 episodes recorded (22 moments x 6): 106 pass, 18 fail, 8 not finished (the server stopped
+under them: errors, to be redone); excluding the membership moment (6 of 6 pass): 100 pass, 18 fail of 118 finished (84.7%; llama.cpp 109/126 = 86.5%)**, so 107/126 if the 8
+unfinished pass at the same rate. No request failed except those the stops cut. Failures read only as totals here; they have not been read by hand yet (the rest of the run and the
+hand reading wait for the full resume with qwen4/qsa-acc). Speed through the server over the 423 requests of the three sessions: **93.3% of prompt tokens came from the slot
+or a snapshot**; an episode takes 11-70 s (the no-snapshot server: 70-170 s); a request whose prompt is a snapshot's plus the new turn answers in 0.05-0.7 s;
+cold prompts prefill at 300-340 tok/s at 10-20k depth (466-629 tok/s for the 1-3k tails); decode 24-26 tok/s.
+
+**Images.** `--mmproj` for Qwen 4 (unsloth's mmproj-F16, `qwen3vl_merger`): the tower (`VisionQwen3VL`) loads before the engine with its activations reserved for
+`--image-max-tokens` (1,024 by default: 283 MiB on the card; the engine has no idle workspace to lend yet, so it does not use `use_workspace`) and weights streamed from
+host memory; an image is decoded, encoded with the scheduler held, its rows copied to the host and kept by the hash of its bytes (6 images). The text layer's placeholder
+is expanded to the image's pads (`nx * ny`, the grid known after encoding); the request's prompt ids at an image's rows are `image_row_id(hash, row)` (negative: they
+tell images apart in prefix reuse), the engine's tokens there the pad (n-gram hash as llama.cpp), `Chunk::images` the spans. An image goes in one chunk whole (a chunk
+that would end inside one ends before it; `--chunk` must hold `--image-max-tokens` and the slots' decode tokens), snapshots are not taken inside one, and rope_delta is
+the engine's. Checked on fiona (short session, no side models): a 3-shape picture (red circle, blue square, green triangle named), a follow-up question in the same
+chat (3 shapes), an invoice's text read, a 1,003-token gradient picture with white text described and its text read in a second turn, the same turn again: 1,002 of 1,003
+prompt tokens, then 1,002 of 1,065, then 1,064 of 1,065 from snapshots/the slot (the first prompt of 435 tokens takes no snapshot, under 512). Not run: the vision branch's
+own cases' logits through the server (the engine's `eklow-engine-run-qwen4-image` covers those), more than one image in a prompt, an image larger than the chunk (refused at start).
+
+**Speculative loop: not started.** qwen4/mtp's engine API is visible (`Config::mtp`, `Engine::mtp_draft(feeds, pick)` with `MtpFeed{slot, n, next, k}` and `MtpDraft`
+candidates, `accept`, provisional cells) but its checks and decisions entry are not final (the driver was not built, first numbers only); the loop waits for it.
+## 2026-12-04 — Qwen 4 QSA accuracy: the K/V format (branch qwen4/qsa-acc)
+
+**Question.** tools' free-running KL (0.335 against llama.cpp CPU-vs-CUDA 0.100): is it QSA's K/V int8? **Answer: mostly not; the free-running KL on one prompt is chaotic noise.**
+Q0's reference runs f32 K/V with no rotation (oracle.log: `n_rot_k = 0`, K/V f32), so llama.cpp's Hadamard only matters to reduce int8's own rounding, never to match Q0.
+
+**Free-running, tools, last 64 positions, one run each** (kv0 int8 per 64; kv1 int8 + Hadamard; kv2 fp16; kv4 K int8 / V fp16): chunk 512: 0.335 / 0.364 / 0.151 / 0.242;
+chunk 256: 0.134 / 0.369 / 0.266 / 0.110; chunk 128: kv0 0.100. The same format moves 0.10-0.34 with the chunk size alone: no ranking of formats is possible from it
+(kv1 stayed 0.36-0.37 in both runs; unexplained, 2 samples). Four prompts, chunk 512/2048 (short, tools, long, deep) KL; decode fed llama.cpp's tokens KL:
+kv0 0.130, 0.335, 0.117, 0.061; 2.7e-2, 3.3e-2, 1.2e-2, 4.3e-3. kv2 0.165, 0.151, 0.132, 0.072; 1.1e-2, 1.6e-2, 1.4e-2, 2.2e-3. kv4 0.142, 0.242, 0.100, 0.058; 1.5e-2, 4.0e-2, 1.1e-2, 2.2e-3.
+(kv1: full set not finished.) Decode-fed KL is lower with fp16/V-fp16 on short and deep, mixed on tools/long: within noise.
+
+**Teacher-forced (deterministic; `--teacher-noattn --verbose`, llama.cpp's inputs to every layer; relative L2 of attn_output against Q0; `short`, 75 tokens, all positions)**, layers 3 / 11 / 23 / 39 and the mean of the ten:
+
+| format | bytes / cell-layer | 3 | 11 | 23 | 39 | mean (attn_output) | mean (attn_gated, pre-o-proj) |
+|---|---|---|---|---|---|---|---|
+| fp32 dense attention (`EKLOW_QWEN4_DENSE_ATTN=1`) | - | 1.02e-2 | 1.67e-2 | 1.96e-2 | 1.69e-2 | 1.66e-2 | - |
+| kv0 int8 per 64 (as it was) | 1056 | 1.21e-2 | 3.07e-2 | 2.68e-2 | 1.84e-2 | 2.25e-2 | 1.20e-2 |
+| kv1 int8 + Hadamard (K 256-pt, V 64-blocks) | 1056 | 1.13e-2 | 1.96e-2 | 2.12e-2 | 1.84e-2 | 1.82e-2 | 7.4e-3 |
+| kv2 fp16 K and V | 2048 | 1.02e-2 | 1.67e-2 | 1.96e-2 | 1.69e-2 | 1.66e-2 (= dense) | 5.4e-3 |
+| kv3 K fp16, V int8 | 1568 | 1.16e-2 | 3.06e-2 | 2.62e-2 | 1.81e-2 | 2.19e-2 | 1.15e-2 |
+| kv4 K int8, V fp16 | 1568 | 1.07e-2 | 1.69e-2 | 2.03e-2 | 1.73e-2 | 1.74e-2 | 6.1e-3 |
+
+So the stage is **V's int8 rounding** (K int8 costs almost nothing; kv3 = kv0): int8 adds ~1.5e-2 in quadrature to the attention block's error against dense; the rotation halves it
+(0.75e-2) at no bytes; V in fp16 leaves 0.5e-2; fp16 pages sit exactly at the fp32 dense level. Not at fault: prep's rope/norm (fp16 pages reproduce dense to 3 digits), attend (2e-7 against double).
+On `tools` (last 512 positions, three layers' gated dumps) all five formats are the same, 5.4-5.7e-2 mean attn_output, because the error is dominated by the input projections (q/k/v relL2 4e-3 even teacher-forced), so the format cannot move tools' KL.
+
+**Landed: kv4 (K int8, V fp16)** as the default build (`-DEKLOW_QSA_KV=4`, CMake cache var; header `kernels/qsa.hpp`). Cheapest format within 5% of dense in the teacher-forced error; +49% K/V bytes (1568 B a cell-layer; 10 layers: 15.7 KB a position, 4.7 GB host at 300k instead of 3.2 GB; the card cache 2,048 pages a (layer, slot) 12.9 MB instead of 8.6; the prefill stage sized to max_ctx 262k: 430 MB instead of 277 MB; the miss gather's bytes x1.49, `stage_from_host` x1.49).
+Other formats stay a build switch: 0 (old), 1 (Hadamard int8, same bytes, free, but 18% above dense; decode +4 us prep +6 us merge a layer), 2 (fp16, +94% bytes: step at 300k 594 us against 506, cold gather 372 us against 195). If the owner prefers memory, kv1 is the zero-cost choice. `eklow-qsa-test` passes in all five builds (the test follows the format); `eklow-qsa-replay` is format-independent (picks only).
+Decode cost of kv4 (test, layer 3 real norms, 40 steps): attend 250 us against 226, step 510 against 486.
+**Interface:** `Extras` unchanged. `QsaConfig` gained an optional test hook `on_stage(name, layer, slot, pos0, n, data)` ("Qcur", "attn_gated"); `qsa.hpp` gained kKvMode/kKb/kVb/kPageBytes as format constants (kPageBytes is 6,272 now: anything sizing pages must use it). The driver's `--teacher-noattn --verbose` prints the stage errors.
+**Open:** kv1's tools KL 0.36 twice (cause unknown); free-running means over chunks 128/256/512 x four prompts per format were not completed (the card lock took ~20 min a job); a Hadamard-K + fp16-V hybrid is untested.
+## 2026-12-04 — Qwen 4 35B-A3B's draft: the MTP head, measured against RadixArk's DFlash 2; the DFlash 2 forward
+
+**Measured** (llama.cpp 59b71652 CUDA on the 4090, UD-Q4_K_M target, `tools/bench/spec-accept-qwen4.sh`, `spec_accept.py`; 16 requests a
+set, thinking on, **1,024 new tokens at most** (the draft card's numbers are untruncated, so they are higher), 8 at a time; temperature 1 =
+top-p 0.95, top-k 20; house = the 16 first single-moment prompts of `~/Software/eklow-data/qwen4/prompts`, 10-30k tokens, raw `/completion`,
+one at a time; tokens per verify step, pooled over the requests, k = drafted tokens a verify, so k + 1 rows):
+
+| draft | verify rows | GSM8K greedy / T1 | HumanEval | MT-Bench | house greedy / T1 |
+|---|---|---|---|---|---|
+| MTP (in-file Q5_K layer), k=3 | 4 | 2.82 / 2.71 | 2.68 / 2.58 | 2.38 / 2.25 | 2.46 / 2.27 |
+| MTP (unsloth's Q8_0 file), k=1 | 2 | 1.96 / 1.92 | 1.93 / 1.88 | 1.85 / 1.79 | 1.91 / 1.80 |
+| MTP Q8_0, k=2 | 3 | 2.57 / 2.52 | 2.48 / 2.35 | 2.27 / 2.21 | 2.38 / 2.11 |
+| MTP Q8_0, k=3 | 4 | 2.81 / 2.72 | 2.68 / 2.54 | 2.38 / 2.27 | 2.51 / 2.33 |
+| DFlash 2, k=3 | 4 | 3.18 / 3.08 | 2.78 / 2.68 | 2.29 / 2.14 | 1.89 / 1.83 |
+| DFlash 2, k=5 | 6 | 3.81 / 3.59 | 3.31 / 3.01 | 2.53 / 2.42 | 2.00 / 1.86 |
+| DFlash 2, k=7 (its block of 8) | 8 | 4.24 / 4.08 | 3.42 / 3.20 | 2.58 / 2.42 | 1.98 / 1.85 |
+
+(The draft card, SGLang, untruncated: DFlash 2 GSM8K 5.8 / 5.5, HumanEval 4.9 / 4.5, MT-Bench 3.0 / 2.8; ours are 70-85% of those.) The in-file
+Q5_K MTP layer scores the same as the Q8_0 file (house 2.46 vs 2.51). Runs of MTP k=5 and DFlash 2 k=1, 2 were queued and not run.
+
+**Reading.** At equal verify rows DFlash 2 is ahead on reasoning and code (+13% GSM8K, +4% HumanEval at 4 rows), equal on MT-Bench, and **25-30%
+behind on the house prompts (1.89 against 2.46 greedy)**: short thinking and tool-call JSON, ~160 tokens a turn, which is fiona's traffic. More rows
+buy DFlash 2 nothing there (1.89 / 2.00 / 1.98 at 4 / 6 / 8 rows). On house prompts only the MTP head can pay for a verify of 3-4 rows.
+
+**Cost on fiona.** DFlash 2: 487 MiB on the card (Q8_0 weights 401 MiB, two slots' rings 10 MiB each, scratch), block of 8: 4.5 ms (layers 2.3, head 1.65,
+selector 0.5), inject 0.3 ms a step. The MTP layer is `blk.40` of the main GGUF (already in the 34.9 GB file: 566 MiB at Q5_K, of which experts 528 MiB,
+which can be cold like any layer's); the 2 GB of unsloth's MTP file is 1,030 MiB of duplicate `token_embd` and `output` plus 873 MiB of layer. So the
+card cost is a wash (~0.5 GiB either way); MTP adds one more QSA layer's K/V (+10% of the host pool and of the block cache) and drafts sequentially
+(k passes of a layer + the 540 MiB head GEMV, my estimate ~2.5 ms each, 7-8 ms for k=3, against 3-4.5 ms for DFlash 2).
+
+**Recommendation: the MTP head, k=1 to 3 by the engine's measured verify cost.** Estimate with Inkling's verify curve (1.27 / 1.74 / 2.41 x a
+single step for 2 / 4 / 8 rows; Qwen 4's is not measured, its cold-expert path grows with the rows' union and may be steeper), a 36 ms step: MTP k=1
+~1.4x, k=3 ~1.3x on house prompts; DFlash 2 k=3 ~1.0x, k=7 below 1.0x. DFlash 2 wins only if the traffic turns to long reasoning/code and an 8-row
+verify costs under ~2x a step (GSM8K k=7 ~1.7x). Caveats: the engine's rows curve decides k; DFlash 2's taps are llama.cpp's reading of the draft
+(below), not SGLang's, and the 15-30% gap to the card could be that or truncation.
+
+**The DFlash 2 forward (done, `src/model/dflash2*`, generalised from Inkling's).** The converter of 59b71652 fails on this target (a `super()` in
+Qwen4Exp's `set_vocab`, fixed in a copy; the tokenizer dir had to be the compat one); GGUFs in `~/Software/eklow-data/qwen4/draft/gguf/` (BF16 sha256
+67b67f50..., Q8_0 8f614984..., llama-quantize). Config from the GGUF: 5 layers, 16 query heads over 2 (group 8: a new `attend` kernel instance,
+head 128, fp16 ring), rope 1e7, window 2048, **causal inside the block** (`dflash.attention.causal` true, model.py's `is_causal`: `block_causal` now
+set from the key for DFlash 2 too), `logit_scale` 1 accepted, selector rank 256 top 16, vocabulary 248,320 (the target's table and head: Q5_K rows,
+Q8_0 head, both usable as they are). Checks on fiona's card (`eklow-dflash-test`, `ref_torch_qwen4.py` = z-lab's model.py in fp32 on real target
+features from Q0's dumps, 75 / 128 / 256 rows, blocks of 8 and 5, window 2048 and 48): reference vs model.py hidden rel 2.5-5e-6, lattice 0.6-1.4e-6,
+12 of 12 greedy paths equal, no candidate differs; serving (Q8_0, int8 activations) vs exact is chaotic as in October (logits 3-4%), so judged by
+teacher-forced agreement with the text (`accept`): exact 0.324 / 0.354 / 0.217 tokens, serving 0.315 / 0.354 / 0.217 (those texts are prompts,
+hard to predict; this checks the arithmetic, not acceptance). The tap kernel (`dflash::mean_streams`) equals numpy's mean exactly.
+
+**What the draft needs of the engine (DFlash 2).**
+- Features: for every row the target runs, **the mean over the 4 hyper-connection streams of the residual after layers 19, 23, 27, 31, 35 (0-based,
+  after the layer's FFN combine: Q0's `l_last-L`, not `hc_combine-L`, which is mid-layer)**, fp32, `[row][5 x 2048]` in that order
+  (`dflash::mean_streams(src [rows][4][2048], ..., out, ld = 10240, col = tap * 2048)`). This is llama.cpp's `hc_stream_mean` of `t_layer_inp`
+  (ids 20..36 stored); the teacher-forced test on my texts could not tell it from single streams, the llama.cpp acceptance is the evidence.
+- Rows: prefill rows only for the last `reach()` = 2,048 positions of a prompt (earlier ones are never read); every decode and verify row. After a
+  verify with a accepted, `inject_rows` the first a + 1 rows (anchor and accepted drafts) at their positions; nothing to roll back in the draft
+  (its context never holds a rejected token). After a prefix-cache restore the ring is empty: either restart it there (a run may start past the
+  context end; acceptance dips for 2k tokens) or snapshot the ring (10 MiB a slot).
+- A verify of anchor + k drafts (k <= 7; the block is causal, so a shorter block gives the same earlier positions); the anchor's id and position per
+  slot; `Dflash2Target` = the target's `token_embd` (host table option) and its Q8_0 head on the card; mask token 248077 (from the GGUF).
+- Output: a `serve::Lattice` per block, walked with the engine's sampler (`serve::walk`), as for Inkling.
+
+## 2026-12-04 — Qwen 4's MTP head in the engine (branch qwen4/mtp = qwen4/q3 + qwen4/draft)
+
+**What it is.** llama.cpp's `graph_mtp` (qwen4exp.cpp at 59b71652) on the main GGUF's `blk.40`, as the draft of engine_qwen4. A *pair* is the target's
+final residual after row j (all four streams, `x_` at the end of `Engine::step`) and the token that follows it; stream s of the block's input is
+`eh_proj([enorm(e); hnorm_s(h_s)])`, then one trunk-style layer (hc_mix, QSA attention on the block's own K/V cell j, hc_combine, hc_mix, MoE + shared
+expert, hc_combine); `h'` = its streams, logits = target head(`hc_head`(h')) with the block's own head mixer. A drafted token is the next pair's token
+with h' as its h, at the next cell. Cell j is the pair of position j (llama.cpp's MTP cache holds the pairs in order from position 1; the rotary
+position is j + 1, which only matters relatively), so a slot's committed cells equal its target length, and a draft chain's cells are provisional.
+Code: `src/engine/mtp_qwen4.cpp` (new), a reference `model::qwen4_mtp_forward` (host fp32, qwen4.cpp), the driver `tools/engine_mtp_qwen4`.
+
+**API (engine_qwen4.hpp).** `Config::mtp`; `Engine::mtp_draft(feeds, pick)` with `MtpFeed{slot, n, next, k}`: feed the first n rows of the slot's chunk in
+the *last* `step()` (a prefill chunk's rows, or a verify block's accepted rows), `next` = the token after row n - 1 (the sampled one; -1 for a
+non-final prefill chunk: its last pair waits as a carry), k drafted tokens; returns per feed `MtpDraft{tokens[k], cand[k][16], logit[k][16]}` (each
+step's top 16 by logit; `pick(slot, step, cand, logit)` returns the index taken: 0 = argmax). One call batches all feeds (all slots) in one pass of pairs
+plus k - 1 chain passes of one row a slot. `mtp_active(slot)`, `mtp_cells(slot)`; tests: `set_mtp_dump`, `final_streams`.
+
+**Engine edits, exactly (for the integrator).**
+- `engine_qwen4.hpp`: `Config::mtp`; `Extras::hc_head_mtp` and `Extras::truncate_layer` (virtual, defaults throw / do nothing); the public MTP API above;
+  private members (`mtp_*`, `mx_ mh_ min_`, top-16 scratch) and `mtp_pass`, `mtp_top16`.
+- `engine_qwen4.cpp`: (1) the constructor loads layer `n_layer` like a trunk layer when `Config::mtp` (loops over `NLt`; `recurrent` false there) and the
+  block's `eh_proj`/`enorm`/`hnorm`; (2) `place_experts` counts the block as layer 40 of the placement (a 41st row of the profile if present, else the
+  average count of the trunk's experts); (3) `step()` stores the step's tokens and spans (`last_tokens_`, `last_spans_`) after `extras_->reserve` and
+  marks the slot's step unfed (a second step on an unfed slot turns its draft off); (4) `release`, `snapshot`, `restore` carry the MTP state
+  (cells, ok, carry row: 32 KB a snapshot; snapshot first rolls the block's provisional cells back).
+- `qsa_extras.cpp/.hpp`: `QsaConfig::mtp` adds layer 40 as one more QSA layer (own host K/V pool of the same pages, own pooled keys, caches, indexer rings);
+  `truncate`/the ring restore loop over the trunk's layers only (`n_trunk_`); `mtp_written_` apart from `written_`; new `truncate_layer(40, slot, cells)`
+  (the indexer ring and decode cache back to `cells`); `restore` sets `mtp_written_`. Merge risk with qwen4/qsa-acc: `truncate`, the constructor loop,
+  `attention`'s `written_` line.
+- `extras_qwen4.cpp/.hpp`: `with_mtp` ctor argument: the block's hc mixers and head mixer (Q5_K in the file, re-quantized to Q8_0 on the host for
+  `hc::make_mixer`: the added error is a fourth of the Q5_K grid's), `hc_head_mtp`, `hc_mix(layer = n_layer)`, `truncate_layer`.
+- `CMakeLists.txt`: `mtp_qwen4.cpp` in `eklow_qwen4_engine`, `eklow-engine-mtp-qwen4`.
+
+**Checks (fiona, the real profile, UD-Q4_K_M).**
+- The block against the host fp32 reference on the engine's own final residuals, Q0's 75-token prompt (74 pairs, all rows): logits rel L2 mean 2.3e-2,
+  typical 1-2e-2, worst 0.21 on 7 of 74 pairs (int8 activations and cold-expert rounding; the output streams the same: 1e-2); argmax equal 71/74.
+- The same on llama.cpp's residuals (Q0's `l_last-39`): argmax equal 61/74; but reference-on-engine-residuals against reference-on-llama.cpp's is 60/74,
+  i.e. the trunk's drift in the final residual (rel ~1e-2) moves the MTP's argmax as much as the block does. No llama.cpp MTP logits were dumped (the
+  oracle has no MTP context; `common/speculative.cpp` logs no drafts): the end-to-end check is acceptance, below.
+- **Acceptance in eklow against llama.cpp's, same prompts, greedy** (tokens a verify; llama.cpp = its in-file Q5_K MTP run, 59b71652, k=3, per request):
+  GSM8K 0/1/2: eklow 2.80 / 2.84 / 2.82, llama.cpp 2.80 / 2.89 / 2.81; house 01-04 (256 tokens; llama.cpp to the end of the turn): 2.45 / 2.56 / 2.64 / 2.60
+  against 2.29 / 2.50 / 2.61 / 2.56. Over 8 prompts a set, 256 tokens, k = 1 / 2 / 3: GSM8K 1.96 / 2.55 / 2.81 (llama.cpp k=1,2,3 16 requests: 1.96 / 2.57 / 2.82),
+  HumanEval 1.95 / 2.57 / 2.82 (1.93 / 2.48 / 2.68), MT-Bench 1.84 / 2.28 / 2.39 (1.85 / 2.27 / 2.38), house 1.93 / 2.38 / 2.58 (1.91 / 2.38 / 2.46-2.51).
+- Snapshot/restore with the draft (each prompt's prefill snapshotted once, restored for every k: the carry row, the cells and the ring come back): the runs
+  above, outputs consistent. Two slots in one verify step and one `mtp_draft` call: GSM8K pair identical to the solo runs (152 and 200 tokens, same steps);
+  a house pair diverges from its solo runs after 21-26 tokens with the same number of steps +-2 (the engine's 1-row / 2-slot numerics, not the draft's).
+
+**Verify cost by rows** (fiona, context 4,096, 10 reps, median ms; `rows`): plain decode (1 row) 39.6; a verify block of 1 / 2 / 3 / 4 / 5 / 6 / 7 / 8 rows
+41.9 / 55.5 / 64.3 / 69.1 / 80.7 / 89.8 / 106.0 / 107.3 (1.06 / 1.40 / 1.62 / 1.74 / 2.04 / 2.27 / 2.68 / 2.71 x a decode: close to Inkling's 1.27 / 1.74 / 2.41
+at 2 / 4 / 8 rows for the cheap rows, steeper after). The draft: feed 1 row + 1 / 2 / 3 drafts 3.8 / 7.7 / 11.4 ms (3.8 ms a pass).
+
+**k and the speed** (the same loop, `accept`, 8 prompts a set, 256 tokens, greedy; tokens a second including the draft and the feed; the plain decode of the
+same loop is 22-23 tok/s with the feed's 3.8 ms, ~25 tok/s without):
+
+| set | k=0 | k=1 | k=2 | k=3 | tokens a verify at k = 1 / 2 / 3 |
+|---|---|---|---|---|---|
+| GSM8K | 22.6 | 35.4 | 36.0 | 34.3 | 1.96 / 2.55 / 2.81 |
+| HumanEval | 23.5 | 37.2 | 38.3 | 36.2 | 1.95 / 2.57 / 2.82 |
+| MT-Bench | 21.7 | 31.8 | 31.0 | 28.2 | 1.84 / 2.28 / 2.39 |
+| house (8-22k prompts) | 22.4 | 33.8 | 32.6 | 30.4 | 1.93 / 2.38 / 2.58 |
+
+**Pick: k = 1 as the default (k = 2 within 1-4% on reasoning and code, 4% under it on house prompts, and its verifies are cheaper when two slots verify at
+once and the cold experts' union grows), over a plain decode of ~25 tok/s: house traffic ~33.8 tok/s = 1.35x, GSM8K / HumanEval 1.4-1.5x.** Expect less
+through the server: temperature 1 lowers the acceptance (llama.cpp: 1.80 against 1.91 at k=1, 2.27 against 2.46 at k=3 on house prompts), the grammar and
+sampler work between the verify and the draft call is on the critical path, and two slots decoding at once make a verify cost more than one slot's. The
+sampling needs the draft's q: `MtpDraft::cand/logit` are the top 16 (a lattice of one chain: p = softmax(logit / T) over them), enough for
+`serve::DraftBlock{top_k = 16, cand, q}`; picks by argmax make q a point mass (always accepted with probability p(d)).
+
+**What the scheduler (qwen4/server) calls, in order** (the shape of scheduler_gemma4's spec loop, with `Engine::mtp_draft` where it calls
+`draft->lattices` and no capture rows):
+1. Prefill chunk `c` of slot s (`Chunk`, no `verify`): `step`; then for a non-final chunk `mtp_draft({{s, n_rows, -1, 0}})`; for the final chunk, sample the first
+   token x from its logits (the sampler, grammar), then `mtp_draft({{s, n_rows, x, k}}, pick)` -> the first draft d_1..d_k. Every step of the slot must be
+   followed by its feed before the slot's next step, else `mtp_active(s)` turns false (no drafts until `release`/`restore`); a plain decode step is fed
+   as `{s, 1, next, k}` too.
+2. A round: `Chunk{s, pos, {anchor, d_1..d_k}, logits_rows = k + 1, verify = true}` (anchor = the last committed token, not yet run); `step`; `serve::verify`
+   with the rows' constraints (parser, tool grammar clones, as for Inkling) -> `accepted` m (drafts kept) and `next`; `Engine::accept(s, m + 1)` (the anchor's row
+   always stays); then `mtp_draft({{s, m + 1, next, k}}, pick)`. All slots of a step go in one `step` and one `mtp_draft` call (batched). Skip the call
+   (k = 0 still feeds) only when the request ends.
+3. Restore/rewind (prefix cache, `Engine::restore`): the MTP state returns with the snapshot (cells, carry); take snapshots only between a feed and the
+   next step (a snapshot of an unfed slot turns its draft off). A snapshot after the final prefill chunk's step must come after the feed.
+4. End of turn under the tool grammar (DECISIONS 2026-11-27): the draft proposes the end-of-turn token like any other; rows past an ended grammar are
+   unconstrained and only needed if the end token was accepted; nothing after the end token is kept; the request ends at the end token and its slot is released
+   (the draft's state goes with the slot). The first draft after a turn's end token needs no special case: the grammar's allowed set only constrains verify rows.
+5. Images (M-RoPE): the draft's rotary positions are text-like (`cell + 1 - rope_delta`); a slot whose context has images drafts a little worse (rows inside
+   an image span use the wrong rotary position); drafts never change the output.
+
+**Not done / open.** (1) k = 5+ and a sampled (T = 1) run through the engine: only llama.cpp's T = 1 acceptance exists. (2) The block's experts are placed as an
+average layer; with a measured routing profile of MTP steps they could be put by use (a 41st row in the profile: supported). (3) The 1-row against 2+-row
+numerics gap of Q3 (house pair above) is unchanged: verify rows are not bit-equal to plain decode, so a greedy sequence may differ from plain decoding.
+(4) The first cell after a restore of an unfed snapshot is not in the draft's context (the draft is off for that slot until release).
+(5) llama.cpp's MTP logits were not dumped (the oracle has no MTP context): the host reference follows `graph_mtp` line by line, and acceptance equals llama.cpp's.
+
+## 2026-12-04 — Qwen 4 Q6: MTP speculative decoding in the server
+
+`--mtp` (the head is `blk.40` of the main GGUF: no extra file) and `--mtp-k K` (1 to 7, default 1) turn on `Config::mtp`, `QsaConfig::mtp`, the extras' MTP head and the
+scheduler's loop (`scheduler_qwen4.cpp`), in the calls' order of the MTP entry: every step of a slot is followed by its feed (a non-final prefill chunk `{s, n, -1, 0}`, the final
+one and a plain decode `{s, n, sampled, k}`, a request that ended `{s, n, -1, 0}` so that the slot's sequence stays usable for the next turn), one `mtp_draft` call a step for
+all slots; a verify round is `Chunk{anchor + k drafts, logits_rows = k + 1, verify}` -> `serve::verify` (lossless rejection sampling, the tool grammar cloned per row
+and the end-of-turn rule of 2026-11-27: rows past an ended grammar unconstrained, an empty allowed set unconstrained) -> `Engine::accept(slot, kept rows)` -> the feed with the
+sampled next token. The draft's picks are argmax when greedy and a draw from softmax(logit / T) over the step's 16 candidates otherwise, that distribution being q.
+Snapshots are taken after the feeds of a step. A request's `"speculative": false` (or 0) decodes it plain (for checks); the usage reports `speculation`, the log line the tokens a
+verify. A failed draft call turns drafts off for the step, not the requests.
+
+**Checks** (fiona, production's side models, `profile-real.json`, `--mtp --mtp-k 1`): `serve_test_qwen4.py` (tools on, streaming, end-of-turn under the grammar, efforts, tool results,
+two at once, cancel) all ok. Lossless (`mtp_check_qwen4.py lossless`, 300 requests each with and without, temperature 1, the first five tokens of "a random two-digit number and a color"):
+21 distinct strings, the same top four with 104/58/35/24 against 112/53/31/22, chi-square 11.2 on 10 degrees of freedom (5% critical ~17). Speed (`speed`: an 8.7k-token prompt,
+500 tokens of JSON out, temperature 1, cached prompt): plain decode 23.1-23.2 tok/s, MTP k=1 35.0 tok/s (1.5x; the output was fully predictable: 2.00 tokens a verify, 250 of 250
+accepted, which a house reply is not: the engine's loop measured 1.93 tokens a verify on house prompts); the "159.5 ms a step with two requests decoding" first reported here is NOT a decode cost (see the correction below). The replay with MTP on has not been run (card sessions of at most 10 minutes until qwen4/qsa-acc lands).
+
+**Correction: the 159.5 ms a step with two slots.** It came from the log's per-step line during the lossless check, where two clients sent 45-token prompts with 5-token
+answers: every request is one prefill step (the log's own prefill rate there is 135-190 tok/s, ttft 0.27-0.28 s for 45 tokens: the engine's fixed cost of a small step, the
+cold experts' CPU pass and the 40 layers' launches, not the prompt) and two verify steps, and the line averages engine time over all the steps of the interval, prefill steps
+included (~270-330 ms against ~60-80 ms). The scheduler side holds up: both slots' verify rounds are chunks of the same `Engine::step` (one call, `eng_.step(chunks)`) and the
+feeds of both slots one `mtp_draft` call; the only per-slot serial work on the engine thread is the sampler/verify (0.6-0.8 ms a step) and the grammar. Nothing in the server
+serializes the two slots. The measured pure decode steps: one slot 43-55 ms at k=1 (verify of 2 rows plus the draft 2.6-4.5 ms); two slots in a step with no prefill in it were not measured
+(the one `running 2` interval without short requests, 04:03:05, is the two-at-once test with mixed phases: 57.3 ms). To measure it, send two long cached requests together and read the
+per-step line (engine step of 4 rows in two chunks; the expected cost is the engine's rows curve, 55.5 ms for 2 rows, 69.1 ms for 4).
+## 2026-12-04 — Qwen 4: qwen4/q3 holds Q3, the images, qsa-acc's K int8 / V fp16 pages and the MTP head
+
+Merged in this order: qwen4/qsa-acc (2791bd7; one conflict, in the decode loop of `Qsa::attention`: the verify-row loop kept, `stage_hook` added after its `attend`),
+then qwen4/mtp (bf9ce68; no code conflict, it was built on the image-merged q3). Every page-size use follows `kPageBytes` (now 6,272), so the snapshots'
+tail copies and the copy-on-write follow the format. Checks on the merged tree (fiona, real profile): `eklow-qsa-test` all within tolerance (q 1.3e-7, pooled keys
+1.2e-7, attention 3e-7 against the dequantized pages); the Q3 checks (two slots, snapshots at every residue mod 4, rewind, verify rows and rollback with
+oracle drafts, full pool) all pass bit for bit as before (the 1-row against 2+-row noise vs the T=1 straight runs is 0.55-0.61 worst row, as before); image cases
+one and two through the engine's own rope_delta and snapshot: KL 0.048 / 0.040 (one, oracle / eklow rows; 15/16 both) and 0.440 / 0.485 (two, 14/16 both),
+the snapshot-rewind-regenerate check bit for bit (the numbers moved a little from the pre-merge 0.050 / 0.051 / 0.619 / 0.535 with the V fp16 format); MTP: `check` 69/74
+argmax against the host reference (worst rel 0.15, mean 0.021), `accept` on gsm8k-00..02 and house-01 at k = 1 / 2 / 3: 1.92 / 2.50 / 2.70 tokens a verify
+(gsm8k k=3 2.85 / 2.84 / 2.82 against MTP's own 2.80 / 2.84 / 2.82; house-01 2.42 against 2.45), 36.1 / 37.4 / 34.7 tokens a second.
+
+## 2026-12-04 — Qwen 4 Q4: the functional sign-off through the server (qwen4/q3 with qsa-acc and MTP merged, head 435aafd)
+
+`eklow-server` with production's arguments (two slots, pool 300,000, `profile-real.json`, EmbeddingGemma 2 with its projector and the reranker beside it) plus `--mtp --mtp-k 1` and
+`--mmproj` (images up to 1,024 tokens): 9.12 GiB of weights on the card, 6,937 experts on the CPU. Checks first: `serve_test_qwen4.py` all ok, `mtp_check_qwen4.py lossless`
+(150 requests each, temperature 1) chi-square 6.5 on 5 degrees of freedom, a picture and a second turn about it (1,002 of 1,062 prompt tokens from the slot, speculation in the usage).
+
+**The private sandboxed replay, set 1 x 6 (8 moments, effort high by default, one 45-minute session): 44 of 48 pass, no failed request** (503 requests; none ended by an error
+or a sampling, grammar or draft failure; the first attempt lost its first three episodes to my SSH tunnel, not to the server). Read by hand, the four failures are the model's, of the
+kinds the llama.cpp run showed: a reminder asked for in Eastern time set at the same hour Central (1), a workout logged in a new file of the model's own instead of the shared workout log (2),
+a recommendation edit that put a watched title first (1). Qwen 4 on llama.cpp (4090, no draft) scored 109/126 over all moments (86.5%); set 1 here is 91.7%, a sample of 48.
+Through the server: **93.4% of prompt tokens from the slot or a snapshot** (352 requests logging decode, 2.80M prompt tokens, 2.62M cached); an episode took 8-62 s by moment (median of
+medians ~22 s); **MTP at k=1: 89.3% of drafted tokens accepted = 1.89 tokens a verify** (per-request median 1.96; the engine's loop measured 1.93 on house prompts at greedy, 1.80 at
+temperature 1 on llama.cpp); decode median 27 tok/s over requests that include the tool-call grammar's turns and 10-60-token tool calls (a 500-token reply decoded at 35 tok/s);
+prefill of a cold 10-16k tail 350-380 tok/s. The rest of the replay (all 21 moments x 6, the optimized build) is later.
