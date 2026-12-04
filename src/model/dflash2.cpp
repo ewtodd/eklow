@@ -67,9 +67,15 @@ Dflash2Config Dflash2Config::from_gguf(const gguf::File& f) {
     if (!sliding && !c.plain) unsupported(f, "a full-attention layer");
     if (c.plain) c.full.push_back(sliding ? 0 : 1);
   }
-  if (const auto* v = f.find(p + "attention.causal"); v && std::get<bool>(v->v)) unsupported(f, "causal attention");
-  for (const char* k : {"logit_scale", "attention.value_scale", "attention.scale"})
+  // dflash.attention.causal: whether a block's queries see only the block's earlier positions (model.py's is_causal; llama.cpp's
+  // causal_attn). Without the key: z-lab's plain drafts are causal inside the block (their model.py), DFlash 2 drafts (Inco's)
+  // are not; NVIDIA's Bolt draft says false; RadixArk's Qwen 4 DFlash 2 draft says true.
+  c.block_causal = c.plain;
+  if (const auto* v = f.find(p + "attention.causal")) c.block_causal = std::get<bool>(v->v);
+  for (const char* k : {"attention.value_scale", "attention.scale"})
     if (f.find(p + k)) unsupported(f, std::string("the key ") + k);
+  // an output multiplier of 1 (RadixArk's draft writes it) changes nothing
+  if (const auto* v = f.find(p + "logit_scale"); v && v->as_float() != 1.0) unsupported(f, "a logit_scale other than 1");
   if (!c.plain) {
     if (f.find(p + "embedding_scale")) unsupported(f, "the key embedding_scale");
     // a softcap only after the selector's correction (Inkling 2's draft); before it (on the logits) no draft does
@@ -82,10 +88,6 @@ Dflash2Config Dflash2Config::from_gguf(const gguf::File& f) {
   } else {
     if (const auto* v = f.find(p + "embedding_scale")) c.embed_scale = float(v->as_float());
     if (const auto* v = f.find(p + "final_logit_softcapping")) c.softcap = float(v->as_float());
-    // z-lab's drafts carry no attention.causal and their model.py runs the sliding layers causally inside the block;
-    // NVIDIA's Bolt draft says causal false and runs the whole block non-causally (its card: "a single non-causal forward
-    // pass").
-    c.block_causal = f.find(p + "attention.causal") == nullptr;
   }
   if (get_int(f, p + "attention.value_length") != c.head_dim) unsupported(f, "value heads differ from key heads");
   if (c.plain) {
@@ -95,7 +97,8 @@ Dflash2Config Dflash2Config::from_gguf(const gguf::File& f) {
     c.n_vocab = int(toks->as_array().size());
     return c;
   }
-  if (c.head_dim != 128 || c.head_dim * c.n_head != 4096 || c.n_head % c.n_head_kv != 0) unsupported(f, "head geometry");
+  // Inco's drafts: 32 query heads over 8; RadixArk's Qwen 4 draft: 16 over 2 (eight to a K/V head, the attention kernel's tile)
+  if (c.head_dim != 128 || c.n_head_kv <= 0 || c.n_head % c.n_head_kv != 0 || c.n_head / c.n_head_kv > 8) unsupported(f, "head geometry");
   if (c.n_embd % c.conv_group != 0 || c.conv_kernel != 2 || c.top_k != 16 || c.rank != 256) unsupported(f, "convolution or selector geometry");
   const gguf::Tensor* pred = f.tensor("selector_predecessor.weight");
   if (!pred || pred->ne.size() != 2 || int(pred->ne[0]) != c.rank) unsupported(f, "no selector_predecessor.weight");
