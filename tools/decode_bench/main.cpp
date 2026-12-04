@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "kernels/dflash.hpp"
 #include "kernels/hc.hpp"
 #include "kernels/xmx.hpp"
 #include "kernels/xmx_fmt_gemv.hpp"
@@ -213,6 +214,25 @@ void bench_grammar_eq(const std::string& model) {
   std::printf("grammar equivalence: %ld allowed sets compared, %ld differ\n", steps, diffs);
 }
 
+// The logits' trip to the host: 1 and 2 rows of 248,320 floats into a pageable vector (as Engine::step does) and into pinned memory, and the top-16 kernel over them.
+void bench_logits(sycl::queue& q) {
+  const int64_t V = 248320;
+  auto* d = sycl::malloc_device<float>(size_t(4 * V), q);
+  q.memset(d, 0, size_t(4 * V) * 4).wait();
+  auto* pin = sycl::malloc_host<float>(size_t(4 * V), q);
+  auto* sid = sycl::malloc_device<int32_t>(size_t(4 * 4096 * 16), q);
+  auto* sv = sycl::malloc_device<float>(size_t(4 * 4096 * 16), q);
+  auto* ids = sycl::malloc_device<int32_t>(64, q);
+  auto* vals = sycl::malloc_device<float>(64, q);
+  for (int rows : {1, 2}) {
+    std::vector<float> pageable(size_t(rows * V));
+    const double a = us_per(q, 100, [&] { q.memcpy(pageable.data(), d, pageable.size() * 4).wait(); });
+    const double b = us_per(q, 100, [&] { q.memcpy(pin, d, size_t(rows * V) * 4).wait(); });
+    const double c = us_per(q, 100, [&] { dflash::topk16(q, d, rows, V, sid, sv, ids, vals); q.wait(); });
+    std::printf("logits, %d row(s): copy to a pageable vector %.0f us, to pinned memory %.0f us; top-16 kernels %.0f us (with a wait)\n", rows, a, b, c);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -220,6 +240,7 @@ int main(int argc, char** argv) {
   const std::string what = argc > 1 ? argv[1] : "gemv";
   if (what == "sample") return bench_sample(), 0;
   if (what == "grammar") return bench_grammar(argc > 2 ? argv[2] : ""), 0;
+  if (what == "logits") { sycl::queue q2(rt::pick_device(), sycl::property::queue::in_order()); return bench_logits(q2), 0; }
   if (what == "grammar-eq") return bench_grammar_eq(argc > 2 ? argv[2] : ""), 0;
   sycl::queue q(rt::pick_device(), sycl::property::queue::in_order());
   if (what == "gemv") bench_gemv(q);
