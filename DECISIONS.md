@@ -5729,3 +5729,37 @@ llama.cpp).
 history, prefix reuse cutting at an image's start, snapshots not inside an image, rows cached by hash). (2) The oracle's
 language-model dumps on an image prompt. (3) The chat template: the text worker's placeholder matches; a test of a request
 with images through `render_qwen4_request(allow_image)` against the chat oracle's prompt (marker replaced) is theirs.
+
+## 2026-12-04 — Qwen 4 Q4: snapshots in the scheduler, the replay through the server with them, images
+
+**Snapshots** (`scheduler_qwen4.*`, on qwen4/q3's engine). Every prompt is snapshotted one token before its end (the last token goes in a step of its own for its
+logits, so that the same prompt again, or the next turn whose prompt parts from the sampled text exactly there, resumes at P - 1) and every 16,384 positions of a long
+prompt (`--snapshot-positions`); prompts under 512 positions take none. Up to `--snapshots` (8; 67.7 MB of pinned host memory each, the K/V pages shared by reference)
+are kept, the least recently used going first, and they give their pages up before an idle slot does when a step needs room. A new request takes the longest of:
+a free slot whose whole sequence prefixes the prompt, or a snapshot that does (restored into the least recently used free slot). `PoolFull` from a step: snapshots
+and idle slots give up their pages and the step goes again. Snapshots are dropped when the engine thread stops (a test server whose stop found a request in flight
+once hung for 12 minutes holding fiona's lock, with the snapshots held; killed by hand; it has not recurred since the drop, but the supervisor kills a server that
+stops answering for 90 s).
+
+**The replay through the server** (fiona, production's side models, `profile-q0.json` placement for the first 23 episodes of the earlier run and `profile-real.json` for this one,
+engine and QSA as of qwen4/q3 d5ff276, before qwen4/qsa-acc; effort high by default; llama.cpp's 4090 run is 109/126 excluding the membership moment). After 3 server sessions
+(two stopped by the 45-minute limit, the third stopped by me at the lead's request): **132 episodes recorded (22 moments x 6): 106 pass, 18 fail, 8 not finished (the server stopped
+under them: errors, to be redone); excluding the membership moment (6 of 6 pass): 100 pass, 18 fail of 118 finished (84.7%; llama.cpp 109/126 = 86.5%)**, so 107/126 if the 8
+unfinished pass at the same rate. No request failed except those the stops cut. Failures read only as totals here; they have not been read by hand yet (the rest of the run and the
+hand reading wait for the full resume with qwen4/qsa-acc). Speed through the server over the 423 requests of the three sessions: **93.3% of prompt tokens came from the slot
+or a snapshot**; an episode takes 11-70 s (the no-snapshot server: 70-170 s); a request whose prompt is a snapshot's plus the new turn answers in 0.05-0.7 s;
+cold prompts prefill at 300-340 tok/s at 10-20k depth (466-629 tok/s for the 1-3k tails); decode 24-26 tok/s.
+
+**Images.** `--mmproj` for Qwen 4 (unsloth's mmproj-F16, `qwen3vl_merger`): the tower (`VisionQwen3VL`) loads before the engine with its activations reserved for
+`--image-max-tokens` (1,024 by default: 283 MiB on the card; the engine has no idle workspace to lend yet, so it does not use `use_workspace`) and weights streamed from
+host memory; an image is decoded, encoded with the scheduler held, its rows copied to the host and kept by the hash of its bytes (6 images). The text layer's placeholder
+is expanded to the image's pads (`nx * ny`, the grid known after encoding); the request's prompt ids at an image's rows are `image_row_id(hash, row)` (negative: they
+tell images apart in prefix reuse), the engine's tokens there the pad (n-gram hash as llama.cpp), `Chunk::images` the spans. An image goes in one chunk whole (a chunk
+that would end inside one ends before it; `--chunk` must hold `--image-max-tokens` and the slots' decode tokens), snapshots are not taken inside one, and rope_delta is
+the engine's. Checked on fiona (short session, no side models): a 3-shape picture (red circle, blue square, green triangle named), a follow-up question in the same
+chat (3 shapes), an invoice's text read, a 1,003-token gradient picture with white text described and its text read in a second turn, the same turn again: 1,002 of 1,003
+prompt tokens, then 1,002 of 1,065, then 1,064 of 1,065 from snapshots/the slot (the first prompt of 435 tokens takes no snapshot, under 512). Not run: the vision branch's
+own cases' logits through the server (the engine's `eklow-engine-run-qwen4-image` covers those), more than one image in a prompt, an image larger than the chunk (refused at start).
+
+**Speculative loop: not started.** qwen4/mtp's engine API is visible (`Config::mtp`, `Engine::mtp_draft(feeds, pick)` with `MtpFeed{slot, n, next, k}` and `MtpDraft`
+candidates, `accept`, provisional cells) but its checks and decisions entry are not final (the driver was not built, first numbers only); the loop waits for it.
