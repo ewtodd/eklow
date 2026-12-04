@@ -1,0 +1,648 @@
+#include "engine/engine_qwen4.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+
+#include "core/json_value.hpp"
+#include "kernels/fast.hpp"
+#include "kernels/inkling_fast.hpp"
+#include "kernels/kcopy.hpp"
+#include "kernels/qwen4_fast.hpp"
+#include "kernels/qwen_fast.hpp"
+#include "kernels/ref.hpp"
+#include "rt/device.hpp"
+
+namespace eklow::engine::qwen4 {
+
+namespace ik = eklow::inkling;
+
+namespace {
+
+[[noreturn]] void missing(const char* what) {
+  throw std::runtime_error(std::string("qwen4 engine: ") + what +
+                           " is not wired: it is a kernel of branch qwen4/kernels (src/kernels/hc.*, qsa.*, ple.*), not yet in this tree");
+}
+
+struct MissingExtras final : Extras {
+  void ple(sycl::queue&, int, const Rows&, float*) override { missing("the n-gram embedding (ple)"); }
+  void hc_mix(sycl::queue&, int, bool, const float*, int64_t, float*, float*) override { missing("the hyper-connections' mix (hc_mix)"); }
+  void hc_combine(sycl::queue&, const float*, const float*, int64_t, float*) override { missing("the hyper-connections' combine (hc_combine)"); }
+  void hc_head(sycl::queue&, const float*, int64_t, float*) override { missing("the output's hyper-connection mix (hc_head)"); }
+  void attention(sycl::queue&, int, const Rows&, const float*, const float*, const float*, const float*, float*) override {
+    missing("the QSA attention");
+  }
+};
+
+// Q0's name for the FFN side of a layer's second use of a name.
+std::string nm(const char* base, int il, bool ffn = false) { return std::string(base) + "-" + std::to_string(il) + (ffn ? "#1" : ""); }
+
+}  // namespace
+
+std::unique_ptr<Extras> missing_extras() { return std::make_unique<MissingExtras>(); }
+
+float* Engine::dev(int64_t n) {
+  auto* p = sycl::malloc_device<float>(size_t(std::max<int64_t>(n, 1)), q_);
+  if (!p) throw std::runtime_error("qwen4 engine: out of device memory");
+  owned_.push_back(p);
+  return p;
+}
+
+cpu::QType Engine::cpu_type(gguf::Type t) {
+  switch (t) {
+    case gguf::Type::Q8_0: return cpu::QType::Q8_0;
+    case gguf::Type::Q5_K: return cpu::QType::Q5_K;
+    case gguf::Type::Q4_K: return cpu::QType::Q4_K;
+    case gguf::Type::Q6_K: return cpu::QType::Q6_K;
+    case gguf::Type::IQ4_XS: return cpu::QType::IQ4_XS;
+    default: throw std::runtime_error(std::string("qwen4 engine: no CPU kernel for experts of type ") + gguf::type_name(t));
+  }
+}
+
+namespace {
+
+// A tensor of any float type (F32, BF16, F16) as fp32 values, on the host.
+std::vector<float> as_f32(const gguf::Tensor& t) {
+  const size_t n = size_t(t.elements());
+  std::vector<float> out(n);
+  if (t.type == gguf::Type::F32) {
+    std::memcpy(out.data(), t.data, n * sizeof(float));
+  } else if (t.type == gguf::Type::BF16) {
+    for (size_t i = 0; i < n; ++i) {
+      const uint32_t b = uint32_t(t.data[2 * i] | t.data[2 * i + 1] << 8) << 16;
+      std::memcpy(&out[i], &b, 4);
+    }
+  } else if (t.type == gguf::Type::Q8_0) {  // dense Q8_0 vectors of few rows (ssm_beta_alpha): exact in fp32
+    const uint64_t rb = model::row_bytes(t.type, int64_t(t.ne[0]));
+    for (uint64_t r = 0; r < t.ne[1]; ++r) model::dequantize_row(t.type, t.data + r * rb, int64_t(t.ne[0]), &out[size_t(r * t.ne[0])]);
+  } else {
+    throw std::runtime_error(t.name + ": expected F32, BF16 or Q8_0");
+  }
+  return out;
+}
+
+}  // namespace
+
+Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, std::unique_ptr<Extras> extras)
+    : q_(q), c_(cfg), cfg_(m.config()), m_(m), extras_(extras ? std::move(extras) : missing_extras()) {
+  if (c_.max_chunk > c_.max_batch) throw std::runtime_error("qwen4 engine: max_chunk above max_batch");
+  if (c_.n_slots < 1 || c_.n_slots > 8) throw std::runtime_error("qwen4 engine: 1 to 8 slots");
+  const int64_t E = cfg_.n_embd, H = cfg_.n_head, HK = cfg_.n_head_kv, D = cfg_.head_dim, NL = cfg_.n_layer, B = c_.max_batch;
+  const int64_t HD = H * D, KD = HK * D, HCD = cfg_.hc_dim(), CD = cfg_.conv_dim(), INNER = cfg_.ssm_inner;
+  if (cfg_.ssm_k_heads != gdn::kKeyHeads || cfg_.ssm_v_heads != gdn::kValueHeads || cfg_.ssm_head_dim != gdn::kHead || cfg_.ssm_conv != gdn::kConvTaps ||
+      CD != gdn::kChannels || INNER != gdn::kInner)
+    throw std::runtime_error("qwen4 engine: the DeltaNet layers' shape is not the gdn kernels'");
+  if (cfg_.n_expert > 256 || cfg_.n_expert % 32) throw std::runtime_error("qwen4 engine: unsupported expert count");
+  length_.assign(size_t(c_.n_slots), 0);
+  auto need = [&](const std::string& name) -> const gguf::Tensor& {
+    const gguf::Tensor* t = m.tensor(name);
+    if (!t) throw std::runtime_error(m.gguf().path() + ": missing tensor " + name);
+    return *t;
+  };
+  auto up_f32 = [&](const std::vector<float>& h) {
+    float* d = dev(int64_t(h.size()));
+    q_.memcpy(d, h.data(), h.size() * sizeof(float)).wait();
+    weight_bytes_ += h.size() * sizeof(float);
+    return static_cast<const float*>(d);
+  };
+  auto vec = [&](const std::string& name) { return up_f32(as_f32(need(name))); };
+
+  // Matrices go through one staging buffer and are repacked for the matrix units (Q8_0 as Q8_0I); stacked matrices read the same input.
+  uint64_t staging_bytes = need("output.weight").nbytes;
+  for (int l = 0; l < NL; ++l) {
+    const std::string b = "blk." + std::to_string(l) + ".";
+    for (const char* n : {"attn_qkv_gate.weight", "ssm_out.weight", "attn_output.weight", "ffn_down_shexp.weight"})
+      if (const gguf::Tensor* t = m.tensor(b + n)) staging_bytes = std::max(staging_bytes, t->nbytes);
+    if (m.tensor(b + "attn_q.weight"))
+      staging_bytes = std::max(staging_bytes, need(b + "attn_q.weight").nbytes + need(b + "attn_k.weight").nbytes + need(b + "attn_v.weight").nbytes);
+    staging_bytes = std::max(staging_bytes, need(b + "ffn_gate_shexp.weight").nbytes + need(b + "ffn_up_shexp.weight").nbytes);
+  }
+  auto* staging = sycl::malloc_device<uint8_t>(staging_bytes, q_);
+  if (!staging) throw std::runtime_error("qwen4 engine: out of device memory for weight staging");
+  auto matrix = [&](const std::vector<const gguf::Tensor*>& parts, bool interleave = false) {
+    uint64_t at = 0;
+    int64_t n = 0;
+    for (const gguf::Tensor* t : parts) {
+      if (t->type != parts[0]->type || t->ne[0] != parts[0]->ne[0])
+        throw std::runtime_error(m.gguf().path() + ": stacked matrices of different types or widths (" + t->name + ")");
+      q_.memcpy(staging + at, t->data, t->nbytes);
+      at += t->nbytes;
+      n += int64_t(t->ne[1]);
+      weight_bytes_ += t->nbytes;
+    }
+    q_.wait();
+    const ref::Weight raw{parts[0]->type, int64_t(parts[0]->ne[0]), n, staging, parts[0]->nbytes / parts[0]->ne[1]};
+    xmx::WeightFormat fmt;
+    if (!xmx::format_of(raw.type, fmt)) throw std::runtime_error(m.gguf().path() + ": " + parts[0]->name + " is not a matrix-unit format");
+    xmx::Weight w = xmx::repack_format(q_, raw, fmt, interleave);
+    q_.wait();
+    owned_.push_back(w.tiles);
+    if (w.scales) owned_.push_back(w.scales);
+    return w;
+  };
+
+  head_w_ = matrix({&need("output.weight")});
+  act_head_ = xmx::alloc_activations(q_, xmx::kFp16Rows, E);
+  embd_ = &need("token_embd.weight");
+  emb_host_ = sycl::malloc_host<float>(size_t(B * E), q_);
+  if (!emb_host_) throw std::runtime_error("qwen4 engine: out of pinned host memory for the embedding rows");
+  owned_.push_back(emb_host_);
+  {
+    std::vector<float> inv(size_t(cfg_.n_rot / 2));
+    for (int i = 0; i < cfg_.n_rot / 2; ++i) inv[size_t(i)] = float(std::pow(double(cfg_.rope_base), -2.0 * i / double(cfg_.n_rot)));
+    inv_freq_ = dev(int64_t(inv.size()));
+    q_.memcpy(inv_freq_, inv.data(), inv.size() * 4).wait();
+    std::copy(cfg_.rope_sections, cfg_.rope_sections + 4, rope_sections_);
+  }
+
+  int n_gdn = 0;
+  for (int l = 0; l < NL; ++l) {
+    const std::string b = "blk." + std::to_string(l) + ".";
+    Layer L;
+    L.recurrent = cfg_.recurrent[size_t(l)];
+    if (L.recurrent) {
+      L.gdn_index = n_gdn++;
+      L.qkvz = matrix({&need(b + "attn_qkv_gate.weight")});
+      L.ba = up_f32(as_f32(need(b + "ssm_beta_alpha.weight")));
+      L.ssm_out = matrix({&need(b + "ssm_out.weight")});
+      const std::vector<float> conv = as_f32(need(b + "ssm_conv1d.weight"));
+      float* raw = dev(int64_t(conv.size()));
+      q_.memcpy(raw, conv.data(), conv.size() * 4).wait();
+      float* cw = gdn::repack_conv_w(q_, raw);
+      owned_.push_back(cw);
+      L.gdn_w.conv_w = cw;
+      L.gdn_w.ssm_a = vec(b + "ssm_a");
+      L.gdn_w.dt_bias = vec(b + "ssm_dt.bias");
+      L.gdn_w.norm_w = vec(b + "ssm_norm.weight");
+      L.gdn_w.eps = cfg_.eps;
+    } else {
+      L.qkv = matrix({&need(b + "attn_q.weight"), &need(b + "attn_k.weight"), &need(b + "attn_v.weight")});
+      L.o = matrix({&need(b + "attn_output.weight")});
+      L.q_norm = vec(b + "attn_q_norm.weight");
+      L.k_norm = vec(b + "attn_k_norm.weight");
+    }
+    L.router = vec(b + "ffn_gate_inp.weight");
+    L.shexp_gu = matrix({&need(b + "ffn_gate_shexp.weight"), &need(b + "ffn_up_shexp.weight")}, true);
+    L.shexp_dn = matrix({&need(b + "ffn_down_shexp.weight")});
+    L.shexp_gate = vec(b + "ffn_gate_inp_shexp.weight");
+    layers_.push_back(std::move(L));
+  }
+  sycl::free(staging, q_);
+  gcache_ = gdn::alloc_cache(q_, n_gdn, c_.n_slots, c_.max_pending);
+  gscratch_ = gdn::alloc_scratch(q_, B + int64_t(c_.n_slots) * c_.max_pending);
+  gbook_.assign(size_t(c_.n_slots), gdn::SlotBook{});
+  for (int s = 0; s < c_.n_slots; ++s) gdn::reset_slot(q_, gcache_, s);
+  q_.wait();
+
+  // Workspace.
+  x_ = dev(B * HCD);
+  cur_ = dev(B * E);
+  inj_ = dev(B * cfg_.hc);
+  o_ = dev(B * E);
+  f_ = dev(B * E);
+  fm_ = dev(B * E);
+  sh_ = dev(B * E);
+  sg_ = dev(B);
+  e0_ = dev(B * E);
+  qkvz_ = dev(B * (CD + INNER));
+  ba_ = dev(B * 2 * cfg_.ssm_v_heads);
+  zbuf_ = dev(B * INNER);
+  qkv_ = dev(B * (2 * HD + 2 * KD));
+  Q_ = dev(B * HD);
+  G_ = dev(B * HD);
+  K_ = dev(B * KD);
+  V_ = dev(B * KD);
+  att_ = dev(B * HD);
+  lg_ = dev(B * cfg_.n_expert);
+  wts_ = dev(B * cfg_.n_expert_used);
+  rows_ = dev(c_.max_logits * (HCD + E));
+  logits_ = dev(c_.max_logits * cfg_.n_vocab);
+  sh_gu_ = dev(xmx::kFp16Rows * 2 * cfg_.n_ff_shexp);
+  for (auto [p, n] : {std::pair{&ids_, B * cfg_.n_expert_used}, {&tok_, B}, {&slot_, B}, {&pos_, B}, {&pos3_, 3 * B}, {&lrows_, c_.max_logits}}) {
+    *p = sycl::malloc_device<int32_t>(size_t(n), q_);
+    if (!*p) throw std::runtime_error("qwen4 engine: out of device memory");
+    owned_.push_back(*p);
+  }
+  up_host_ = sycl::malloc_host<int32_t>(size_t(5 * B + c_.max_logits), q_);
+  if (!up_host_) throw std::runtime_error("qwen4 engine: out of pinned host memory");
+  owned_.push_back(up_host_);
+  act_ = xmx::alloc_activations(q_, B, std::max<int64_t>({E, HD, INNER}));
+  act_ssm_ = xmx::alloc_activations(q_, B, INNER);
+  act_sh_ = xmx::alloc_activations(q_, B, cfg_.n_ff_shexp);
+  moe_scratch_ = moe::reserve(q_, B, cfg_.n_expert_used, E, cfg_.n_ff_exp);
+  place_experts(m);
+  if (n_cold_ > 0) {
+    const int64_t NU = cfg_.n_expert_used;
+    hx_ = sycl::malloc_host<float>(size_t(B * E), q_);
+    hrows_ = sycl::malloc_host<float>(size_t(B * E), q_);
+    hids_ = sycl::malloc_host<int32_t>(size_t(B * NU), q_);
+    hw_ = sycl::malloc_host<float>(size_t(B * NU), q_);
+    if (!hx_ || !hrows_ || !hids_ || !hw_) throw std::runtime_error("qwen4 engine: out of pinned host memory");
+    for (void* p : {static_cast<void*>(hx_), static_cast<void*>(hrows_), static_cast<void*>(hids_), static_cast<void*>(hw_)}) owned_.push_back(p);
+    pool_ = std::make_unique<cpu::Pool>(c_.cpu_threads, 3000);
+  }
+}
+
+Engine::~Engine() {
+  q_.wait();
+  for (auto& L : layers_)
+    if (L.experts.base) moe::free_layer(q_, L.experts);
+  moe::free_scratch(q_, moe_scratch_);
+  gdn::free_cache(q_, gcache_);
+  gdn::free_scratch(q_, gscratch_);
+  for (void* p : owned_) sycl::free(p, q_);
+}
+
+void Engine::place_experts(const model::Qwen4Model& m) {
+  const int64_t E = cfg_.n_embd, NE = cfg_.n_expert, F = cfg_.n_ff_exp, NL = cfg_.n_layer;
+  struct Src {
+    const gguf::Tensor *g, *u, *d;
+    uint64_t gs, us, ds;
+  };
+  std::vector<Src> src;
+  for (int l = 0; l < NL; ++l) {
+    const std::string b = "blk." + std::to_string(l) + ".";
+    const gguf::Tensor *g = m.tensor(b + "ffn_gate_exps.weight"), *u = m.tensor(b + "ffn_up_exps.weight"), *d = m.tensor(b + "ffn_down_exps.weight");
+    if (!g || !u || !d) throw std::runtime_error(m.gguf().path() + ": missing experts of layer " + std::to_string(l));
+    src.push_back({g, u, d, g->nbytes / uint64_t(NE), u->nbytes / uint64_t(NE), d->nbytes / uint64_t(NE)});
+  }
+  // Which experts go on the card: by the profile's counts (the busiest first across every layer) as long as the card's free memory
+  // less the margin and the reserve holds them; without a profile the counts are all zero and the ties go by expert id, then layer,
+  // so that every layer gets the same experts (Config::experts_per_layer caps them at that many).
+  std::vector<std::vector<int64_t>> count(size_t(NL), std::vector<int64_t>(size_t(NE), 0));
+  if (!c_.expert_profile.empty()) {
+    std::ifstream in(c_.expert_profile);
+    if (!in) throw std::runtime_error("qwen4 engine: cannot read " + c_.expert_profile);
+    const json::Value doc = json::parse(std::string((std::istreambuf_iterator<char>(in)), {}));
+    const json::Value* dec = doc.find("decode");
+    if (!dec || !dec->is_array() || int64_t(dec->items().size()) != NL)
+      throw std::runtime_error(c_.expert_profile + ": \"decode\" must hold one row per layer");
+    int l = 0;
+    for (const auto& row : dec->items()) {
+      if (!row.is_array() || int64_t(row.items().size()) != NE) throw std::runtime_error(c_.expert_profile + ": a row is not one count per expert");
+      int64_t e = 0;
+      for (const auto& v : row.items()) count[size_t(l)][size_t(e++)] = std::atoll(v.int_digits().c_str());
+      ++l;
+    }
+  }
+  struct Cand {
+    int64_t count;
+    int layer, expert;
+  };
+  std::vector<Cand> cand;
+  for (int l = 0; l < NL; ++l)
+    for (int64_t e = 0; e < NE; ++e) cand.push_back({count[size_t(l)][size_t(e)], l, int(e)});
+  std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
+    if (a.count != b.count) return a.count > b.count;
+    return a.expert != b.expert ? a.expert < b.expert : a.layer < b.layer;
+  });
+  const std::optional<uint64_t> fm = rt::free_memory(q_.get_device());
+  if (!fm) throw std::runtime_error("qwen4 engine: the driver does not say how much memory is free");
+  free_at_placement_ = *fm;
+  uint64_t free_mem = *fm;
+  if (const char* f = std::getenv("EKLOW_PLACEMENT_FREE_MB")) free_mem = std::min<uint64_t>(free_mem, uint64_t(std::atoll(f)) << 20);
+  const uint64_t keep = c_.card_margin_bytes + c_.card_reserve_bytes;
+  auto per = [&](int l) { return moe::expert_card_bytes(src[size_t(l)].g->type, src[size_t(l)].d->type, E, F) + 4096; };
+  std::vector<std::vector<bool>> hot(size_t(NL), std::vector<bool>(size_t(NE), false));
+  {
+    uint64_t budget = free_mem > keep ? free_mem - keep : 0;
+    std::vector<int64_t> placed(size_t(NL), 0);
+    for (const Cand& c : cand) {
+      if (c_.experts_per_layer >= 0 && c_.expert_profile.empty() && placed[size_t(c.layer)] >= c_.experts_per_layer) continue;
+      if (c_.experts_per_layer >= 0 && !c_.expert_profile.empty() && placed[size_t(c.layer)] >= c_.experts_per_layer) continue;
+      // each layer's tables and the staging of its upload take a little more than its experts
+      if (per(c.layer) > budget) continue;
+      budget -= per(c.layer);
+      hot[size_t(c.layer)][size_t(c.expert)] = true;
+      ++placed[size_t(c.layer)];
+    }
+  }
+  for (int l = 0; l < NL; ++l) {
+    Layer& L = layers_[size_t(l)];
+    const Src& sr = src[size_t(l)];
+    const int64_t nh = std::count(hot[size_t(l)].begin(), hot[size_t(l)].end(), true);
+    n_hot_ += nh;
+    if (nh > 0) {
+      L.experts = moe::upload_split(q_, ref::Weight{sr.g->type, E, F, sr.g->data, sr.gs / uint64_t(F)}, sr.gs,
+                                    ref::Weight{sr.u->type, E, F, sr.u->data, sr.us / uint64_t(F)}, sr.us,
+                                    ref::Weight{sr.d->type, F, E, sr.d->data, sr.ds / uint64_t(E)}, sr.ds, NE, &hot[size_t(l)]);
+      q_.wait();
+      weight_bytes_ += L.experts.bytes;
+    } else {
+      // every expert cold: a layer on the card with no experts would still allocate tables; the card side is skipped (ffn is not called)
+    }
+    L.cold_slot.assign(size_t(NE), -1);
+    for (int64_t e = 0; e < NE; ++e) {
+      if (hot[size_t(l)][size_t(e)]) continue;
+      ++n_cold_;
+      cpu::ExpertRef r;
+      r.gu_type = cpu_type(sr.g->type);
+      r.dn_type = cpu_type(sr.d->type);
+      if (sr.u->type != sr.g->type) throw std::runtime_error("qwen4 engine: gate and up experts of different types");
+      r.gu = sr.g->data + uint64_t(e) * sr.gs;
+      r.up = sr.u->data + uint64_t(e) * sr.us;
+      r.dn = sr.d->data + uint64_t(e) * sr.ds;
+      r.gu_scale = r.dn_scale = 1.0f;
+      L.cold_slot[size_t(e)] = int32_t(L.cold_ref.size());
+      L.cold_ref.push_back(r);
+      // touch the cold experts' pages now, so that a request does not wait on the page cache
+      volatile uint8_t sink = 0;
+      for (uint64_t o = 0; o < sr.gs; o += 4096) sink ^= r.gu[o];
+      for (uint64_t o = 0; o < sr.us; o += 4096) sink ^= r.up[o];
+      for (uint64_t o = 0; o < sr.ds; o += 4096) sink ^= r.dn[o];
+      host_expert_bytes_ += sr.gs + sr.us + sr.ds;
+    }
+  }
+  if (std::getenv("EKLOW_PLACEMENT_LOG")) {
+    for (int l = 0; l < NL; ++l)
+      std::fprintf(stderr, "placement layer %d: %lld hot, %lld cold\n", l, (long long)std::count(hot[size_t(l)].begin(), hot[size_t(l)].end(), true),
+                   (long long)layers_[size_t(l)].cold_ref.size());
+    if (const std::optional<uint64_t> f2 = rt::free_memory(q_.get_device()))
+      std::fprintf(stderr, "placement: free %.0f MB at placement, %.0f MB now\n", double(free_at_placement_) / 1e6, double(*f2) / 1e6);
+  }
+}
+
+void Engine::release(int slot) {
+  length_[size_t(slot)] = 0;
+  gbook_[size_t(slot)] = gdn::SlotBook{};
+  gdn::reset_slot(q_, gcache_, slot);
+  extras_->release(slot);
+}
+
+void Engine::cold(const Layer& L, int64_t T, sycl::event packed) {
+  const int64_t E = cfg_.n_embd, NU = cfg_.n_expert_used, F = cfg_.n_ff_exp;
+  packed.wait();
+  // the step's cold pairs by expert, so that each cold expert's weights are read once for all its tokens
+  std::vector<std::vector<std::pair<int32_t, int32_t>>> by(L.cold_ref.size());
+  bool any = false;
+  for (int64_t t = 0; t < T; ++t)
+    for (int64_t s = 0; s < NU; ++s) {
+      const int32_t c = L.cold_slot[size_t(hids_[t * NU + s])];
+      if (c < 0) continue;
+      by[size_t(c)].push_back({int32_t(t), int32_t(s)});
+      any = true;
+    }
+  if (!any) return;
+  std::memset(hrows_, 0, size_t(T * E) * sizeof(float));
+  if (T == 1) {
+    // one token: its cold experts share the input, one pass over all of them
+    std::vector<cpu::ExpertRef> refs;
+    std::vector<float> wts;
+    for (size_t c = 0; c < by.size(); ++c)
+      for (const auto& pr : by[c]) refs.push_back(L.cold_ref[c]), wts.push_back(hw_[pr.second]);
+    const size_t n = refs.size();
+    if (cold_y_.size() < n * size_t(E)) cold_y_.resize(n * size_t(E));
+    std::vector<float*> ys(n);
+    for (size_t i = 0; i < n; ++i) ys[i] = cold_y_.data() + i * size_t(E);
+    const float* x0 = hx_;
+    cpu::experts_ffn(refs.data(), int(n), E, F, &x0, 1, ys.data(), 0.0f, 0.0f, *pool_);
+    for (size_t i = 0; i < n; ++i)
+      for (int64_t e = 0; e < E; ++e) hrows_[e] += wts[i] * ys[i][e];
+  } else {
+    // several tokens: every cold expert of the step on its own tokens, in one pass
+    std::vector<cpu::ExpertRef> refs;
+    std::vector<int> off{0};
+    std::vector<const float*> xs;
+    std::vector<std::pair<int32_t, int32_t>> who;  // each pair's (token, slot)
+    for (size_t c = 0; c < by.size(); ++c) {
+      if (by[c].empty()) continue;
+      refs.push_back(L.cold_ref[c]);
+      for (const auto& pr : by[c]) xs.push_back(hx_ + int64_t(pr.first) * E), who.push_back(pr);
+      off.push_back(int(xs.size()));
+    }
+    const size_t n = xs.size();
+    if (cold_y_.size() < n * size_t(E)) cold_y_.resize(n * size_t(E));
+    std::vector<float*> ys(n);
+    for (size_t i = 0; i < n; ++i) ys[i] = cold_y_.data() + i * size_t(E);
+    cpu::experts_ffn_pairs(refs.data(), int(refs.size()), off.data(), E, F, xs.data(), ys.data(), 0.0f, 0.0f, *pool_);
+    for (size_t i = 0; i < n; ++i) {
+      const float w = hw_[int64_t(who[i].first) * NU + who[i].second];
+      float* row = hrows_ + int64_t(who[i].first) * E;
+      const float* y = ys[i];
+      for (int64_t e = 0; e < E; ++e) row[e] += w * y[e];
+    }
+  }
+  // the card adds the rows straight from pinned host memory
+  ref::add(q_, fm_, hrows_, T * E, fm_);
+}
+
+std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::DumpSink* dump, const Teacher* teacher) {
+  static const bool step_timing = std::getenv("EKLOW_STEP_TIMING") != nullptr;
+  const auto t_step0 = std::chrono::steady_clock::now();
+  const int64_t E = cfg_.n_embd, H = cfg_.n_head, HK = cfg_.n_head_kv, D = cfg_.head_dim, NU = cfg_.n_expert_used, V = cfg_.n_vocab;
+  const int64_t HD = H * D, KD = HK * D, HC = cfg_.hc, NL = cfg_.n_layer, CD = cfg_.conv_dim(), INNER = cfg_.ssm_inner;
+
+  Rows rows;
+  std::vector<int32_t> pos32, logit_rows;
+  std::vector<gdn::SlotStep> gslots;
+  std::vector<int64_t> in_step(size_t(c_.n_slots), 0);
+  for (const auto& c : chunks) {
+    if (c.slot < 0 || c.slot >= c_.n_slots) throw std::runtime_error("qwen4 engine: bad slot");
+    if (c.start_pos != length_[size_t(c.slot)] + in_step[size_t(c.slot)]) throw std::runtime_error("qwen4 engine: chunk does not continue its slot");
+    const int64_t n = int64_t(c.tokens.size());
+    if (n > c_.max_chunk) throw std::runtime_error("qwen4 engine: chunk longer than max_chunk");
+    if (n == 0) continue;
+    if (in_step[size_t(c.slot)] > 0) throw std::runtime_error("qwen4 engine: a slot twice in a step");
+    rows.chunks.push_back({c.slot, rows.n, n, c.start_pos});
+    gslots.push_back(gbook_[size_t(c.slot)].next(c.slot, int32_t(rows.n), int32_t(n), -1, -1, c_.max_pending));
+    for (int64_t i = 0; i < n; ++i) {
+      rows.token.push_back(c.tokens[size_t(i)]);
+      rows.slot.push_back(c.slot);
+      rows.pos.push_back(c.start_pos + i);
+      pos32.push_back(int32_t(c.start_pos + i));
+    }
+    for (int64_t r = std::max<int64_t>(0, n - c.logits_rows); r < n; ++r) logit_rows.push_back(int32_t(rows.n + r));
+    rows.n += n;
+    in_step[size_t(c.slot)] += n;
+  }
+  const int64_t T = rows.n, R = int64_t(logit_rows.size());
+  if (T == 0) return {};
+  if (T > c_.max_batch) throw std::runtime_error("qwen4 engine: step larger than max_batch");
+  if (R > c_.max_logits) throw std::runtime_error("qwen4 engine: too many logits rows");
+  if ((dump || teacher) && chunks.size() > 1) throw std::runtime_error("qwen4 engine: dumps and teachers take steps of one chunk");
+
+  // the step's arrays go up through pinned memory and a copying kernel
+  {
+    std::vector<kcopy::Seg> segs;
+    size_t used = 0;
+    auto put = [&](void* dst, const int32_t* src, size_t words) {
+      if (words == 0) return;
+      std::memcpy(up_host_ + used, src, words * 4);
+      segs.push_back({dst, up_host_ + used, uint32_t(words)});
+      used += words;
+    };
+    std::vector<int32_t> p3(size_t(3 * T));
+    for (int64_t i = 0; i < 3; ++i) std::copy(pos32.begin(), pos32.end(), p3.begin() + i * T);
+    put(tok_, rows.token.data(), size_t(T));
+    put(slot_, rows.slot.data(), size_t(T));
+    put(pos_, pos32.data(), size_t(T));
+    put(pos3_, p3.data(), size_t(3 * T));
+    put(lrows_, logit_rows.data(), size_t(R));
+    for (size_t i = 0; i < segs.size(); i += kcopy::kMaxSegs) kcopy::copy_segs(q_, segs.data() + i, int(std::min<size_t>(segs.size() - i, kcopy::kMaxSegs)));
+  }
+  rows.slot_dev = slot_;
+  rows.pos_dev = pos_;
+  gdn::Plan plan = gdn::make_plan(q_, gslots);
+
+  auto emit = [&](const std::string& name, const float* p, std::vector<int64_t> ne) {
+    if (!dump || !dump->wants(name)) return;
+    int64_t n = 1;
+    for (auto e : ne) n *= e;
+    std::vector<float> host(static_cast<size_t>(n));
+    q_.memcpy(host.data(), p, size_t(n) * sizeof(float)).wait();
+    dump->put(name, host, ne);
+  };
+  // the teacher's tensor for `name`, into dst (n floats), if it has one
+  auto forced = [&](const std::string& name, float* dst, int64_t n) {
+    if (!teacher) return false;
+    std::vector<float> v;
+    if (!(*teacher)(name, v)) return false;
+    if (int64_t(v.size()) != n) throw std::runtime_error("qwen4 engine: the teacher's " + name + " has " + std::to_string(v.size()) + " values, not " + std::to_string(n));
+    q_.memcpy(dst, v.data(), v.size() * sizeof(float)).wait();
+    return true;
+  };
+  auto has_teacher = [&](const std::string& name) {
+    if (!teacher) return false;
+    std::vector<float> v;
+    return (*teacher)(name, v);
+  };
+  auto mm = [&](const xmx::Weight& w, const float* x, int64_t k, float* out) {
+    act_.k = k;
+    xmx::quantize(q_, x, T, act_);
+    xmx::matmul(q_, act_, w, out);
+  };
+
+  // The embeddings: the rows' values (ggml's dequantization of the table's rows, on the host), then the hc streams.
+  {
+    const uint64_t rb = embd_->nbytes / embd_->ne[1];
+    for (int64_t t = 0; t < T; ++t) {
+      if (rows.token[size_t(t)] < 0 || rows.token[size_t(t)] >= V) throw std::runtime_error("qwen4 engine: token id out of range");
+      model::dequantize_row(embd_->type, embd_->data + uint64_t(rows.token[size_t(t)]) * rb, E, emb_host_ + t * E);
+    }
+    kcopy::copy(q_, e0_, emb_host_, size_t(T * E) * sizeof(float));
+    eklow::qwen4::replicate_streams(q_, e0_, T, E, HC, x_);
+    emit("model.input_embed", e0_, {E, T});
+    emit("hc_init", x_, {E, HC, T});
+  }
+
+  const auto t_work0 = std::chrono::steady_clock::now();
+  for (int il = 0; il < NL; ++il) {
+    const Layer& L = layers_[size_t(il)];
+    // ---- the token mixer
+    const bool forced_mix = has_teacher(nm("hc_mixed", il));
+    if (cfg_.is_ple[size_t(il)] && !forced_mix) extras_->ple(q_, il, rows, x_);
+    if (!forced(nm("hc_mixed", il), cur_, T * E)) extras_->hc_mix(q_, il, false, x_, T, cur_, inj_);
+    forced(nm("hc_inject", il), inj_, T * HC);
+    emit(nm("hc_mixed", il), cur_, {E, T});
+    emit(nm("hc_inject", il), inj_, {HC, T});
+    if (L.recurrent) {
+      mm(L.qkvz, cur_, E, qkvz_);
+      fast::matmul_f32(q_, L.ba, 2 * cfg_.ssm_v_heads, E, cur_, T, ba_);
+      if (dump) {
+        eklow::qwen4::copy_cols(q_, qkvz_ + CD, CD + INNER, T, INNER, zbuf_);
+        emit(nm("z", il), zbuf_, {INNER, T});
+        eklow::qwen4::copy_cols(q_, ba_ + cfg_.ssm_v_heads, 2 * cfg_.ssm_v_heads, T, cfg_.ssm_v_heads, zbuf_);
+        emit(nm("alpha", il), zbuf_, {cfg_.ssm_v_heads, T});
+        eklow::qwen4::copy_cols(q_, ba_, 2 * cfg_.ssm_v_heads, T, cfg_.ssm_v_heads, zbuf_);
+        emit(nm("beta", il), zbuf_, {1, cfg_.ssm_v_heads, T});
+      }
+      gdn::Inputs in;
+      in.x = qkvz_;
+      in.z = qkvz_ + CD;
+      in.a = ba_ + cfg_.ssm_v_heads;
+      in.b = ba_;
+      in.ldx = in.ldz = CD + INNER;
+      in.lda = in.ldb = 2 * cfg_.ssm_v_heads;
+      gdn::step(q_, L.gdn_w, gcache_, L.gdn_index, plan, in, gscratch_, act_ssm_, dump ? gdn::Path::Split : gdn::Path::Auto);
+      if (dump) emit(nm("attn_output", il), gscratch_.o, {cfg_.ssm_head_dim, cfg_.ssm_v_heads, T});
+      xmx::matmul(q_, act_ssm_, L.ssm_out, o_);
+      emit(nm("linear_attn_out", il), o_, {E, T});
+    } else {
+      mm(L.qkv, cur_, E, qkv_);
+      qwenk::attn_heads(q_, qkv_, T, H, HK, D, cfg_.n_rot, L.q_norm, L.k_norm, cfg_.eps, pos3_, rope_sections_, inv_freq_, Q_, K_, V_, G_);
+      emit(nm("Qcur", il), Q_, {D, H, T});
+      emit(nm("Kcur", il, true), K_, {D, HK, T});  // Q0 numbers the rotated K "Kcur-L#1" (the projection is "Kcur-L")
+      emit(nm("Vcur", il), V_, {D, HK, T});
+      if (!forced(nm("attn_output", il), o_, T * E)) {
+        extras_->attention(q_, il, rows, cur_, Q_, K_, V_, att_);
+        emit(nm("attn_pregate", il), att_, {HD, T});
+        ik::gate(q_, att_, G_, HD, T, HD);
+        mm(L.o, att_, HD, o_);
+      }
+      emit(nm("attn_output", il), o_, {E, T});
+    }
+    if (!forced(nm("hc_combine", il), x_, T * HC * E)) extras_->hc_combine(q_, o_, inj_, T, x_);
+    emit(nm("hc_combine", il), x_, {E, HC, T});
+
+    // ---- the FFN
+    if (!forced(nm("hc_mixed", il, true), cur_, T * E)) extras_->hc_mix(q_, il, true, x_, T, cur_, inj_);
+    forced(nm("hc_inject", il, true), inj_, T * HC);
+    emit(nm("hc_mixed", il, true), cur_, {E, T});
+    emit(nm("hc_inject", il, true), inj_, {HC, T});
+    // router
+    fast::matmul_f32(q_, L.router, cfg_.n_expert, E, cur_, T, lg_);
+    eklow::qwen4::route(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_);
+    emit(nm("ffn_moe_logits", il), lg_, {cfg_.n_expert, T});
+    emit(nm("ffn_moe_weights_norm", il), wts_, {NU, T});
+    if (dump && dump->wants(nm("ffn_moe_topk", il))) {
+      std::vector<int32_t> h(size_t(T * NU));
+      q_.memcpy(h.data(), ids_, h.size() * 4).wait();
+      dump->put(nm("ffn_moe_topk", il), std::vector<float>(h.begin(), h.end()), {NU, T});
+    }
+    // experts: the cold ones on the host while the card runs the hot ones
+    const bool cold_cpu = !L.cold_ref.empty();
+    sycl::event packed;
+    if (cold_cpu) packed = ik::pack_host(q_, ids_, wts_, cur_, T, NU, E, hids_, hw_, hx_);
+    if (L.experts.base) moe::ffn(q_, L.experts, cur_, T, ids_, wts_, NU, 0.0f, 0.0f, *moe_scratch_, fm_);
+    else q_.memset(fm_, 0, size_t(T * E) * sizeof(float));
+    if (cold_cpu) cold(L, T, packed);
+    emit(nm("ffn_moe_out", il), fm_, {E, T});
+    // the shared expert under its one-row gate
+    act_.k = E;
+    xmx::quantize(q_, cur_, T, act_);
+    xmx::matmul_geglu(q_, act_, L.shexp_gu, act_sh_, sh_gu_, xmx::Glu::Silu);
+    xmx::matmul(q_, act_sh_, L.shexp_dn, sh_);
+    ik::matmul_f32(q_, L.shexp_gate, 1, E, cur_, E, T, sg_, 1);
+    eklow::qwen4::add_gated(q_, fm_, sh_, sg_, T, E, f_, dump ? zbuf_ : nullptr);
+    if (dump) emit(nm("ffn_shexp_gated", il), zbuf_, {E, T});
+    emit(nm("ffn_out", il), f_, {E, T});
+    if (!forced(nm("l_last", il), x_, T * HC * E)) extras_->hc_combine(q_, f_, inj_, T, x_);
+    emit(nm("l_last", il), x_, {E, HC, T});
+  }
+  q_.wait();
+  gdn::free_plan(q_, plan);
+  (void)t_work0;
+  for (const auto& c : chunks) length_[size_t(c.slot)] += int64_t(c.tokens.size());
+  if (R == 0) {
+    q_.wait();
+    return {};
+  }
+
+  // The output: the logit rows' streams, the head mix, the head.
+  ik::gather_rows(q_, x_, lrows_, R, HC * E, rows_);
+  float* mixed = rows_ + R * HC * E;
+  extras_->hc_head(q_, rows_, R, mixed);
+  emit("result_norm", mixed, {E, R});
+  for (int64_t r0 = 0; r0 < R; r0 += xmx::kFp16Rows) {
+    const int64_t rc = std::min<int64_t>(xmx::kFp16Rows, R - r0);
+    act_head_.k = E;
+    xmx::quantize(q_, mixed + r0 * E, rc, act_head_);
+    xmx::matmul(q_, act_head_, head_w_, logits_ + r0 * V);
+  }
+  std::vector<float> out(size_t(R * V));
+  q_.memcpy(out.data(), logits_, out.size() * sizeof(float)).wait();
+  if (dump && dump->wants("result_output")) dump->put("result_output", out, {V, R});
+  if (step_timing)
+    std::fprintf(stderr, "step: %lld tokens in %.2f ms\n", (long long)T, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count());
+  return out;
+}
+
+}  // namespace eklow::engine::qwen4

@@ -63,6 +63,8 @@ Layer upload(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_up_st
 Layer upload_split(sycl::queue& q, const ref::Weight& gate_raw, uint64_t gate_stride, const ref::Weight& up_raw, uint64_t up_stride,
                    const ref::Weight& down_raw, uint64_t down_stride, int64_t n_expert, const std::vector<bool>* hot = nullptr);
 // Frees L.base (not for a rebased layer: its bytes are the engine's).
+// The bytes an expert takes on the card in these layouts (both matrices; the layer's tables and rounding come on top).
+uint64_t expert_card_bytes(gguf::Type gate_up, gguf::Type down, int64_t n_embd, int64_t n_ff);
 void free_layer(sycl::queue& q, Layer& L);
 // Points L at a copy of its bytes at new_base (the engine has copied base..base + bytes there): the tables' addresses and the
 // scale pointers follow. Host-side only; L.base is not freed.

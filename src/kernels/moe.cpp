@@ -1180,6 +1180,11 @@ Layer upload_split(sycl::queue& q, const ref::Weight& gate_raw, uint64_t gate_st
   return upload_impl(q, gate_raw, gate_stride, &up_raw, up_stride, nullptr, down_raw, down_stride, nullptr, n_expert, hot);
 }
 
+uint64_t expert_card_bytes(gguf::Type gate_up, gguf::Type down, int64_t n_embd, int64_t n_ff) {
+  auto bytes = [](Format f, int64_t k, int64_t n) { return uint64_t(n / 8) * uint64_t(k / kStepK) * uint64_t(record_bytes(f)); };
+  return bytes(format_for(gate_up, true), n_embd, 2 * n_ff) + bytes(format_for(down, false), n_ff, n_embd);
+}
+
 void free_layer(sycl::queue& q, Layer& L) {
   q.wait();
   if (L.base) sycl::free(L.base, q);
