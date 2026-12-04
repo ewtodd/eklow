@@ -6,7 +6,7 @@
 }:
 
 # Each instance is a chat model served by eklow-server, as its own unit eklow-<name>.service, with the card's other models
-# (EmbeddingGemma 2, the end-of-turn checker, the reranker) beside it. The server runs Inkling 2 Mini (inkling2_loop, its
+# (EmbeddingGemma 2, the end-of-turn checker, the reranker) beside it. The server runs Qwen 4 35B-A3B (qwen4exp, its
 # experts split between the card and the CPU) and Gemma 4 E4B (gemma4: NVIDIA's Nemotron-3.5-Bolt-E4B), and refuses anything
 # else; the Qwen3.6-35B-A3B server and its options left on 2026-11-11 (eklow DECISIONS). The instances share the card and the side models' ports, so at most one runs: each conflicts with the others,
 # and starting one stops the one running (systemctl start, or a mode switch such as the house's llm-mode).
@@ -22,10 +22,9 @@ let
       options = {
         model = lib.mkOption {
           type = lib.types.path;
-          example = lib.literalExpression "inputs.eklow.packages.x86_64-linux.inkling-2-mini";
+          example = lib.literalExpression "inputs.eklow.packages.x86_64-linux.qwen4-35b-a3b";
           description = ''
-            The chat model's GGUF: Inkling 2 Mini as Unsloth publishes it (UD-Q4_K_M, the flake's `inkling-2-mini`; set
-            `expertProfile`), Qwen 4 35B-A3B (the flake's `qwen4-35b-a3b`: both shards in one directory, this is the first; set `expertProfile`), or Gemma 4 E4B as NVIDIA publishes Nemotron-3.5-Bolt-E4B (Q4_K_M, the flake's `bolt-e4b`).
+            The chat model's GGUF: Qwen 4 35B-A3B as Unsloth publishes it (UD-Q4_K_M; the flake's `qwen4-35b-a3b`: both shards in one directory, this is the first; set `expertProfile`), or Gemma 4 E4B as NVIDIA publishes Nemotron-3.5-Bolt-E4B (Q4_K_M, the flake's `bolt-e4b`).
           '';
         };
 
@@ -69,11 +68,12 @@ let
         mmproj = lib.mkOption {
           type = lib.types.nullOr lib.types.path;
           default = null;
-          example = lib.literalExpression "inputs.eklow.packages.x86_64-linux.inkling-2-mini-mmproj";
+          example = lib.literalExpression "inputs.eklow.packages.x86_64-linux.qwen4-35b-a3b-mmproj";
           description = ''
-            The chat model's vision projector (llama.cpp's mmproj GGUF: Inkling 2 Mini's, the flake's
-            `inkling-2-mini-mmproj`, whose weights stay in host memory; or Google's Gemma 4 E4B tower, which Bolt
-            carries unchanged, `bolt-e4b-mmproj`), for image_url parts in /v1/chat/completions; null refuses them.
+            The chat model's vision projector (llama.cpp's mmproj GGUF: Qwen 4 35B-A3B's F16 tower, the flake's
+            `qwen4-35b-a3b-mmproj`; or Google's
+            Gemma 4 E4B tower, which Bolt carries unchanged, `bolt-e4b-mmproj`), for image_url parts in /v1/chat/completions;
+            null refuses them.
           '';
         };
 
@@ -81,9 +81,8 @@ let
           type = lib.types.nullOr (lib.types.ints.between 1 4096);
           default = null;
           description = ''
-            Inkling 2's image budget with `mmproj` (`--image-max-tokens`, llama.cpp's image_max_tokens): a larger picture
-            is resized down to it. null: the server's default, 1,024 tokens (~1,280 x 1,280 pixels), about the most whose
-            encoder activations fit the engine's step buffers at 8,192-token steps.
+            The image budget with `mmproj` (`--image-max-tokens`, llama.cpp's image_max_tokens): a larger picture
+            is resized down to it. null: the server's default, 1,024 tokens (~1,280 x 1,280 pixels).
           '';
         };
 
@@ -92,9 +91,7 @@ let
           default = null;
           example = lib.literalExpression "inputs.eklow.packages.x86_64-linux.bolt-e4b-dflash";
           description = ''
-            A DFlash draft GGUF for speculative decoding, accepted losslessly; null decodes plain. Inkling 2 Mini's is Inco's
-            DFlash 2 draft in Q8_0 (the flake's `inkling-2-mini-dflash2`: 714 MiB of the card, which the server reserves before
-            it places the experts; ~1.4-1.8x decode, eklow DECISIONS 2026-11-26). Bolt's is NVIDIA's
+            A DFlash draft GGUF for speculative decoding, accepted losslessly; null decodes plain. Bolt's is NVIDIA's
             Nemotron-3.5-Bolt-E4B-DFlash in Q8_0 (the flake's `bolt-e4b-dflash`, 547 MiB of the card).
           '';
         };
@@ -102,7 +99,18 @@ let
         draftBlock = lib.mkOption {
           type = lib.types.nullOr (lib.types.ints.between 2 16);
           default = null;
-          description = "Tokens of a verify block (the last sampled one and the drafted ones); null: the server's default, for Inkling's draft each request's own (2 to 8, from its acceptance so far), for Bolt's the trained 8.";
+          description = "Tokens of a verify block (the last sampled one and the drafted ones); null: the server's default, for Bolt's draft the trained 8.";
+        };
+
+        mtp = lib.mkOption {
+          type = lib.types.nullOr (lib.types.ints.between 1 7);
+          default = null;
+          example = 1;
+          description = ''
+            Qwen 4 35B-A3B's own MTP head (`blk.40` of its GGUF, no extra file) as a lossless draft (`--mtp --mtp-k K`): K drafted
+            tokens a verify; null decodes plain. At K = 1 a house reply takes ~1.9 tokens a verify, decode ~1.4-1.5x (eklow
+            DECISIONS 2026-12-04, "Qwen 4 Q6"); a request sends "speculative": false to decode plain.
+          '';
         };
 
         preserveThinking = lib.mkOption {
@@ -119,11 +127,11 @@ let
         expertProfile = lib.mkOption {
           type = lib.types.nullOr lib.types.path;
           default = null;
-          example = lib.literalExpression ''"''${inputs.eklow.packages.x86_64-linux.default}/share/eklow/inkling-2-mini-experts.json"'';
+          example = lib.literalExpression ''"''${inputs.eklow.packages.x86_64-linux.default}/share/eklow/qwen4-35b-a3b-experts.json"'';
           description = ''
-            A routing profile (`--expert-profile`, the package's share/eklow/inkling-2-mini-experts.json or qwen4-35b-a3b-experts.json): its
+            A routing profile (`--expert-profile`, the package's share/eklow/qwen4-35b-a3b-experts.json): its
             experts do not all fit the card, and the busiest go on it while the card has room (what the side models leave,
-            less a 1 GiB margin); the rest run on the CPU. Required for Inkling and Qwen 4; Bolt takes none.
+            less a 1 GiB margin); the rest run on the CPU. Required for Qwen 4; Bolt takes none.
           '';
         };
 
@@ -133,7 +141,7 @@ let
           example = 300000;
           description = ''
             Positions the slots share in one K/V pool (`--kv-pool`): Qwen 4 35B-A3B keeps its K/V in host memory, two slots of
-            262,144 positions sharing 300,000. null: the server's default (Qwen 4: 300,000; Inkling: one slot's room).
+            262,144 positions sharing 300,000. null: the server's default (Qwen 4: 300,000).
           '';
         };
 
@@ -191,7 +199,7 @@ in
         ];
 
   options.services.eklow = {
-    enable = lib.mkEnableOption "eklow: Qwen 4 35B-A3B, Inkling 2 Mini or Nemotron-3.5-Bolt-E4B, EmbeddingGemma 2, vega's end-of-turn checker and Qwen3-Reranker on an Intel Arc A770M behind OpenAI-compatible APIs";
+    enable = lib.mkEnableOption "eklow: Qwen 4 35B-A3B or Nemotron-3.5-Bolt-E4B, EmbeddingGemma 2, vega's end-of-turn checker and Qwen3-Reranker on an Intel Arc A770M behind OpenAI-compatible APIs";
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -286,7 +294,7 @@ in
       default = 280;
       description = ''
         Rows an image becomes at most in EmbeddingGemma 2's input (Google's default is 280, the projector's maximum
-        1120); a Gemma 4 chat model's projector takes the same budget (Inkling's has its own, imageMaxTokens).
+        1120); a Gemma 4 chat model's projector takes the same budget (Qwen 4's has its own, imageMaxTokens).
       '';
     };
 
@@ -540,6 +548,11 @@ in
             ++ lib.optionals (inst.draftBlock != null) [
               "--draft-block"
               (toString inst.draftBlock)
+            ]
+            ++ lib.optionals (inst.mtp != null) [
+              "--mtp"
+              "--mtp-k"
+              (toString inst.mtp)
             ]
             ++ lib.optionals (inst.preserveThinking != null) [
               "--preserve-thinking"

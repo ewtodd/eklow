@@ -1,6 +1,6 @@
 # eklow — design
 
-A serving engine for **Qwen3.6-35B-A3B** (and its finetunes) with a DFlash 2 draft, plus EmbeddingGemma 2, on one Intel Arc A770M (DG2, 16 GB) in `fiona`, an Intel NUC with
+A serving engine for **Qwen 4 35B-A3B** (and, beside it in the code, Gemma 4 E4B as Nemotron-3.5-Bolt-E4B) with EmbeddingGemma 2, the reranker and vega's checker, on one Intel Arc A770M (DG2, 16 GB) in `fiona`, an Intel NUC with
 an i7-12700H. C++20 + SYCL on Level Zero (nixpkgs `intel-llvm` 7.1.1), kernels compiled ahead of
 time for DG2, packaged with nix. Named for Eklow Labs (Silicon Valley, season 5).
 
@@ -8,10 +8,10 @@ time for DG2, packaged with nix. Named for Eklow Labs (Silicon Valley, season 5)
 their evidence. This file is the target and the shape of the system.
 
 **The sections below are the 2026-10-24 design for Gemma 4 12B and 26B A4B, kept as history.** Neither is served or
-supported any more: the Qwen3.6 port of 2026-10-31 replaced them (its text layer, tools and numbers are in
-`DECISIONS.md` and `README.md`), and the 26B, back beside Qwen from 2026-11-03, was removed again on 2026-11-07. What
-survives of Gemma is EmbeddingGemma 2 (its tokenizer, `src/model/embed_gemma2.*` and the Gemma 4 vision encoder of its
-mmproj).
+supported any more. What eklow serves now is in `README.md` (Qwen 4 35B-A3B and Bolt, with the side models), and how it got
+there is in `DECISIONS.md`: Qwen3.6 (2026-10-31), Inkling 2 Mini (2026-11-24, removed 2026-12-04) and Qwen 4 (2026-12-03). What
+survives of the Gemma 12B and 26B designs is Gemma 4 E4B (Bolt), EmbeddingGemma 2 (its tokenizer, `src/model/embed_gemma2.*` and
+the Gemma 4 vision encoder of its mmproj).
 
 ## Why
 

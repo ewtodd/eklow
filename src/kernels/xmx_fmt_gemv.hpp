@@ -15,6 +15,8 @@ namespace eklow::xmx::fmt {
 namespace detail {
 
 constexpr int64_t kThreads1 = 4096, kThreadsN = 8192;  // as xmx.cpp's
+// Experiments (eklow-decode-bench): a thread target for one-row GEMVs in place of kThreads1 when above 0.
+inline int64_t g_gemv_threads1 = 0, g_gemv_threadsN = 0;  // the same for 2-32 rows
 
 template <int R>
 SYCL_ESIMD_FUNCTION inline esimd::simd<float, R> load_scales(const float* p) {
@@ -168,7 +170,8 @@ void gemv(sycl::queue& q, const Activations& a, const Weight& w, float* out) {
   using D = Dec<F>;
   if (a.k % (32 * D::CH)) throw std::runtime_error("xmx: decode GEMV needs K a multiple of 32 x the format's chunk");
   const int64_t kb = a.k / 32, ng = w.n / 8, row_tiles = (a.m + 7) / 8;
-  const int T = pick_t(a.m == 1 ? kThreads1 : kThreadsN, ng, kb, D::CH);
+  // one row of Q8_0I: g_q8_threads1 (16,384) threads in all, not 4,096 (qkvz 2,048 -> 12,288: 119 us -> 77, the attention's qkv 80 -> 59: eklow-decode-bench, cold weights)
+  const int T = pick_t(a.m == 1 ? (g_gemv_threads1 > 0 ? g_gemv_threads1 : (F == WeightFormat::Q8_0I ? g_q8_threads1 : kThreads1)) : (g_gemv_threadsN > 0 ? g_gemv_threadsN : kThreadsN), ng, kb, D::CH);
   if (a.m == 1) gemv_tdisp<F, 1, 1>(T, q, a, w, out);
   else if (row_tiles <= 1) gemv_tdisp<F, 8, 1>(T, q, a, w, out);
   else if (row_tiles <= 2) gemv_tdisp<F, 8, 2>(T, q, a, w, out);

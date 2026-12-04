@@ -1,12 +1,11 @@
-# The model files of fiona's deployment, as derivations: Inkling 2 Mini with its projector and DFlash 2 draft, Bolt with its
-# projector and DFlash draft, vega's reader for the end-of-turn checker, and Qwen3-Reranker (EmbeddingGemma 2 and vega-U are
+# The model files of fiona's deployment, as derivations: Qwen 4 35B-A3B with its projector, Bolt with its projector and DFlash
+# draft, vega's reader for the end-of-turn checker, and Qwen3-Reranker (EmbeddingGemma 2 and vega-U are
 # the module's defaults). Published
 # files are fetched at a pinned revision by the sha256 Hugging Face lists for them. The two that nobody publishes in the form eklow
 # serves are made here, with the flake's pinned llama.cpp:
 # - the draft's Q8_0, quantized from NVIDIA's BF16 GGUF;
 # - vega's reader, Qwen3.5-0.8B converted to a BF16 GGUF.
-# Licenses: Bolt and its draft, NVIDIA's OpenMDW-1.1 (https://openmdw.ai/license/1-1/); Inkling 2 Mini and Inco's draft for
-# it, the Gemma 4 E4B projector, Qwen3.5-0.8B, Qwen3-Reranker-0.6B, EmbeddingGemma 2 and vega-U, Apache-2.0.
+# Licenses: Bolt and its draft, NVIDIA's OpenMDW-1.1 (https://openmdw.ai/license/1-1/); the Gemma 4 E4B projector, Qwen3.5-0.8B, Qwen3-Reranker-0.6B, EmbeddingGemma 2 and vega-U, Apache-2.0.
 {
   lib,
   fetchurl,
@@ -76,29 +75,6 @@ let
   ]);
 in
 {
-  # Unsloth's UD-Q4_K_M, the file fiona's replay scored and eklow's port was checked on (DECISIONS 2026-11-24): NVFP4 experts
-  # in layers 0-19, Q5_K/Q8_0 in 20-23, 15.5 GiB. Fetching it with curl crawls (1-5 MB/s from Hugging Face's CDN): seed the
-  # store from a copy fetched with `hf download` (`nix-store --add-fixed sha256 Inkling-2-Mini-UD-Q4_K_M.gguf` gives this
-  # path).
-  inkling-2-mini =
-    hf "unsloth/Inkling-2-Mini-GGUF" "8078d149286eec7193795413b9e0643da6d11fa1"
-      "Inkling-2-Mini-UD-Q4_K_M.gguf"
-      "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae";
-
-  # Its vision tower (llama.cpp's inkling2v projector, F16), from the same revision: eklow keeps its weights in host memory
-  # and runs it in the engine's step buffers (DECISIONS 2026-11-25, "Inkling M5"). 635 MB; seed the store as above.
-  inkling-2-mini-mmproj =
-    hf "unsloth/Inkling-2-Mini-GGUF" "8078d149286eec7193795413b9e0643da6d11fa1" "mmproj-F16.gguf"
-      "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f";
-
-  # Inco's DFlash 2 draft for it (incoai/Inkling-2-Mini-DFlash2 at 4f9088ea, Apache-2.0), converted to GGUF by llama.cpp
-  # 55d48281's converter (which also takes the target's token-embedding norm) and quantized to Q8_0: the file eklow's M6
-  # measurements ran (DECISIONS 2026-11-26). Nobody else publishes it as a GGUF, so eklow's copy is on Hugging Face. 538 MB.
-  inkling-2-mini-dflash2 =
-    hf "ethanwtodd/Inkling-2-Mini-DFlash2-Q8_0-GGUF" "0f5f662b8da9569064a0d1b469849e719d1dc50b"
-      "Inkling-2-Mini-DFlash2-Q8_0.gguf"
-      "17b1eebdd35a37a5b8fae519314056a6ab8e021c318861a9501f0bc5223f14f9";
-
   # Qwen 4 35B-A3B, unsloth's UD-Q4_K_M as the replay scored it (DECISIONS 2026-12-03). Hugging Face squashed the repo's history on 2026-12-04:
   # the revision is 85a51187 (the old 742bc191 is gone; the bytes are the same). A split GGUF: eklow opens the first shard and
   # finds the second beside it, so `qwen4-35b-a3b` is one directory of symlinks to both, and the module is given
@@ -110,7 +86,7 @@ in
     ln -s ${qwen4Shard2} $out/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf
   '';
 
-  # Its vision projector (F16), from the same revision; seed the store as above. Not used by the server yet (--mmproj is refused for Qwen 4).
+  # Its vision projector (F16), from the same revision, for --mmproj (DECISIONS 2026-12-04, "Qwen 4 35B-A3B's vision"); seed the store as above.
   qwen4-35b-a3b-mmproj =
     hf "unsloth/Qwen4-35B-A3B-GGUF" qwen4Rev "mmproj-F16.gguf"
       "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6";

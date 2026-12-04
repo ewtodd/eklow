@@ -47,8 +47,8 @@ endfunction()
 # Serving text layer: Gemma 4's tokenizer, chat template and output parser; Qwen's tokenizer (vega's reader and the reranker). No device code.
 add_library(eklow_text STATIC
   src/text/chat_gemma4.cpp
-  src/text/chat_inkling.cpp
   src/text/chat_qwen4.cpp
+  src/text/llama_json.cpp
   src/text/peg.cpp
   src/text/grammar_text_qwen4.cpp
   src/text/output_parser_qwen4.cpp
@@ -56,18 +56,15 @@ add_library(eklow_text STATIC
   src/text/pyfmt.cpp
   src/text/tokenizer.cpp
   src/text/output_parser_gemma4.cpp
-  src/text/output_parser_inkling.cpp
-  src/text/tokenizer_inkling.cpp
   src/text/tokenizer_qwen.cpp
   src/text/unicode.cpp
 )
 target_link_libraries(eklow_text PUBLIC eklow_host)
 
-# Images for the vision towers (Gemma 4's, Bolt's and EmbeddingGemma 2's; Inkling 2's): decoding (stb_image, vendored) and
+# Images for the vision towers (Gemma 4's, Bolt's and EmbeddingGemma 2's, Qwen3-VL's): decoding (stb_image, vendored) and
 # preparation. No device code.
 add_library(eklow_image STATIC
   src/image/gemma4_image.cpp
-  src/image/inkling_image.cpp
   src/image/qwen3vl_image.cpp
   src/image/stb_image.cpp
 )
@@ -98,12 +95,10 @@ add_library(eklow_model STATIC
   src/kernels/qwen_fast.cpp
   src/kernels/ref.cpp
   src/kernels/moe.cpp
-  src/kernels/ref_inkling.cpp
-  src/kernels/inkling_fast.cpp
   src/kernels/kcopy.cpp
+  src/kernels/step_ops.cpp
   src/kernels/xmx.cpp
   src/kernels/xmx_fmt.cpp
-  src/kernels/xmx_fused_q8.cpp
   src/kernels/xmx_gemv_iq4xs.cpp
   src/kernels/xmx_gemv_q4k.cpp
   src/kernels/xmx_gemv_q5k.cpp
@@ -112,12 +107,10 @@ add_library(eklow_model STATIC
   src/model/embed_gemma2.cpp
   src/model/vision_gemma4v.cpp
   src/model/vision_gemma4v_fast.cpp
-  src/model/vision_inkling2v.cpp
   src/model/vision_qwen3vl.cpp
   src/model/vision_qwen3vl_fast.cpp
   src/kernels/vision_attn.cpp
   src/model/gemma4.cpp
-  src/model/inkling2.cpp
 )
 target_link_libraries(eklow_model PUBLIC eklow_host eklow_image eklow_rt)
 eklow_sycl(eklow_model)
@@ -139,30 +132,13 @@ add_executable(eklow-vision-qwen tools/vision/qwen_main.cpp)
 target_link_libraries(eklow-vision-qwen PRIVATE eklow_model)
 eklow_sycl(eklow-vision-qwen)
 
-add_executable(eklow-attn-test tools/attn_test/main.cpp tools/attn_test/inkling.cpp)
+add_executable(eklow-attn-test tools/attn_test/main.cpp)
 target_link_libraries(eklow-attn-test PRIVATE eklow_model)
 eklow_sycl(eklow-attn-test)
-
-# The engine's Inkling kernels against the reference ones (route, depth_mix, matmul_f32).
-add_executable(eklow-inkling-vision-test tools/inkling_vision_test/main.cpp)
-target_link_libraries(eklow-inkling-vision-test PRIVATE eklow_model)
-eklow_sycl(eklow-inkling-vision-test)
-
-add_executable(eklow-inkling-fast-test tools/inkling_fast_test/main.cpp)
-target_link_libraries(eklow-inkling-fast-test PRIVATE eklow_model)
-eklow_sycl(eklow-inkling-fast-test)
 
 add_executable(eklow-dequant-test tools/dequant_test/main.cpp)
 target_link_libraries(eklow-dequant-test PRIVATE eklow_model)
 eklow_sycl(eklow-dequant-test)
-
-# Inkling 2 Mini's serving engine (M2, DECISIONS 2026-11-24) and its driver over M0's prompts.
-add_library(eklow_inkling STATIC src/engine/engine_inkling.cpp)
-target_link_libraries(eklow_inkling PUBLIC eklow_model eklow_cpu)
-eklow_sycl(eklow_inkling)
-add_executable(eklow-engine-run-inkling tools/engine_run_inkling/main.cpp)
-target_link_libraries(eklow-engine-run-inkling PRIVATE eklow_inkling)
-eklow_sycl(eklow-engine-run-inkling)
 
 add_executable(eklow-ref-run tools/ref_run/main.cpp)
 target_link_libraries(eklow-ref-run PRIVATE eklow_model)
@@ -216,24 +192,11 @@ target_link_libraries(eklow_grammar_gemma4 PUBLIC eklow_text)
 add_executable(eklow-grammar-test-gemma4 tools/grammar_test_gemma4/main.cpp)
 target_link_libraries(eklow-grammar-test-gemma4 PRIVATE eklow_grammar_gemma4)
 
-# Inkling 2 Mini's tool-call grammar: llama.cpp's grammar sampler on the grammar its Inkling parser builds, token by token.
-add_library(eklow_grammar_inkling STATIC src/serve/tool_grammar_inkling.cpp)
-target_link_libraries(eklow_grammar_inkling PUBLIC eklow_text)
-
-add_executable(eklow-grammar-test-inkling tools/grammar_test_inkling/main.cpp)
-target_link_libraries(eklow-grammar-test-inkling PRIVATE eklow_grammar_inkling)
-
-add_executable(eklow-chat-inkling tools/chat_inkling/main.cpp)
-target_link_libraries(eklow-chat-inkling PRIVATE eklow_text)
-
 add_executable(eklow-chat-qwen4 tools/chat_qwen4/main.cpp)
 target_link_libraries(eklow-chat-qwen4 PRIVATE eklow_text)
 
 add_executable(eklow-chat-gemma4 tools/chat_gemma4/main.cpp)
 target_link_libraries(eklow-chat-gemma4 PRIVATE eklow_text)
-
-add_executable(eklow-parse-inkling tools/parse_inkling/main.cpp)
-target_link_libraries(eklow-parse-inkling PRIVATE eklow_text)
 
 add_executable(eklow-parse-qwen4 tools/parse_qwen4/main.cpp)
 target_link_libraries(eklow-parse-qwen4 PRIVATE eklow_text)
@@ -255,11 +218,6 @@ add_library(eklow_serve_gemma4 STATIC src/serve/openai_gemma4.cpp src/serve/sche
 target_link_libraries(eklow_serve_gemma4 PUBLIC eklow_spec eklow_grammar_gemma4 eklow_text eklow_engine_gemma4 eklow_prefix)
 eklow_sycl(eklow_serve_gemma4)
 
-# Inkling 2 Mini's request layer and scheduler (M4); its responses are written by Bolt's ChatResponse.
-add_library(eklow_serve_inkling STATIC src/serve/openai_inkling.cpp src/serve/scheduler_inkling.cpp)
-target_link_libraries(eklow_serve_inkling PUBLIC eklow_serve_gemma4 eklow_grammar_inkling eklow_inkling)
-eklow_sycl(eklow_serve_inkling)
-
 # Qwen 4 35B-A3B's request layer and scheduler (Q4); its responses are written by Bolt's ChatResponse.
 add_library(eklow_serve_qwen4 STATIC src/serve/openai_qwen4.cpp src/serve/scheduler_qwen4.cpp)
 target_link_libraries(eklow_serve_qwen4 PUBLIC eklow_serve_gemma4 eklow_grammar_qwen4 eklow_qwen4_engine)
@@ -271,7 +229,7 @@ eklow_sycl(eklow-prompt-gemma4)
 
 add_executable(eklow-server tools/server/main.cpp)
 target_include_directories(eklow-server PRIVATE ${HTTPLIB_INCLUDE_DIR})
-target_link_libraries(eklow-server PRIVATE eklow_serve_gemma4 eklow_serve_inkling eklow_serve_qwen4 eklow_vega eklow_rerank Threads::Threads)
+target_link_libraries(eklow-server PRIVATE eklow_serve_gemma4 eklow_serve_qwen4 eklow_vega eklow_rerank Threads::Threads)
 eklow_sycl(eklow-server)
 # The streams' keep-alive (tools/server/keepalive.hpp), host only.
 add_executable(eklow-keepalive-test tools/server/keepalive_test.cpp)
@@ -298,14 +256,6 @@ eklow_sycl(eklow-xmx-bench)
 
 install(TARGETS eklow-qfmt-test eklow-gguf eklow-tok eklow-probe eklow-xmx-bench eklow-ref-run eklow-attn-test eklow-embed eklow-vision eklow-image-prep eklow-engine-run-gemma4 eklow-engine-bench-gemma4 eklow-prompt-gemma4 eklow-server eklow-vega eklow-rerank RUNTIME DESTINATION bin)
 install(TARGETS eklow-grammar-test-gemma4 eklow-chat-gemma4 eklow-parse-gemma4 RUNTIME DESTINATION bin)
-# Inkling's routing profile (counts only), which places its experts between the card and the CPU (--expert-profile).
-install(FILES data/inkling-2-mini-experts.json DESTINATION share/eklow)
-
-# Inkling 2 Mini's experts on the card against the reference ops.
-add_executable(eklow-moe-test tools/moe_test/main.cpp)
-target_link_libraries(eklow-moe-test PRIVATE eklow_model)
-eklow_sycl(eklow-moe-test)
-
 # DFlash drafting and speculative decoding: the draft's kernels and model, the acceptance of a drafted block, and their
 # checks.
 target_sources(eklow_model PRIVATE src/kernels/ref_dflash.cpp src/kernels/dflash.cpp src/model/dflash2.cpp src/model/dflash2_fast.cpp)
@@ -342,16 +292,12 @@ add_executable(eklow-prefix-engine-test tools/server/prefix_engine_test.cpp)
 target_link_libraries(eklow-prefix-engine-test PRIVATE eklow_engine_gemma4 eklow_prefix eklow_text)
 eklow_sycl(eklow-prefix-engine-test)
 
-# Inkling 2 Mini's cold experts on the host CPU (M3): the pool, the Q8_0 / Q5_K / NVFP4 AVX-VNNI GEMVs and one expert's
+# The cold experts on the host CPU (Qwen 4 and, before it, Inkling 2 Mini; M3): the pool, the Q8_0 / Q5_K / NVFP4 AVX-VNNI GEMVs and one expert's
 # FFN (src/cpu). Plain host code, so the flags are per source file and there is no -fsycl.
 add_library(eklow_cpu STATIC src/cpu/pool.cpp src/cpu/qgemv.cpp src/cpu/nvfp4.cpp src/cpu/expert.cpp)
 target_include_directories(eklow_cpu PUBLIC src)
 target_compile_options(eklow_cpu PRIVATE -O3 -mavx2 -mfma -mf16c -mavxvnni)
 target_link_libraries(eklow_cpu PUBLIC Threads::Threads)
-
-add_executable(eklow-cpu-expert-test tools/cpu_expert_test/main.cpp)
-target_compile_options(eklow-cpu-expert-test PRIVATE -O2 -mavx2 -mfma -mf16c)
-target_link_libraries(eklow-cpu-expert-test PRIVATE eklow_cpu eklow_host)
 
 # The fp32 reference forward for qwen4exp (Qwen 4 35B-A3B) on the host: plain C++ with OpenMP, no SYCL (built only
 # where the compiler has OpenMP; the device shell's does not, and tools/ref_host/build.sh builds the same sources with g++).
@@ -434,3 +380,8 @@ target_include_directories(eklow-qwen4-image-pos-test PRIVATE src)
 add_executable(eklow-engine-mtp-qwen4 tools/engine_mtp_qwen4/main.cpp)
 target_link_libraries(eklow-engine-mtp-qwen4 PRIVATE eklow_qwen4_engine)
 eklow_sycl(eklow-engine-mtp-qwen4)
+
+# eklow-decode-bench: Qwen 4's one-row decode kernels alone (the Q8_0 GEMVs by thread target, the hyper-connection mix).
+add_executable(eklow-decode-bench tools/decode_bench/main.cpp)
+target_link_libraries(eklow-decode-bench PRIVATE eklow_qwen4_engine eklow_spec eklow_grammar_qwen4)
+eklow_sycl(eklow-decode-bench)

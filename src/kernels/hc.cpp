@@ -8,6 +8,7 @@
 namespace eklow::hc {
 
 std::vector<sycl::event>* g_event_log = nullptr;
+bool g_up4 = true;
 
 namespace {
 
@@ -245,13 +246,115 @@ sycl::event up_kernel(sycl::queue& q, const uint8_t* tiles, const sycl::half* sc
   });
 }
 
+
+// ---- decode, kernel 2, version 2: a sub-group a stream ----------------------------------------------------------------------
+// The same work as up_kernel, laid out for more parallel memory traffic: a work-group of 4 sub-groups takes 8 features, the sub-group
+// s of them the stream s (the up-matrix tiles of its 8 features: 8 loads in flight at once, where up_kernel walks the four streams one
+// after the other with its 4-tile-deep dependent chain), then the four streams' terms of the mean meet in shared local memory.
+// 256 work-groups of 64 threads, against 64 of them in up_kernel; each repeats the prologue (the partial sums of down, silu), which the
+// L2 serves.
+template <int R>
+sycl::event up_kernel4(sycl::queue& q, const uint8_t* tiles, const sycl::half* sc, const float* gamma, const float* x, const float* part,
+                       const float* ssp, float* mixed, float* inject, int rows, bool head) {
+  constexpr int kWg = 64, kUn = 8;
+  return q.submit([&](sycl::handler& h) {
+    sycl::local_accessor<float, 1> lo(sycl::range<1>(R * kRank), h);
+    sycl::local_accessor<float, 1> inv(sycl::range<1>(R * kStreams), h);
+    sycl::local_accessor<float, 1> contrib(sycl::range<1>(kStreams * R * 8), h);
+    h.parallel_for(sycl::nd_range<1>(size_t(kEmbd / 8) * kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+      const auto sg = it.get_sub_group();
+      const int lid = int(it.get_local_id(0)), wg = int(it.get_group(0));
+      const int s = int(sg.get_group_id()[0]), l = int(sg.get_local_id()[0]);
+      constexpr int kPerStream = kSplits / kStreams;
+      const int i0 = wg * 8;
+      // the weight tiles of this stream's 8 features go out before the prologue
+      const int grp = (s * kEmbd + i0) / 8;
+      sycl::uint4 wq[kUn];
+      sycl::uint2 sq[kUn];
+      const int k4 = l >> 1, col4 = (l & 1) * 4;
+#pragma unroll
+      for (int u = 0; u < kUn; ++u) {
+        const int tile = grp * (kRank / 32) + u;
+        wq[u] = *reinterpret_cast<const sycl::uint4*>(tiles + size_t(tile) * 256 + l * 16);
+        sq[u] = *reinterpret_cast<const sycl::uint2*>(sc + size_t(tile) * 8 + col4);
+      }
+      if (lid < R * kStreams) {
+        const int r = lid / kStreams, st = lid % kStreams;
+        float a = 0;
+        if (r < rows)
+          for (int j = 0; j < kPerStream; ++j) a += ssp[(st * kPerStream + j) * kRmax + r];
+        inv[lid] = sycl::rsqrt(a / float(kEmbd) + kEps);
+      }
+      sycl::group_barrier(it.get_group());
+      for (int idx = lid; idx < R * kRank; idx += kWg) {
+        const int r = idx / kRank, j = idx % kRank;
+        float v = 0;
+        if (r < rows)
+          for (int sp = 0; sp < kSplits; ++sp)
+            v += part[(size_t(sp) * kRmax + r) * kNdown + j] * inv[r * kStreams + sp / kPerStream];
+        lo[idx] = siluf(v * 0.25f);
+      }
+      if (wg == 0 && !head && lid < R * kStreams) {
+        const int r = lid / kStreams, st = lid % kStreams;
+        if (r < rows) {
+          float v = 0;
+          for (int sp = 0; sp < kSplits; ++sp) v += part[(size_t(sp) * kRmax + r) * kNdown + kRank + st] * inv[r * kStreams + sp / kPerStream];
+          inject[r * kStreams + st] = v * 0.25f;
+        }
+      }
+      sycl::group_barrier(it.get_group());
+      float acc[4][R];
+#pragma unroll
+      for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[c][r] = 0;
+#pragma unroll
+      for (int u = 0; u < kUn; ++u) {
+        const float d[4] = {h2f(sq[u].x()), h2f(sq[u].x() >> 16), h2f(sq[u].y()), h2f(sq[u].y() >> 16)};
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+          const sycl::float4 y = *reinterpret_cast<const sycl::float4*>(&lo[r * kRank + u * 32 + k4 * 4]);
+          acc[0][r] += d[0] * dot4(wq[u].x(), y);
+          acc[1][r] += d[1] * dot4(wq[u].y(), y);
+          acc[2][r] += d[2] * dot4(wq[u].z(), y);
+          acc[3][r] += d[3] * dot4(wq[u].w(), y);
+        }
+      }
+      const sycl::float4 gm = *reinterpret_cast<const sycl::float4*>(gamma + s * kEmbd + i0 + col4);
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        if (r >= rows) continue;
+        const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(x + size_t(r) * kDim + s * kEmbd + i0 + col4);
+        const float iv = inv[r * kStreams + s];
+        const float xn[4] = {xv.x() * iv * gm.x(), xv.y() * iv * gm.y(), xv.z() * iv * gm.z(), xv.w() * iv * gm.w()};
+        float t[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          float v = acc[c][r];
+          v += sycl::permute_group_by_xor(sg, v, 2);
+          v += sycl::permute_group_by_xor(sg, v, 4);
+          v += sycl::permute_group_by_xor(sg, v, 8);
+          t[c] = xn[c] * sigmoidf(v);
+        }
+        if (l < 2) *reinterpret_cast<sycl::float4*>(&contrib[(s * R + r) * 8 + col4]) = sycl::float4(t[0], t[1], t[2], t[3]);
+      }
+      sycl::group_barrier(it.get_group());
+      if (lid < R * 8) {
+        const int r = lid / 8, j = lid % 8;
+        if (r < rows) mixed[size_t(r) * kEmbd + i0 + j] = (contrib[(0 * R + r) * 8 + j] + contrib[(1 * R + r) * 8 + j] + contrib[(2 * R + r) * 8 + j] + contrib[(3 * R + r) * 8 + j]) * 0.25f;
+      }
+    });
+  });
+}
+
 template <int R>
 void mix_decode(sycl::queue& q, const Mixer& m, const float* x_in, const Pre* pre, int rows, Scratch& s, float* mixed, float* inject) {
   const int ng = m.head ? kRank / 8 : kNdown / 8;
   float* ssp = s.part + size_t(kSplits) * kRmax * kNdown;
   note(down_kernel<R>(q, m.down_inject.tiles, m.down_inject.scales, ng, x_in, pre ? pre->block : nullptr, pre ? pre->inject : nullptr,
                  m.gamma, pre ? pre->x_out : nullptr, s.part, ssp, rows));
-  note(up_kernel<R>(q, m.up.tiles, m.up.scales, m.gamma, pre ? pre->x_out : x_in, s.part, ssp, mixed, inject, rows, m.head));
+  if (g_up4) note(up_kernel4<R>(q, m.up.tiles, m.up.scales, m.gamma, pre ? pre->x_out : x_in, s.part, ssp, mixed, inject, rows, m.head));
+  else note(up_kernel<R>(q, m.up.tiles, m.up.scales, m.gamma, pre ? pre->x_out : x_in, s.part, ssp, mixed, inject, rows, m.head));
 }
 
 // ---- prefill ----------------------------------------------------------------------------------------------------------------

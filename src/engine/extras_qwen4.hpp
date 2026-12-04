@@ -23,6 +23,10 @@ class KernelExtras final : public Extras {
   void ple(sycl::queue& q, int layer, const Rows& rows, float* x) override;
   void hc_mix(sycl::queue& q, int layer, bool ffn, const float* x, int64_t n, float* cur, float* inject) override;
   void hc_combine(sycl::queue& q, const float* block, const float* inject, int64_t n, float* x) override;
+  bool hc_fused() const override { return true; }
+  void hc_mix_fused(sycl::queue& q, int layer, bool ffn, const float* x_in, float* x_out, const float* block, const float* inject_prev, int64_t n, float* cur,
+                    float* inject) override;
+  void hc_combine_to(sycl::queue& q, const float* x_in, const float* block, const float* inject, int64_t n, float* x_out) override;
   void hc_head(sycl::queue& q, const float* x, int64_t n, float* cur) override;
   void hc_head_mtp(sycl::queue& q, const float* x, int64_t n, float* cur) override;
   void truncate_layer(int layer, int slot, int64_t cells) override;

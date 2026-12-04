@@ -135,6 +135,14 @@ std::vector<std::string> shards_of(const std::string& first) {
   return out;
 }
 
+std::vector<std::string> split_csv(const std::string& s) {
+  std::vector<std::string> out;
+  std::stringstream ss(s);
+  for (std::string p; std::getline(ss, p, ',');)
+    if (!p.empty()) out.push_back(p);
+  return out;
+}
+
 std::vector<int64_t> list(const std::string& s) {
   std::vector<int64_t> out;
   std::stringstream ss(s);
@@ -247,11 +255,15 @@ void compare_logits(const std::vector<float>& ref, const std::vector<float>& got
 }  // namespace
 
 int main(int argc, char** argv) {
+  // the server's runtime for Qwen 4 (tools/server/main.cpp): Level Zero's v2 adapter unless SYCL_UR_USE_LEVEL_ZERO_V2 is set (before any SYCL call)
+  if (!std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2")) setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "1", 1);
   if (std::getenv("EKLOW_TRACE")) setenv("ZE_ENABLE_TRACING_LAYER", "1", 1);
   std::string model_path, q0_dir, profile, out_dir, band_dir, profile_from, profile_out;
   bool teacher_noattn = false, want_picks = false, use_qsa = false, profile_on = false, teacher_on = false, teacher_attn = false, use_extras = false, verbose = false;
   int64_t gen_steps = 0, gen_chunk = 1, gen_both = 0, kv_pool = 70000, prefill_bench = 0, chunk = 512, decode_bench = 0, logits = 0, epl = -1;
   int cpu_threads = 8;
+  std::string ab_opts;  // --ab a,b: interleaved rounds of --gen with the named engine options off, then on
+  int64_t ab_rounds = 4;
   std::vector<int64_t> layers;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -272,6 +284,8 @@ int main(int argc, char** argv) {
     else if (a == "--layers") layers = list(next());
     else if (a == "--experts-per-layer") epl = std::atoll(next().c_str());
     else if (a == "--experts") profile = next();
+    else if (a == "--ab") ab_opts = next();
+    else if (a == "--rounds") ab_rounds = std::atoll(next().c_str());
     else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
     else if (a == "--decode-bench") decode_bench = std::atoll(next().c_str());
     else if (a == "--logits") logits = std::atoll(next().c_str());
@@ -328,6 +342,7 @@ int main(int argc, char** argv) {
   try {
     Q0 q0(q0_dir);
     sycl::queue q(rt::pick_device(), sycl::property::queue::in_order());
+    if (std::getenv("EKLOW_TRACE")) tracer_start(q);
     model::Qwen4Model model(shards_of(model_path));
     const model::Qwen4Config& mc = model.config();
     engine::qwen4::Config cfg;
@@ -380,7 +395,6 @@ int main(int argc, char** argv) {
       extras = std::make_unique<engine::qwen4::KernelExtras>(q, model, cfg.n_slots, cfg.max_batch, shards_of(model_path).back(), 8, std::move(qsa));
     }
     engine::qwen4::Engine eng(q, model, cfg, std::move(extras));
-    if (std::getenv("EKLOW_TRACE")) tracer_start(q);
     std::printf("engine up in %.1f s: %lld experts on the card, %lld on the CPU (%.1f GiB of host memory), %.2f GiB of weights on the card, %.0f MB free at placement\n",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), (long long)eng.hot_experts(), (long long)eng.cold_experts(),
                 double(eng.host_expert_bytes()) / 1073741824.0, double(eng.weight_bytes()) / 1073741824.0, double(eng.free_at_placement()) / 1e6);
@@ -559,7 +573,7 @@ int main(int argc, char** argv) {
       c.logits_rows = std::max<int64_t>(0, std::min<int64_t>(cur_n, s + cur_n - (N - logits)));
 
       const auto ts = std::chrono::steady_clock::now();
-      const bool trace_now = std::getenv("EKLOW_TRACE") && s == 4096;  // the second chunk (EKLOW_TRACE=1, SYCL_UR_USE_LEVEL_ZERO_V2=0): every kernel and copy of the step with its card timestamp
+      const bool trace_now = std::getenv("EKLOW_TRACE") && s == 4096;  // the second chunk of the prompt (SYCL_UR_USE_LEVEL_ZERO_V2=0)
       if (trace_now) q.wait(), g_tr.names.clear(), g_tr.on = true;
       const std::vector<float> lg = eng.step({c}, predump ? nullptr : &sink, teacher_on || teacher_attn ? &teacher : nullptr);
       if (trace_now) q.wait(), g_tr.on = false, tracer_print();
@@ -621,9 +635,14 @@ int main(int argc, char** argv) {
           c.start_pos = N + i;
           c.tokens.assign(ids.begin() + i, ids.begin() + i + n);
           c.logits_rows = n;
+          static bool traced = false;
+          const bool trace_now = std::getenv("EKLOW_TRACE") && !traced && i >= 10;
+          traced |= trace_now;
+          if (trace_now) q.wait(), g_tr.names.clear(), g_tr.on = true;
           const auto ts = std::chrono::steady_clock::now();
           const std::vector<float> lg = eng.step({c});
           ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
+          if (trace_now) q.wait(), g_tr.on = false, tracer_print();
           std::vector<float> ref(static_cast<size_t>(V * n));
           lf.seekg(std::streamoff((i + 1) * V * 4));
           lf.read(reinterpret_cast<char*>(ref.data()), std::streamsize(V * n * 4));
@@ -633,7 +652,36 @@ int main(int argc, char** argv) {
           agree += a, klsum += kl * double(n), done += n;
         }
       };
-      if (gen_both > 0) {
+      if (!ab_opts.empty()) {
+        // interleaved A/B of engine options in one process: the snapshot after the prompt, then per round the options off (A) and on (B), each 1-row run of the greedy tokens from it
+        engine::qwen4::Engine::Opt on = eng.opt(), off = on;
+        for (const std::string& n : split_csv(ab_opts)) {
+          if (n == "hc_fuse") on.hc_fuse = true, off.hc_fuse = false;
+          else if (n == "shared_early") on.shared_early = true, off.shared_early = false;
+          else if (n == "q8_threads") on.q8_threads = true, off.q8_threads = false;
+          else if (n == "route_pack") on.route_pack = true, off.route_pack = false;
+          else if (n == "up4") on.up4 = true, off.up4 = false;
+          else throw std::runtime_error("--ab: unknown option " + n);
+        }
+        auto snap = eng.snapshot(0);
+        std::vector<double> ma, mb;
+        int64_t ag_a = 0, ag_b = 0;
+        double kl_a = 0, kl_b = 0;
+        for (int64_t r = 0; r < ab_rounds; ++r) {
+          for (int side = 0; side < 2; ++side) {
+            eng.restore(0, snap);
+            eng.set_opt(side ? on : off);
+            run_gen(1);
+            auto& dst = side ? mb : ma;
+            dst.insert(dst.end(), ms.begin(), ms.end());
+            (side ? ag_b : ag_a) = agree, (side ? kl_b : kl_a) = klsum / double(std::max<int64_t>(done, 1));
+          }
+        }
+        std::sort(ma.begin(), ma.end()), std::sort(mb.begin(), mb.end());
+        std::printf("A/B (%s), %lld rounds of %lld steps: A (off) median %.2f ms, B (on) median %.2f ms (%+.1f%%); top-1 agrees A %lld B %lld of %lld, mean KL A %.3e B %.3e\n", ab_opts.c_str(), (long long)ab_rounds, (long long)done,
+                    ma[ma.size() / 2], mb[mb.size() / 2], 100.0 * (ma[ma.size() / 2] / mb[mb.size() / 2] - 1.0), (long long)ag_a, (long long)ag_b, (long long)done, kl_a, kl_b);
+        ms = mb;
+      } else if (gen_both > 0) {
         auto snap = eng.snapshot(0);
         run_gen(1);
         std::printf("decode fed llama.cpp's greedy tokens, ONE ROW a step, %lld steps: top-1 agrees at %lld, mean KL %.3e\n", (long long)done, (long long)agree, klsum / double(std::max<int64_t>(done, 1)));
@@ -641,7 +689,13 @@ int main(int argc, char** argv) {
         run_gen(gen_both);
         std::printf("decode fed llama.cpp's greedy tokens, CHUNKS OF %lld rows, %lld steps: top-1 agrees at %lld, mean KL %.3e\n", (long long)gen_both, (long long)done, (long long)agree, klsum / double(std::max<int64_t>(done, 1)));
       } else {
+        std::map<std::string, double> gprof;
+        if (profile_on) eng.set_profile(&gprof);  // with EKLOW_HOST_PROFILE=1 the host's time a stage, without waiting for the card
         run_gen(gen_chunk);
+        if (profile_on) {
+          eng.set_profile(nullptr);
+          for (const auto& [k, v] : gprof) std::printf("  %-12s %8.3f ms a step\n", k.c_str(), v * 1e3 / double(std::max<int64_t>(1, int64_t(ms.size()))));
+        }
       }
       std::sort(ms.begin(), ms.end());
       std::printf("decode fed llama.cpp's greedy tokens, %lld steps: top-1 agrees at %lld, mean KL %.3e, median step %.2f ms\n", (long long)done, (long long)agree, klsum / double(std::max<int64_t>(done, 1)), ms.empty() ? 0.0 : ms[ms.size() / 2]);

@@ -17,14 +17,14 @@
 #include "engine/engine_qwen4.hpp"
 #include "kernels/dflash.hpp"
 #include "kernels/fast.hpp"
-#include "kernels/inkling_fast.hpp"
+#include "kernels/step_ops.hpp"
 #include "kernels/kcopy.hpp"
 #include "kernels/qwen4_fast.hpp"
 #include "kernels/ref.hpp"
 
 namespace eklow::engine::qwen4 {
 
-namespace ik = eklow::inkling;
+namespace ik = eklow::step;
 
 void Engine::mtp_pass(const std::vector<int32_t>& tok, const std::vector<int64_t>& cell, const std::vector<int32_t>& slot, const std::vector<Rows::Span>& runs) {
   const int64_t E = cfg_.n_embd, H = cfg_.n_head, D = cfg_.head_dim, NU = cfg_.n_expert_used, HC = cfg_.hc, V = cfg_.n_vocab;
@@ -79,16 +79,20 @@ void Engine::mtp_pass(const std::vector<int32_t>& tok, const std::vector<int64_t
     float* in = min_;
     const float eps = cfg_.eps;
     const int64_t hc = HC;
-    q_.parallel_for(sycl::range<1>(size_t(T * hc)), [=](sycl::id<1> id) {
-      const int64_t r = int64_t(id[0]), t = r / hc, s = r % hc;
+    // a work-group of 256 a (pair, stream): each thread 8 of the 2,048 elements, the two sums over the group (one work-item a pair walked them serially)
+    constexpr int kWg = 256;
+    q_.parallel_for(sycl::nd_range<1>(size_t(T * hc) * kWg, kWg), [=](sycl::nd_item<1> it) {
+      const int64_t r = int64_t(it.get_group(0)), t = r / hc, s = r % hc;
+      const int lid = int(it.get_local_id(0));
       const float* e = e0 + t * E;
       const float* hh = h + (t * hc + s) * E;
       float se = 0, sh = 0;
-      for (int64_t i = 0; i < E; ++i) se += e[i] * e[i], sh += hh[i] * hh[i];
+      for (int64_t i = lid; i < E; i += kWg) se += e[i] * e[i], sh += hh[i] * hh[i];
+      se = sycl::reduce_over_group(it.get_group(), se, sycl::plus<float>());
+      sh = sycl::reduce_over_group(it.get_group(), sh, sycl::plus<float>());
       const float ie = 1.0f / sycl::sqrt(se / float(E) + eps), ih = 1.0f / sycl::sqrt(sh / float(E) + eps);
       float* o = in + r * 2 * E;
-      for (int64_t i = 0; i < E; ++i) o[i] = e[i] * ie * wen[i];
-      for (int64_t i = 0; i < E; ++i) o[E + i] = hh[i] * ih * whn[s * E + i];
+      for (int64_t i = lid; i < E; i += kWg) o[i] = e[i] * ie * wen[i], o[E + i] = hh[i] * ih * whn[s * E + i];
     });
   }
   act_.k = 2 * E;
@@ -110,8 +114,13 @@ void Engine::mtp_pass(const std::vector<int32_t>& tok, const std::vector<int64_t
   mm(L.qkv, cur_, E, qkv_);
   extras_->attention(q_, il, rows, cur_, qkv_, att_);
   mm(L.o, att_, HD, o_);
-  extras_->hc_combine(q_, o_, inj_, T, mx_);
-  extras_->hc_mix(q_, il, true, mx_, T, cur_, inj_);
+  const bool fuse = opt_.hc_fuse && T <= kFuseRows && extras_->hc_fused();  // the combines folded into the mixes as the trunk's steps do
+  if (fuse) {
+    extras_->hc_mix_fused(q_, il, true, mx_, xalt_, o_, inj_, T, cur_, inj_);
+  } else {
+    extras_->hc_combine(q_, o_, inj_, T, mx_);
+    extras_->hc_mix(q_, il, true, mx_, T, cur_, inj_);
+  }
   mm32(L.router, cfg_.n_expert, E, cur_, lg_);
   eklow::qwen4::route(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_);
   const bool cold_cpu = !L.cold_ref.empty();
@@ -119,20 +128,30 @@ void Engine::mtp_pass(const std::vector<int32_t>& tok, const std::vector<int64_t
   if (cold_cpu) packed = ik::pack_host(q_, ids_, wts_, cur_, T, NU, E, hids_, hw_, hx_);
   if (L.experts.base) moe::ffn(q_, L.experts, cur_, T, ids_, wts_, NU, 0.0f, 0.0f, *moe_scratch_, fm_);
   else q_.memset(fm_, 0, size_t(T * E) * sizeof(float));
+  // the shared expert goes to the card before the host waits for the cold rows (Opt::shared_early)
+  auto shared = [&] {
+    act_.k = E;
+    xmx::quantize(q_, cur_, T, act_);
+    xmx::matmul_geglu(q_, act_, L.shexp_gu, act_sh_, sh_gu_, xmx::Glu::Silu);
+    xmx::matmul(q_, act_sh_, L.shexp_dn, sh_);
+    ik::matmul_f32(q_, L.shexp_gate, 1, E, cur_, E, T, sg_, 1);
+  };
+  const bool early = opt_.shared_early && cold_cpu;
+  if (early) shared();
   if (cold_cpu) cold(L, T, packed);
-  act_.k = E;
-  xmx::quantize(q_, cur_, T, act_);
-  xmx::matmul_geglu(q_, act_, L.shexp_gu, act_sh_, sh_gu_, xmx::Glu::Silu);
-  xmx::matmul(q_, act_sh_, L.shexp_dn, sh_);
-  ik::matmul_f32(q_, L.shexp_gate, 1, E, cur_, E, T, sg_, 1);
+  if (!early) shared();
   eklow::qwen4::add_gated(q_, fm_, sh_, sg_, T, E, f_, nullptr);
-  extras_->hc_combine(q_, f_, inj_, T, mx_);
+  if (fuse) extras_->hc_combine_to(q_, xalt_, f_, inj_, T, mx_);
+  else extras_->hc_combine(q_, f_, inj_, T, mx_);
   (void)HCD;
 }
 
 // The top 16 (ids, logits) of the MTP head for the given rows of the block's output streams `x` [rows][hc][E] (at most max_logits).
 std::vector<std::pair<std::vector<int32_t>, std::vector<float>>> Engine::mtp_top16(const float* x, const std::vector<int64_t>& row_idx) {
-  const int64_t E = cfg_.n_embd, HC = cfg_.hc, V = cfg_.n_vocab, R = int64_t(row_idx.size());
+  // The draft's head over the first mtp_vocab token ids only (Config::mtp_vocab; the ids of a BPE vocabulary run from the most frequent merges): the
+  // GEMV reads 540 MB of Q8_0 for the full 248k, 1.5 ms of a 3.8 ms pass. A token outside is never drafted; verification is unchanged.
+  const int64_t V = c_.mtp_vocab > 0 ? std::min<int64_t>(cfg_.n_vocab, c_.mtp_vocab / 8 * 8) : cfg_.n_vocab;
+  const int64_t E = cfg_.n_embd, HC = cfg_.hc, R = int64_t(row_idx.size());
   if (R > c_.max_logits) throw std::runtime_error("qwen4 mtp: too many drafting slots at once");
   std::vector<int32_t> idx32(row_idx.begin(), row_idx.end());
   q_.memcpy(lrows_, idx32.data(), size_t(R) * 4);
@@ -143,7 +162,7 @@ std::vector<std::pair<std::vector<int32_t>, std::vector<float>>> Engine::mtp_top
   for (int64_t r0 = 0; r0 < R; r0 += xmx::kFp16Rows) {
     const int64_t rc = std::min<int64_t>(xmx::kFp16Rows, R - r0);
     xmx::quantize(q_, mixed + r0 * E, rc, act_head_);
-    xmx::matmul(q_, act_head_, head_w_, logits_ + r0 * V);
+    xmx::matmul(q_, act_head_, V < cfg_.n_vocab ? xmx::rows_of(head_w_, 0, V) : head_w_, logits_ + r0 * V);
   }
   dflash::topk16(q_, logits_, R, V, tk_sids_, tk_svals_, tk_ids_, tk_vals_);
   std::vector<int32_t> ids(static_cast<size_t>(R * 16));

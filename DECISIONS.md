@@ -5453,6 +5453,59 @@ keys are fp32 (a selection flip changes the attention input; fp16 halves 384 MB 
 (Q5_K) and the BF16 projections of the indexer are the engine's matmuls. (6) The cache policy is true LRU; the real traces (eklow-data/qwen4/picks)
 should be replayed through it for the miss counts a given slot count really gives.
 
+## 2026-12-04 — Qwen 4 35B-A3B's text layer: tokenizer, template, parser and grammar, each equal to llama.cpp 59b71652
+
+Branch `qwen4/text`. The Qwen3.6 text layer of 9548266^ was not brought back as it was: it followed vLLM's reading of the XML dialect,
+and llama-server's is what the replay (109/126) ran through, so every piece here is a port of llama.cpp's own and is gated against its
+chat path (`eklow-chat-oracle`, `eklow-grammar-oracle` on the GGUF) and Hugging Face. Tools: `tools/ref/qwen4/text_gates.sh`.
+
+**What exists.** `QwenTokenizer` reads pre `qwen4`; `chat_qwen4.*` (the template and llama-server's request path), `peg.*` (llama.cpp's
+PEG combinators), `output_parser_qwen4.*` (common/parsers/qwen3-coder.cpp, the message mapper, the session's diffs),
+`tool_schema_qwen4.*` (common/json-schema.cpp), `grammar_text_qwen4.*` (the GBNF llama.cpp builds), `serve/tool_grammar_qwen4.*` (its grammar
+sampler); the tools `eklow-chat-qwen4`, `eklow-parse-qwen4`, `eklow-grammar-test-qwen4`.
+
+**Findings.**
+- The GGUF's template is llama.cpp's `models/templates/Qwen4-35B-A3B.jinja` (11,373 bytes, sha256 50383841...), not Qwen's
+  `tokenizer-compat/chat_template.jinja` (11,897 bytes): an assistant turn is always `<think>REASONING</think>CONTENT` there, where Qwen's writes
+  `<think></think>` for a turn without reasoning at effort off. The port is the GGUF's and refuses other templates by size and FNV-1a.
+- Efforts: llama-server finds the levels low, high, xhigh by rendering; `reasoning_effort` none or off sets `enable_thinking` false and
+  drops the kwarg; minimal, medium and max are refused by the server; any other string reaches the template, which raises. A
+  `chat_template_kwargs` value overrides what the server computed, so `reasoning_effort: off` with kwarg `enable_thinking: true` is effort high.
+  `preserve_thinking` defaults to true (reasoning kept in all turns); false drops it before the last user message.
+- Tokenizer: the qwen35 regex, no NFC (tokenizer-compat has no normalizer), `ignore_merges` (a pre-token that is a token is that token),
+  33 added tokens (all HF-special but the fim, repo and file ones). Vocabulary 248,320 with ids from 248,077 empty (never allowed by the grammar).
+- Reasoning ends at `</think>` and at the `<tool_call>` token (tokens, not text); the parser reads all tools, whatever `tool_choice` names
+  (llama.cpp's foreach_function ignores the allowed names); a parameter's value is the raw text for a string type and JSON for the rest, with
+  Python spellings and single quotes fixed; required parameters may come in any order.
+- llama.cpp quirks that eklow follows, because the gates compare with it: (1) a continued assistant message that is empty leaves the generation
+  prompt out of the prompt; (2) its partial parse of a prefix can read reasoning as content for a token, when the reasoning's closing newline is
+  followed by half a UTF-8 character (the final message is right; llama-server streams that content too; eklow's own deltas never take text back, so
+  the client would see it once: `parse_compare.py` counts those outputs); (3) its grammar sampler is fed the generation prompt's tokens first
+  (`accept_forced`); (4) a tool property name with a backslash makes it write an invalid character class: its sampler refuses the grammar,
+  and the gate checks that eklow's parser refuses the same ones; (5) `tool_choice` named or allowed tools do not narrow the parser or the grammar.
+- Tool schemas: llama.cpp refuses requests whose schema its converter cannot take (not an object, a false schema, an integer bound
+  that overflows, an unknown type, ...); the renderer raises the same, after the template, as the server does.
+
+**Gates (all 0 differences unless said).**
+- Tokenizer: llama.cpp's 71 strings in both modes, its 51 rendered prompts, 19,686 tokenizations of the corpus; Hugging Face's
+  tokenizer-compat on 9,843 strings (524 repository files, slices, edge cases, 5,000 random) and 592 decode sequences x 2; the pre-tokenizer on every
+  code point (1,112,063 x 39 contexts = 43.4 million strings).
+- Template and request path: Q0's 68 cases, 10,988 fuzzed requests (efforts, kwargs, tools, continuation, tool-result order) against the oracle:
+  prompt, generation prompt, grammar text, ids, error presence and the template's error text; 1 difference (below). 300 requests with special-token text:
+  eklow's ids are the prompt around llama.cpp's plain tokens. HF's Python Jinja2 renders 6,162 of 7,233 identical; the rest are explained
+  (integers past 64 bits, kwargs that are objects, float spelling). 972 real fiona requests (the replay's conversations, tools, 4 efforts, up to 195,905 prompt tokens): equal.
+- Parser: Q0's outputs and 1,000 random outputs under each of 19 requests, 19,042 outputs: final message and the per-token diffs equal,
+  llama.cpp's own exceptions (4,439 outputs) reproduced; 600 real assistant turns (530 calls) written as the model writes them: equal.
+- Grammar: text equal on 11,000+ requests; the engine against the grammar sampler over 233 requests (1,130 grammars, 16,950 sequences: valid, mutated, random walks),
+  789,252 steps, 156 billion ids compared, 0 set, accept or end differences; check-vocab 248,320 tokens.
+
+**Open.** (1) A float constant (enum, const) in a tool schema where nlohmann's Grisu2 writes 17 digits for a double whose shortest is 16
+(1 in 11,000 fuzzed requests; real schemas use short decimals): the grammar text then differs in that constant. (2) The grammar engine is generic
+(llama.cpp's stacks, interned and memoized): the first allowed set of a state costs a pass over the vocabulary; nothing serves it yet. (3) The parser reparses the whole
+output after each token as llama.cpp does (linear per token); fine for turns of thousands of tokens, to be made incremental if the server shows it. (4) Images:
+the media marker becomes `<|vision_start|><|image_pad|><|vision_end|>` (mtmd's chunk), untested without an mmproj; the vision worker confirms. (5) Wiring into the server
+(Nix, the scheduler) is not done.
+
 ## 2026-12-03 — Qwen 4 Q2: QSA wired into the engine, free-running against Q0
 
 `kernels/qsa.*` (qwen4/kernels a8ba4cb, 2e8530f cherry-picked) is the whole attention block of the ten full layers: `Extras::attention` now gets the stacked
@@ -5982,6 +6035,21 @@ the snapshot-rewind-regenerate check bit for bit (the numbers moved a little fro
 argmax against the host reference (worst rel 0.15, mean 0.021), `accept` on gsm8k-00..02 and house-01 at k = 1 / 2 / 3: 1.92 / 2.50 / 2.70 tokens a verify
 (gsm8k k=3 2.85 / 2.84 / 2.82 against MTP's own 2.80 / 2.84 / 2.82; house-01 2.42 against 2.45), 36.1 / 37.4 / 34.7 tokens a second.
 
+## 2026-12-04 — Qwen 4 Q4: the functional sign-off through the server (qwen4/q3 with qsa-acc and MTP merged, head 435aafd)
+
+`eklow-server` with production's arguments (two slots, pool 300,000, `profile-real.json`, EmbeddingGemma 2 with its projector and the reranker beside it) plus `--mtp --mtp-k 1` and
+`--mmproj` (images up to 1,024 tokens): 9.12 GiB of weights on the card, 6,937 experts on the CPU. Checks first: `serve_test_qwen4.py` all ok, `mtp_check_qwen4.py lossless`
+(150 requests each, temperature 1) chi-square 6.5 on 5 degrees of freedom, a picture and a second turn about it (1,002 of 1,062 prompt tokens from the slot, speculation in the usage).
+
+**The private sandboxed replay, set 1 x 6 (8 moments, effort high by default, one 45-minute session): 44 of 48 pass, no failed request** (503 requests; none ended by an error
+or a sampling, grammar or draft failure; the first attempt lost its first three episodes to my SSH tunnel, not to the server). Read by hand, the four failures are the model's, of the
+kinds the llama.cpp run showed: a reminder asked for in Eastern time set at the same hour Central (1), a workout logged in a new file of the model's own instead of the shared workout log (2),
+a recommendation edit that put a watched title first (1). Qwen 4 on llama.cpp (4090, no draft) scored 109/126 over all moments (86.5%); set 1 here is 91.7%, a sample of 48.
+Through the server: **93.4% of prompt tokens from the slot or a snapshot** (352 requests logging decode, 2.80M prompt tokens, 2.62M cached); an episode took 8-62 s by moment (median of
+medians ~22 s); **MTP at k=1: 89.3% of drafted tokens accepted = 1.89 tokens a verify** (per-request median 1.96; the engine's loop measured 1.93 on house prompts at greedy, 1.80 at
+temperature 1 on llama.cpp); decode median 27 tok/s over requests that include the tool-call grammar's turns and 10-60-token tool calls (a 500-token reply decoded at 35 tok/s);
+prefill of a cold 10-16k tail 350-380 tok/s. The rest of the replay (all 21 moments x 6, the optimized build) is later.
+
 ## 2026-12-04 — Qwen 4: QSA on the matrix units, verify rows together, the card bytes QSA holds (branch qwen4/opt-qsa)
 
 From qwen4/server 435aafd, on fiona (A770M, the card shared under `~/eklow-perf/gpu.lock`, other workers' CPU load beside: step times of the whole engine were 3-4x their quiet values
@@ -6067,3 +6135,108 @@ Still queued when this was written: deep (with and without `EKLOW_QSA_STAGE_BLOC
 - **Select over several work-groups** (`select_multi`: pass A a work-group a (row, 4,096-score slice) takes the sample threshold and appends the candidates; pass B a radix over them, the whole row when they are too few or too many): n = 75,000 105 -> 43 us; used for R <= 4 rows past 16,384 blocks (a 300k decode layer saves ~80 us; at 12k-33k the single group is as fast).
 - **Overlapped staging** (`EKLOW_QSA_OVERLAP=1` / `QsaConfig::overlap_stage`: a second stage buffer and queue, the next QSA layer's earlier K/V come in while this layer's other work runs; +100 MiB): `attn` of the 12k prompt 1.75 s with, 1.75 / 1.72 s without; deep 5.14 with, 5.18 without. No gain, off by default.
 - **Engine level, `--chunk 4096 --profile`, final binary**: long (12k) `attn` 2.09 s (1.72-1.84 s before this round, 5.23 s on 435aafd), deep (33k) 5.27 s (5.14-5.69 before, 14.95 s on 435aafd). The 12x faster scores do not show in the stage time: the stage's ~0.65 s a 4,096-chunk at 33k is more than the kernels sum to (~0.3 s: attend 20 ms, scores ~2, select ~3-6, prep 2.3, stage copy 4.4 ms a layer), so something outside these kernels (the projections, `copy`/sync points, host submission under the other workers' CPU load) is the rest, and the next step is a per-kernel timeline of one 4,096-chunk layer in the engine, not more QSA kernels. Run-to-run spread of the stage time is +-0.3 s here.
+## 2026-12-04 — Qwen 4 decode, first round (branch qwen4/opt-decode): where a token goes, and what moved it
+
+**Method.** Engine level: `eklow-engine-run-qwen4 --gen 31` (llama.cpp's greedy tokens fed one row a step after the 12k prompt, production's placement:
+`profile-real.json`, `EKLOW_PLACEMENT_FREE_MB=8870` standing in for the side models, 3,829 of 10,240 trunk experts hot, 8 CPU threads), and
+`--ab OPTS --rounds N`: one process, the snapshot after the prompt, then per round the options off and on, restored between (so the two sides share the
+placement, the clocks and the CPU's noise; `tools/bench/qwen4-decode-ab.sh`). Tools added: `EKLOW_TRACE=1` (Level Zero tracing layer; v1 adapter only, the
+v2 adapter shows nothing but copies), `EKLOW_STEP_TIMING`, `EKLOW_HOST_PROFILE` (the host's time per stage with no waits), `eklow-decode-bench`
+(`gemv` with cold weights cycled past the 16 MB L2, `hc`, `sample`, `grammar`), memory logs under `EKLOW_PLACEMENT_LOG`.
+
+**Where a 42 ms token goes** (v1 trace of 1,162 commands, 46.6 ms with the tracer; each command's time includes the gap before it):
+host waits on the card's routing 15.8 ms and spends 6.0 ms on the CPU experts (EKLOW_STEP_TIMING), the rest is host submission and QSA; the cold-row add
+alone absorbs 4.5 ms (36 x 126 us: the card waiting for the CPU's rows), `(copy)` 63 x 72 us = 4.5 ms (QSA's host K/V traffic), the big Q8_0 GEMVs 6.6 +
+1.9 ms (qkvz and attention qkv at 166 us: 160 GB/s), the hyper-connection mixes 5.2 ms (81 x 64 us in the step, 33 us alone), the hot experts ~6 ms, the head
+1.5 ms (350 GB/s, the card's real bandwidth), about 100 small kernels of 10-20 us (quantize 101, matmul_f32 110, route 40, add_gated 40, geglu 40...). Host
+side, with the CPU experts skipped: submitting the layers takes ~32 ms, of which QSA's `attn` stage (10 layers) is most: its per-layer host work and waits
+stall the pipeline. **Two-row (verify) steps**: the tracer shows QSA's `stage_kernel` at 1,668 us x 10 = 16.7 ms of a 67 ms step (verify rows pay a stage of the
+K/V blocks every attention layer) and the hc second kernel at R = 2 66 us x 81 = 5.3 ms: the second row of a verify block costs 12-16 ms, which is why
+k = 1 gives 1.4x, not 1.9x. The stage is opt-qsa's.
+
+**Measured** (interleaved A/B, 12k, medians of 4-5 rounds x 31 steps; same placement; top-1 and KL unchanged within noise):
+
+| change | step time | note |
+|---|---|---|
+| one-row Q8_0 GEMVs at 16,384 threads, not 4,096 (`xmx::g_q8_threads1`) | 42.26 -> 41.22 ms (+2.5%) | qkvz 119 -> 77 us, attention qkv 80 -> 59 us alone; 2-4 rows already fine (default 8,192) |
+| the combine folded into the next mix (`hc_fuse`, 2 launches in place of 3, x ping-pong) | 44.35 -> 44.19 (+0.4%) | 81 launches fewer, no visible gain |
+| the shared expert queued before the host waits for the cold rows (`shared_early`) | 40.72 -> 41.36 (-1.6%), earlier run +0.1% | no gain: the CPU path, not the shared expert, is on the critical path |
+| hc second kernel with a sub-group a stream (`up4`) | 33.2 -> 32.5 us alone (1 row), 53.2 -> 54.1 (2 rows) | not worth it; kept switchable (`hc::g_up4`), outputs agree to 6e-8 |
+| route + pack_host in one launch, route unrolled (`route_pack`) | with up4: +1.0% | within noise alone |
+| all five | 42.01 -> 41.00 ms (+2.5%) | q8_threads is the whole gain |
+| 1 GiB more card memory for experts (`EKLOW_PLACEMENT_FREE_MB` 8870 -> 9894: 3,829 -> 4,324 hot) | 42.47 -> 40.68 ms (-4.2%) | **~1.8 ms a GiB, ~470 experts a GiB** |
+| `--cpu-threads` 12 and 16 (fiona shared with other workers' CPU jobs) | 72 and 238 ms | oversubscription; not usable as measured, 8 stays |
+
+**Placement memory** (production's shape, EKLOW_PLACEMENT_LOG): 12,052 MB free when the engine starts (side models and the QSA/hyper-connection/n-gram Extras
+took ~4.2 GB), dense weights 2,885 MB (9,167 free), step workspace for max_batch 2,048 437 MB (8,730 free), experts 7,706 MB (3,563 hot), 1,024 MB margin left
+(1,086 MB free after). The MTP block's 256 experts are all cold (its profile row is the trunk's average, which sorts last): its draft pass runs 8 experts a
+token on the CPU. The 1 GiB margin is the one soft lump; the step-by-step minimum of free memory under traffic is logged ("a new low") to size it.
+
+**Draft head.** The MTP pass's enorm/hnorm kernel ran one work-item a (pair, stream) walking 2,048 elements three times; now a work-group of 256. The draft's
+head (540 MB Q8_0, 1.5 ms of a 3.8 ms pass) can run over the first N token ids only (`EKLOW_MTP_VOCAB`, `Config::mtp_vocab`; off by default until its
+acceptance is measured: `eklow-engine-mtp-qwen4 accept`).
+
+**Server side of decode (sampler, grammar).** The lead's log shows `sample 6.3 ms` a step with tool grammars. `Sampler::distribution` over a row costs 0.26 ms
+(no grammar) and 0.8 ms with a grammar allowing 96% of the vocabulary (eklow-decode-bench sample): it is not that. The cost is the grammar's first pass over the
+248k vocabulary in a state not met before, 18-23 ms each for a free-text state (cold `allowed()`; cached by state afterwards), run on the engine thread. The pass
+now skips the token-element checks when no stack has one and uses a table of next set per (set, ASCII code point): 22.9 -> 18.4 ms, same sets (hash equal);
+`EKLOW_GRAMMAR_LOG=1` logs each cold pass. The sampler's heap pass now also serves grammar-allowed sets (top-k over the allowed ids instead of sorting 240k), and
+the verify's refusal test uses binary search. A cold pass every few steps explains the 6 ms mean; the next step is a per-vocabulary token trie or a bit mask
+per (state, first code point) so a free-text state costs a fraction of a pass, or computing the next states' sets on a spare thread while the card works.
+
+**Left.** QSA's stage on verify rows (16 ms) and per-layer host stalls (opt-qsa); the CPU path of the cold experts (150 us a layer, DRAM-bound) and its sync
+(4.5 ms of card idle); placement margin and workspace (1.8 ms a GiB); a fused shared expert (2 kernels in place of 7) would not show while the CPU path leads.
+
+## 2026-12-04 — Inkling 2 Mini leaves eklow (branch rm-inkling)
+
+The owner moved fiona to Qwen 4 35B-A3B ("get this inkling shit out of here"). 75b697e is the last commit with Inkling (and what
+/etc/nixos still pins, so that a rollback stays possible); this branch is main's tree without it: 56 files deleted, ~16,000 lines out.
+
+**What went.** The model (`src/model/inkling2.*`, `vision_inkling2v.*`), the engine (`engine_inkling.*`), the text layer
+(`tokenizer_inkling`, `chat_inkling`, `output_parser_inkling`, `inkling_mode.hpp`, `unicode_case_tables.hpp` with its generator), the server
+path (`openai_inkling`, `scheduler_inkling`, `tool_grammar_inkling`, the `inkling2_loop` branch of `tools/server/main.cpp` with
+`--step-tokens`, `--loopcd`, `--checkpoints`, `--cpu-max-tokens`, and the v2 adapter switch), the vision preparation (`image/inkling_image.*`), the
+kernels only it used (`kernels/inkling_fast.*`: depth mix, short convolutions, heads, control, route; `kernels/ref_inkling.*`;
+`xmx_fused.hpp`/`xmx_fused_q8.cpp`, whose `xmx::matmul_fused` only Inkling's engine called; the attention's Bias overload with the sink and
+the head-128 segment kernels, `bias_table*`, the scratch's lent memory, and the group-3 head-128 case of `attend`), the tools
+(`eklow-engine-run-inkling`, `-chat-inkling`, `-parse-inkling`, `-grammar-test-inkling`, `-inkling-fast-test`, `-inkling-vision-test`, the
+`--inkling` cases of `eklow-attn-test` and `eklow-qfmt-test`, Inkling's half of `eklow-ref-run` and `eklow-tok`), `tools/ref/inkling/`,
+`nix/oracle-inkling.nix`, the Nix packages `inkling-2-mini`, `-mmproj` and `-dflash2`, the module's examples and descriptions,
+`data/inkling-2-mini-experts.json` and `docs/bench/inkling-readme-2026-11-26`.
+
+**What stayed, because Qwen 4 or Bolt runs it.** Moved out of Inkling's files: the four small kernels Qwen 4's engine and MTP head called
+(`gate`, `matmul_f32`, `gather_rows`, `pack_host`) are `kernels/step_ops.*` (namespace `eklow::step`; `engine_qwen4.cpp` and `mtp_qwen4.cpp`
+change one `#include` and the `namespace ik = ...` line each, nothing else), and llama.cpp's JSON reader and `jinja_tojson`, which Qwen 4's
+template and server use, are `text/llama_json.*` (out of `chat_inkling`). Kept as they are: `kcopy`, `moe.*`, `src/cpu/*`, the DFlash infrastructure,
+the Qwen3-VL tower, `xmx_fmt`, and the attention kernels Bolt, EmbeddingGemma 2, the reranker and the DFlash drafts run (the check below).
+
+**Gates that used Inkling's file.**
+- `eklow-moe-test` (Inkling's experts against `ref::inkling` ops, its router): dropped; `eklow-moe-qwen4-test --gguf Qwen4...-00001-of-00002.gguf` is the
+  MoE gate on Qwen 4's file (the card's formats, and with `--hot` the CPU's int8 path and their sum). `moe::rebase` has no test of its own any more.
+- `eklow-cpu-expert-test` (one Inkling expert on the CPU against fp32, NVFP4/Q5_K/Q8_0, layers 0-23): dropped; `eklow-moe-qwen4-test --hot 0,...` runs the
+  CPU path on Qwen 4's real layers (Q4_K, IQ4_XS, Q5_K, Q6_K). The NVFP4 GEMV (`src/cpu/nvfp4.*`) now has no test.
+- `eklow-attn-test --inkling` and `eklow-inkling-fast-test`: dropped with the kernels they tested.
+- `eklow-qfmt-test --inkling` (Inkling's shapes, the fused quantize + GEMV): dropped; its `--check`, `--bench` and `--gemm` on Bolt's shapes stay.
+- `eklow-dflash-test`: untouched (it takes the draft and target the caller names; it never read Inkling's file).
+
+**Left in files three branches edit** (qwen4/opt-prefill, opt-qsa, opt-decode: `moe.*`, `src/cpu/*`, `dflash2*`), to go once they merge: NVFP4 (the card's
+GEMM/GEMV format and `cpu/nvfp4.*`, `QType::NVFP4`), SITU (`situ_beta > 0`) and `moe::rebase` in `kernels/moe.*` / `cpu/expert.*`, and the non-plain DFlash 2
+draft's Inkling forms (`tok_norm`, `softcap_post`, `target_ids`) in `model/dflash2*`. Comments that name Inkling as history stay.
+
+**Docs.** README.md, STATUS.md and DESIGN.md now say what eklow serves (Qwen 4 35B-A3B, Bolt's path, the side models); the numbers in the README are the
+sign-off's of 2026-12-04, before the optimization branches.
+
+**Checks** (fiona, the tree built there with a fresh build dir, every target; card jobs one at a time under `gpu.lock`, each at most 9 minutes):
+- `nix build path:.#default` builds (the package installs no Inkling binary and only `qwen4-35b-a3b-experts.json` under `share/eklow`), and a NixOS evaluation of
+  an instance with `qwen4-35b-a3b` (first shard, mmproj, profile, `kvPool = 300000`, `mtp = 1`) beside a Bolt instance gives the expected `eklow-server` command lines (Qwen 4: `--mtp --mtp-k 1 --mmproj ... --kv-pool 300000 --expert-profile ...`).
+- Kernels on the card: `eklow-moe-qwen4-test` on Qwen 4's file (layers 0 and 20 at 1-512 tokens, and layer 3 with `--hot 100,0` and CPU alone) all ok, CPU rel L2
+  median 1.1-1.2e-2 as before; `eklow-qsa-test` (random, and with the real file) and `eklow-qsa-mrope-test` all within tolerance; `eklow-hc-test`, `eklow-ple-test` within
+  tolerance; `eklow-qfmt-test --check` no failure. `eklow-attn-test` after dropping Bias, the sink and the head-128 segments: the Qwen 3.x / 26B kinds (sliding, global, int8,
+  with images) rel L2 1e-4 to 9e-3 as before, and Bolt's kinds with `--heads 8` (bolt-sliding, bolt-global, bolt-global8) pass; the default run ends with "no kernel for head_dim 256,
+  group 8" at its first Bolt kind, which needs `--heads 8` and did so before this change (the attn-test comment says it).
+- Host: `eklow-spec-test`, `eklow-keepalive-test`, `eklow-prefix-store-test`, `eklow-qwen4-image-pos-test` pass.
+- Servers from the build: `tools/server/serve_test_qwen4.py` against `eklow-server` on Qwen 4 (two slots, pool 300,000, `profile-real.json`, `--mtp --mtp-k 1`, port 18091): all ok
+  (including the efforts, tool calls, stop strings, two at once, cancel, prefill-only, end of turn under the grammar x8; speculation in the usage 71 of 95 drafts accepted). Bolt
+  with its DFlash draft: a whole chat plain and with the draft answers the same text, and a streamed tool-using request streams reasoning.
+- Not run: the Q0 dumps through `eklow-engine-run-qwen4` and the DFlash gates (neither's code changed beyond two `#include`/namespace lines and the 
+  attention's removed path), the replay, and the packaged server on the card.

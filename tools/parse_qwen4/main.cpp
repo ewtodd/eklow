@@ -13,7 +13,7 @@
 #include "core/json.hpp"
 #include "core/json_value.hpp"
 #include "model/gguf.hpp"
-#include "text/chat_inkling.hpp"
+#include "text/llama_json.hpp"
 #include "text/chat_qwen4.hpp"
 #include "text/output_parser_qwen4.hpp"
 #include "text/tokenizer_qwen.hpp"
