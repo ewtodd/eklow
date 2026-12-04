@@ -6309,3 +6309,9 @@ Checks (fiona, production's arguments plus `--mtp --mtp-k 1 --mmproj`, port 1809
 requests with different user messages: the second 10,508 cached of 10,528; its answer "Rome" equals a fresh server's, `--snap-cold`, which sends only that request cold at temperature 0);
 `mtp_check_qwen4.py lossless --n 150`: chi-square 7.1 on 5 degrees of freedom (critical ~10); `qwen4_decode.py --kb 48` (12,253-token prompt): request 0 48.3 s cold, requests 1-5 cached 12,225
 tokens each (1.6-4.6 s). Not tested: images in the final message (the position mapping is by construction), a run of many conversations against the eviction order.
+
+**Re-baseline on qwen4/opt-int ff15697 (attention hook fixed; same loaded fiona), engine, 12k, staging on:** chunks of 4,096 11.8-11.9 s (~1,010 tok/s; 4,555 experts on the
+card), 8,192 9.76 s (~1,230 tok/s; 3,609). Stage seconds over the prompt at 4,096 / 8,192: moe cold (cold ffn plus the copy's tax) 4.25 / 3.30, gdn 1.46 / 1.32, hc_mix 1.23 /
+1.15, moe hot 0.93 / 0.84, hc_combine 0.82 / 0.70, router 0.63 / 0.57, attn (qkv + qsa + o) 1.0 / 0.95, shared 0.37 / 0.33. `eklow-moe-qwen4-test` (layers 0,3,20; 8/512/2048
+tokens): all ok. Server, --batch 4096 --chunk 4096, first cold 12,253-token prompt after start: 608 tok/s (includes the first-use kernel compile; the later requests were
+prefix hits on this build), decode 31.5-34 tok/s; the earlier build's repeated cold prompts: 880-890.
