@@ -1174,6 +1174,7 @@ int main(int argc, char** argv) {
         r->grammar = std::move(cr.grammar);
         r->images = std::move(cr.images);
         r->mode = std::move(cr.mode);
+        r->snap_at = cr.snap_at;
         r->tag = serve::gemma4::new_completion_id();
         try {
           qsched->submit(r);

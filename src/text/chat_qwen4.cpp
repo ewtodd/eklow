@@ -898,6 +898,17 @@ Qwen4Chat render_qwen4_request(const Value& raw, bool allow_image) {
   chat.parts = render_qwen4(messages_json, tools_json, vars, add_generation_prompt && cont == Cont::None, &effort);
   const bool off = effort == "off";
 
+  // The conversation before the final message (no generation prompt), for a snapshot there: only when nothing is continued (so the
+  // final message is not an assistant's). The caller checks it is a prefix of the prompt.
+  if (cont == Cont::None && msgs.size() >= 2) {
+    std::vector<Value> head(messages_json.items().begin(), messages_json.items().end() - 1);
+    try {
+      chat.prefix_parts = render_qwen4(Value::array(std::move(head)), tools_json, vars, false);
+      chat.has_prefix = true;
+    } catch (const ChatError&) {
+    }
+  }
+
   // The generation prompt: what the template adds for the model's turn (without a continuation it is in the prompt).
   chat.generation_prompt = std::string("<|im_start|>assistant\n<think>") + (off ? "</think>" : "");
   chat.generation_parts = {{chat.generation_prompt, false}};
@@ -927,9 +938,10 @@ Qwen4Chat render_qwen4_request(const Value& raw, bool allow_image) {
 
   if (allow_image) {
     // mtmd: each media marker becomes <|vision_start|>, the image's pad tokens and <|vision_end|>
-    std::vector<ChatPart> out;
     const std::string repl = std::string("<|vision_start|>") + kQwen4ImagePad + "<|vision_end|>";
-    for (const auto& p : chat.parts) {
+    auto expand = [&](const std::vector<ChatPart>& in) {
+    std::vector<ChatPart> out;
+    for (const auto& p : in) {
       size_t at = 0;
       for (size_t f; (f = p.text.find(kMediaMarker, at)) != std::string::npos;) {
         if (f > at) out.push_back({p.text.substr(at, f - at), p.input});
@@ -938,7 +950,10 @@ Qwen4Chat render_qwen4_request(const Value& raw, bool allow_image) {
       }
       if (at < p.text.size()) out.push_back({p.text.substr(at), p.input});
     }
-    chat.parts = std::move(out);
+    return out;
+    };
+    chat.parts = expand(chat.parts);
+    if (chat.has_prefix) chat.prefix_parts = expand(chat.prefix_parts);
   }
   return chat;
 }

@@ -48,6 +48,7 @@ struct ChatRequest {
   std::vector<std::string> stop;
   std::vector<ImageInput> images;
   bool stream = false, include_usage = false;
+  int64_t snap_at = 0;           // where the final message starts in the prompt (a snapshot position), 0: none
   bool no_draft = false;  // "speculative": false or 0
 };
 
