@@ -26,6 +26,11 @@ class KernelExtras final : public Extras {
   void hc_head(sycl::queue& q, const float* x, int64_t n, float* cur) override;
   void attention(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* qkv, float* att) override;
   void release(int slot) override;
+  void reserve(const std::vector<Rows::Span>& chunks) override;
+  int64_t free_positions() const override;
+  std::unique_ptr<State> snapshot(int slot, int64_t pos) override;
+  void restore(int slot, const State* s, int64_t pos) override;
+  void truncate(int slot, int64_t pos) override;
 
  private:
   sycl::queue& q_;
@@ -40,6 +45,14 @@ class KernelExtras final : public Extras {
   ple::Scratch pscratch_;
   std::vector<std::vector<int32_t>> last_;  // per slot: the tokens before the next chunk, newest first (ngram - 1), -1 for none
   model::PleParams pp_;
+  // Q3: every token of a slot (the history of its n-gram ids), and the last verify block's rows for a rollback: the conv history before it and its
+  // normed rows (kernels/ple.hpp), from which the history after any of its rows is the last 9 of the two
+  std::vector<std::vector<int32_t>> toks_;
+  std::vector<float*> vprev_, vnorm_;  // per slot: [9][8192], [kMaxVerify][8192] on the card
+  std::vector<int64_t> vstart_, vn_;
+  float* vcat_ = nullptr;
+  static constexpr int kMaxVerify = 16;
+  struct KState;
   std::unique_ptr<model::PleTable> table_;
   float* emb_host_ = nullptr;  // pinned [rows][2048]
   float* emb_dev_ = nullptr;

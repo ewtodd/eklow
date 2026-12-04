@@ -42,6 +42,16 @@ KernelExtras::KernelExtras(sycl::queue& q, const model::Qwen4Model& m, int n_slo
     pscratch_ = ple::alloc_scratch(q, max_rows);
     pp_ = model::PleParams::from_config(c);
     last_.assign(size_t(n_slots), std::vector<int32_t>(size_t(pp_.ngram - 1), -1));
+    toks_.assign(size_t(n_slots), {});
+    vstart_.assign(size_t(n_slots), 0);
+    vn_.assign(size_t(n_slots), 0);
+    auto dev = [&](int64_t floats) {
+      float* p = sycl::malloc_device<float>(size_t(floats), q);
+      if (!p) throw std::runtime_error("qwen4 extras: out of device memory");
+      return p;
+    };
+    for (int s = 0; s < n_slots; ++s) vprev_.push_back(dev(int64_t(ple::kHist) * 8192)), vnorm_.push_back(dev(int64_t(kMaxVerify) * 8192));
+    vcat_ = dev(int64_t(ple::kHist + kMaxVerify) * 8192);
     table_ = std::make_unique<model::PleTable>(m, table_shard, ple_threads);
     emb_host_ = sycl::malloc_host<float>(size_t(max_rows) * ple::kInDim, q);
     emb_dev_ = sycl::malloc_device<float>(size_t(max_rows) * ple::kInDim, q);
@@ -60,6 +70,9 @@ KernelExtras::~KernelExtras() {
     ple::free_weights(q_, pw_);
     for (auto& s : pstate_) ple::free_state(q_, s);
     ple::free_scratch(q_, pscratch_);
+    for (float* p : vprev_) sycl::free(p, q_);
+    for (float* p : vnorm_) sycl::free(p, q_);
+    sycl::free(vcat_, q_);
     if (emb_host_) sycl::free(emb_host_, q_);
     if (emb_dev_) sycl::free(emb_dev_, q_);
   }
@@ -73,11 +86,25 @@ void KernelExtras::ple(sycl::queue& q, int layer, const Rows& rows, float* x) {
       std::fill(hist.begin(), hist.end(), -1);
       ple::reset_state(q, pstate_[size_t(c.slot)]);
     }
+    auto& tk = toks_[size_t(c.slot)];
+    tk.resize(size_t(c.start_pos), -1);  // (a test's skip() leaves holes)
+    if (c.verify) {
+      if (c.n > kMaxVerify) throw std::runtime_error("qwen4 extras: a verify block of more than 16 rows");
+      q.memcpy(vprev_[size_t(c.slot)], pstate_[size_t(c.slot)].hist(), size_t(ple::kHist) * 8192 * 4);
+    }
     std::vector<int64_t> ids(size_t(c.n * pp_.n_heads));
     model::ple_rows(pp_, rows.token.data() + c.row0, c.n, hist.data(), ids.data());
     table_->gather(ids.data(), int64_t(ids.size()), emb_host_);
     q.memcpy(emb_dev_, emb_host_, size_t(c.n) * ple::kInDim * sizeof(float));
     ple::forward(q, pw_, pstate_[size_t(c.slot)], emb_dev_, x + c.row0 * ple::kDim, c.n, pscratch_);
+    if (c.verify) {
+      q.memcpy(vnorm_[size_t(c.slot)], pscratch_.normed, size_t(c.n) * 8192 * 4);
+      vstart_[size_t(c.slot)] = c.start_pos;
+      vn_[size_t(c.slot)] = c.n;
+    } else {
+      vn_[size_t(c.slot)] = 0;
+    }
+    tk.insert(tk.end(), rows.token.begin() + c.row0, rows.token.begin() + c.row0 + c.n);
     // the tokens before the next chunk, newest first
     std::vector<int32_t> all(rows.token.begin() + c.row0, rows.token.begin() + c.row0 + c.n);
     std::vector<int32_t> nh(hist.size(), -1);
@@ -108,8 +135,68 @@ void KernelExtras::release(int slot) {
   if (ple_layer_ >= 0) {
     std::fill(last_[size_t(slot)].begin(), last_[size_t(slot)].end(), -1);
     ple::reset_state(q_, pstate_[size_t(slot)]);
+    toks_[size_t(slot)].clear();
+    vn_[size_t(slot)] = 0;
   }
   if (qsa_) qsa_->release(slot);
+}
+
+void KernelExtras::reserve(const std::vector<Rows::Span>& chunks) {
+  if (qsa_) qsa_->reserve(chunks);
+}
+
+int64_t KernelExtras::free_positions() const { return qsa_ ? qsa_->free_positions() : INT64_MAX; }
+
+// A slot's state in host memory: the n-gram embedding's conv history and tokens, and QSA's state.
+struct KernelExtras::KState final : Extras::State {
+  std::vector<float> hist;
+  std::vector<int32_t> last, toks;
+  std::unique_ptr<Extras::State> qsa;
+  uint64_t host_bytes() const override { return hist.size() * 4 + last.size() * 4 + toks.size() * 4 + (qsa ? qsa->host_bytes() : 0); }
+};
+
+std::unique_ptr<Extras::State> KernelExtras::snapshot(int slot, int64_t pos) {
+  auto s = std::make_unique<KState>();
+  if (ple_layer_ >= 0) {
+    s->hist.resize(size_t(ple::kHist) * 8192);
+    q_.memcpy(s->hist.data(), pstate_[size_t(slot)].hist(), s->hist.size() * 4).wait();
+    s->last = last_[size_t(slot)];
+    s->toks = toks_[size_t(slot)];
+  }
+  if (qsa_) s->qsa = qsa_->snapshot(slot, pos);
+  return s;
+}
+
+void KernelExtras::restore(int slot, const State* st, int64_t pos) {
+  auto* s = static_cast<const KState*>(st);
+  if (ple_layer_ >= 0) {
+    q_.memcpy(pstate_[size_t(slot)].hist(), s->hist.data(), s->hist.size() * 4).wait();
+    last_[size_t(slot)] = s->last;
+    toks_[size_t(slot)] = s->toks;
+    vn_[size_t(slot)] = 0;
+  }
+  if (qsa_) qsa_->restore(slot, s->qsa.get(), pos);
+}
+
+void KernelExtras::truncate(int slot, int64_t pos) {
+  if (ple_layer_ >= 0) {
+    auto& tk = toks_[size_t(slot)];
+    if (pos > int64_t(tk.size())) throw std::runtime_error("qwen4 extras: truncate past the slot's length");
+    if (pos < int64_t(tk.size())) {
+      const int64_t a = pos - vstart_[size_t(slot)];
+      if (vn_[size_t(slot)] == 0 || a < 0 || int64_t(tk.size()) != vstart_[size_t(slot)] + vn_[size_t(slot)])
+        throw std::runtime_error("qwen4 extras: only the last verify block can be rolled back");
+      // the history after the block's first a rows: the last 9 of (the history before the block, its first a normed rows)
+      q_.memcpy(vcat_, vprev_[size_t(slot)], size_t(ple::kHist) * 8192 * 4);
+      if (a > 0) q_.memcpy(vcat_ + int64_t(ple::kHist) * 8192, vnorm_[size_t(slot)], size_t(a) * 8192 * 4);
+      q_.memcpy(pstate_[size_t(slot)].hist(), vcat_ + a * 8192, size_t(ple::kHist) * 8192 * 4);
+      tk.resize(size_t(pos));
+      auto& last = last_[size_t(slot)];
+      for (size_t i = 0; i < last.size(); ++i) last[i] = pos - 1 - int64_t(i) >= 0 ? tk[size_t(pos - 1 - int64_t(i))] : -1;
+      vn_[size_t(slot)] = 0;
+    }
+  }
+  if (qsa_) qsa_->truncate(slot, pos);
 }
 
 }  // namespace eklow::engine::qwen4

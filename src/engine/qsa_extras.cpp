@@ -40,7 +40,8 @@ xmx::Weight bf16_matrix(sycl::queue& q, const gguf::Tensor& t) {
   return w;
 }
 
-constexpr int kBatch = 256;  // prefill queries a batch (its scores: [kBatch][stride] floats)
+constexpr int kBatch = 256;
+constexpr int kHist = 32;  // raw indexer keys kept per (layer, slot) for rollbacks  // prefill queries a batch (its scores: [kBatch][stride] floats)
 
 struct LayerState {
   int layer = -1;
@@ -51,6 +52,7 @@ struct LayerState {
   std::vector<Cache> cache;  // per slot
   std::vector<Indexer> idx;  // per slot
   std::vector<int32_t> step; // per slot
+  std::vector<float*> hist;  // per slot: the indexer's last kHist raw keys by position % kHist (a rollback restores the ring from them)
 };
 
 class Qsa final : public Extras {
@@ -82,6 +84,9 @@ class Qsa final : public Extras {
           reset_cache(q, s.cache.back());
           s.idx.push_back(alloc_indexer(q, s.pooled));
           s.step.push_back(0);
+          s.hist.push_back(sycl::malloc_device<float>(size_t(kHist) * kIdxDim, q));
+          if (!s.hist.back()) throw std::runtime_error("qwen4 qsa extras: out of device memory");
+          q.memset(s.hist.back(), 0, size_t(kHist) * kIdxDim * 4);
         }
         layer_index_[l] = int(layers_.size());
         layers_.push_back(std::move(s));
@@ -91,6 +96,8 @@ class Qsa final : public Extras {
       ptab_host_.emplace_back();
     }
     for (int64_t p = pages_ - 1; p >= 0; --p) free_.push_back(int32_t(p));
+    refs_.assign(size_t(pages_), 0);
+    written_.assign(size_t(c.n_slots), 0);
     const int64_t R = c.max_rows;
     qfull_ = dev(R * 8192), k_ = dev(R * 512), v_ = dev(R * 512), kraw_ = dev(R * 128), qraw_ = dev(R * 512);
     qo_ = dev(R * 4096), go_ = dev(R * 4096);
@@ -115,6 +122,7 @@ class Qsa final : public Extras {
       sycl::free(s.pooled, q_);
       for (auto& c : s.cache) free_cache(q_, c);
       for (auto& i : s.idx) free_indexer(q_, i);
+      for (auto h : s.hist) sycl::free(h, q_);
     }
     for (auto p : ptab_dev_) sycl::free(p, q_);
     for (void* p : owned_) sycl::free(p, q_);
@@ -128,12 +136,124 @@ class Qsa final : public Extras {
   void hc_head(sycl::queue&, const float*, int64_t, float*) override { no("hc_head"); }
 
   void release(int slot) override {
-    for (int32_t p : ptab_host_[size_t(slot)]) free_.push_back(p);
+    for (int32_t p : ptab_host_[size_t(slot)]) unref(p);
     ptab_host_[size_t(slot)].clear();
+    written_[size_t(slot)] = 0;
     for (auto& s : layers_) {
       reset_cache(q_, s.cache[size_t(slot)]);
       s.step[size_t(slot)] = 0;
     }
+  }
+
+  // ---- slots on one pool, snapshots and rollback (Q3) ---------------------------------------------------------------------------
+  // The K/V pages of the pool are shared by reference: a page is free at 0 references; a slot's page table and each snapshot hold one
+  // each. Only a slot's partial tail block is ever written, so a page shared with a snapshot is copied (copy-on-write) when a rollback
+  // makes it the tail again; a snapshot takes a private copy of the tail block it holds, and restore copies it into a fresh page.
+  void reserve(const std::vector<Rows::Span>& chunks) override {
+    int64_t need = 0;
+    for (const auto& sp : chunks) {
+      const int64_t end = sp.start_pos + sp.n;
+      if (end > c_.max_ctx) throw PoolFull("qwen4 qsa extras: a sequence past max_ctx");
+      need += std::max<int64_t>(0, (end + kBlock - 1) / kBlock - int64_t(ptab_host_[size_t(sp.slot)].size()));
+    }
+    if (need > int64_t(free_.size())) throw PoolFull("qwen4 qsa extras: the K/V pool is full");
+    for (const auto& sp : chunks) ensure_pages(sp.slot, sp.start_pos + sp.n);
+  }
+  int64_t free_positions() const override { return int64_t(free_.size()) * kBlock; }
+
+  struct Snap final : Extras::State {
+    Qsa* owner = nullptr;
+    std::vector<int32_t> pages;  // the full blocks, a reference each
+    std::vector<uint8_t> tail;   // the partial block's page of every layer ([layers][kPageBytes]) when pos % 4 != 0
+    std::vector<float> ring;     // [layers][4][128]
+    ~Snap() override {
+      for (int32_t p : pages) owner->unref(p);
+    }
+    uint64_t host_bytes() const override { return tail.size() + ring.size() * 4 + pages.size() * 4; }
+  };
+
+  std::unique_ptr<Extras::State> snapshot(int slot, int64_t pos) override {
+    if (pos != written_[size_t(slot)]) throw std::runtime_error("qwen4 qsa extras: snapshot at a position that is not the slot's length");
+    q_.wait();
+    auto s = std::make_unique<Snap>();
+    s->owner = this;
+    const auto& pt = ptab_host_[size_t(slot)];
+    const size_t full = size_t(pos / kBlock);
+    for (size_t b = 0; b < full; ++b) {
+      ++refs_[size_t(pt[b])];
+      s->pages.push_back(pt[b]);
+    }
+    if (pos % kBlock) {
+      s->tail.resize(layers_.size() * size_t(kPageBytes));
+      for (size_t l = 0; l < layers_.size(); ++l) std::memcpy(&s->tail[l * kPageBytes], layers_[l].host.data + int64_t(pt[full]) * kPageBytes, kPageBytes);
+    }
+    s->ring.resize(layers_.size() * size_t(4 * kIdxDim));
+    for (size_t l = 0; l < layers_.size(); ++l) q_.memcpy(&s->ring[l * 4 * kIdxDim], layers_[l].idx[size_t(slot)].ring, 4 * kIdxDim * 4);
+    q_.wait();
+    return s;
+  }
+
+  void restore(int slot, const Extras::State* st, int64_t pos) override {
+    auto* s = static_cast<const Snap*>(st);
+    if (!s) throw std::runtime_error("qwen4 qsa extras: restore without a state");
+    if (!ptab_host_[size_t(slot)].empty()) throw std::runtime_error("qwen4 qsa extras: restore into a slot that was not released");
+    const bool tail = pos % kBlock != 0;
+    if (tail && free_.empty()) throw PoolFull("qwen4 qsa extras: the K/V pool is full (the restored tail block)");
+    q_.wait();
+    auto& pt = ptab_host_[size_t(slot)];
+    for (int32_t p : s->pages) {
+      ++refs_[size_t(p)];
+      pt.push_back(p);
+    }
+    if (tail) {
+      const int32_t p = take_page();
+      pt.push_back(p);
+      for (size_t l = 0; l < layers_.size(); ++l) std::memcpy(layers_[l].host.data + int64_t(p) * kPageBytes, &s->tail[l * kPageBytes], kPageBytes);
+    }
+    if (!pt.empty()) q_.memcpy(ptab_dev_[size_t(slot)], pt.data(), pt.size() * 4);
+    for (size_t l = 0; l < layers_.size(); ++l) {
+      LayerState& L = layers_[l];
+      q_.memcpy(L.idx[size_t(slot)].ring, &s->ring[l * 4 * kIdxDim], 4 * kIdxDim * 4);
+      for (int64_t p = pos - pos % kBlock; p < pos; ++p) q_.memcpy(L.hist[size_t(slot)] + (p % kHist) * kIdxDim, &s->ring[l * 4 * kIdxDim + (p % kBlock) * kIdxDim], kIdxDim * 4);
+    }
+    q_.wait();
+    written_[size_t(slot)] = pos;
+  }
+
+  void truncate(int slot, int64_t pos) override {
+    auto& pt = ptab_host_[size_t(slot)];
+    const int64_t old = written_[size_t(slot)];
+    if (pos > old) throw std::runtime_error("qwen4 qsa extras: truncate past the slot's length");
+    if (pos == old) return;
+    const int64_t keep = (pos + kBlock - 1) / kBlock;
+    // the partial block that stays is written again: a page a snapshot also holds becomes a private copy first
+    const bool cow = pos % kBlock != 0 && refs_[size_t(pt[size_t(pos / kBlock)])] > 1;
+    if (pos % kBlock != 0 && pos - pos % kBlock < old - kHist) throw std::runtime_error("qwen4 qsa extras: truncate deeper than the indexer's kept keys");
+    if (cow) {
+      int64_t freed = 0;
+      for (size_t b = size_t(keep); b < pt.size(); ++b) freed += refs_[size_t(pt[b])] == 1;
+      if (int64_t(free_.size()) + freed < 1) throw PoolFull("qwen4 qsa extras: no page to copy a shared block into");
+    }
+    q_.wait();
+    for (size_t b = size_t(keep); b < pt.size(); ++b) unref(pt[b]);
+    pt.resize(size_t(keep));
+    for (auto& L : layers_) invalidate_blocks(L.cache[size_t(slot)], pos / kBlock, old / kBlock + 2);
+    if (pos % kBlock != 0) {
+      const size_t b = size_t(pos / kBlock);
+      if (cow) {
+        const int32_t src = pt[b], dst = take_page();
+        for (auto& L : layers_) std::memcpy(L.host.data + int64_t(dst) * kPageBytes, L.host.data + int64_t(src) * kPageBytes, kPageBytes);
+        unref(src);
+        pt[b] = dst;
+        q_.memcpy(ptab_dev_[size_t(slot)] + b, &pt[b], 4);
+      }
+      // the ring holds the raw keys of the block in progress: the rolled-back rows' keys may have replaced the ones before `pos`
+      for (auto& L : layers_)
+        for (int64_t p = pos - pos % kBlock; p < pos; ++p)
+          q_.memcpy(L.idx[size_t(slot)].ring + (p % kBlock) * kIdxDim, L.hist[size_t(slot)] + (p % kHist) * kIdxDim, kIdxDim * 4);
+    }
+    q_.wait();
+    written_[size_t(slot)] = pos;
   }
 
   void attention(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* qkv, float* att) override {
@@ -148,56 +268,58 @@ class Qsa final : public Extras {
     eklow::qwen4::copy_cols(q, qkv + 8704, 9216, T, 512, v_);
     for (const auto& ch : rows.chunks) {
       // pages for the blocks the chunk reaches, the slot's page table
-      auto& pt = ptab_host_[size_t(ch.slot)];
-      const size_t need_blocks = size_t((ch.start_pos + ch.n + kBlock - 1) / kBlock);
-      if (pt.size() < need_blocks) {
-        const size_t from = pt.size();
-        for (size_t b = from; b < need_blocks; ++b) {
-          if (free_.empty()) throw std::runtime_error("qwen4 qsa extras: the K/V pool is full");
-          pt.push_back(free_.back());
-          free_.pop_back();
-        }
-        if (int64_t(need_blocks) > max_blocks_) throw std::runtime_error("qwen4 qsa extras: a sequence past max_ctx");
-        q.memcpy(ptab_dev_[size_t(ch.slot)] + from, pt.data() + from, (need_blocks - from) * 4);
-      }
+      ensure_pages(ch.slot, ch.start_pos + ch.n);
       const int32_t* ptab = ptab_dev_[size_t(ch.slot)];
+      written_[size_t(ch.slot)] = ch.start_pos + ch.n;
       // the indexer's projections of the chunk's rows, on the matrix units in fp16
       act_.k = E;
       xmx::quantize(q, cur + ch.row0 * E, ch.n, act_, true);
       xmx::matmul(q, act_, L.idx_q, qraw_ + ch.row0 * 512);
       xmx::matmul(q, act_, L.idx_k, kraw_ + ch.row0 * 128);
-      const float* qf = qfull_ + ch.row0 * 8192;
-      const float *kk = k_ + ch.row0 * 512, *vv = v_ + ch.row0 * 512;
-      float* qo = qo_ + ch.row0 * 4096;
-      float* go = go_ + ch.row0 * 4096;
-      float* out = att + ch.row0 * 4096;
       Indexer& idx = L.idx[size_t(ch.slot)];
-      if (ch.n == 1) {
+      // A single row, or a verify block's few rows one after the other as decode steps (the picks and the card cache as a straight decode
+      // run has them: a block's rows then equal that many decode steps, and no layer's whole K/V is staged for a handful of rows).
+      if (ch.n == 1 || ch.verify) {
         Cache& cache = L.cache[size_t(ch.slot)];
-        const int64_t pos = ch.start_pos;
-        prep(q, L.w, rope_, qf, kk, vv, pos, 1, ptab, L.host, Mirror{cache.data, cache.map}, qo, go);
-        idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos, 1, ptab, idx);
-        idx_scores(q, L.w, rope_, qraw_ + ch.row0 * 512, pos, 1, ptab, idx, scores_, stride_);
-        select(q, scores_, stride_, pos, 1, sel_, nsel_);
-        resolve(q, cache, sel_, nsel_, pos, ++L.step[size_t(ch.slot)], slots_, tc_, miss_);
-        gather(q, cache, miss_, ptab, L.host);
-        Picks pk{slots_, kEntries, nsel_, slots_ + kTop, tc_};
-        attend(q, cache.data, qo, go, pk, 1, asx_, out);
-        if (c_.on_picks || c_.on_misses) {
-          int32_t n = 0, m = 0;
-          std::vector<int32_t> sel(kTop);
-          q.memcpy(&n, nsel_, 4);
-          q.memcpy(sel.data(), sel_, kTop * 4);
-          q.memcpy(&m, cache.ctl, 4).wait();
-          if (c_.on_picks) c_.on_picks(layer, ch.slot, pos, sel.data(), n);
-          if (c_.on_misses) c_.on_misses(layer, ch.slot, pos, m);
+        for (int64_t i = 0; i < ch.n; ++i) {
+          const int64_t r = ch.row0 + i, pos = ch.start_pos + i;
+          const float* qf = qfull_ + r * 8192;
+          const float *kk = k_ + r * 512, *vv = v_ + r * 512;
+          float* qo = qo_ + r * 4096;
+          float* go = go_ + r * 4096;
+          float* out = att + r * 4096;
+          prep(q, L.w, rope_, qf, kk, vv, pos, 1, ptab, L.host, Mirror{cache.data, cache.map}, qo, go);
+          idx_pool(q, L.w, rope_, kraw_ + r * 128, pos, 1, ptab, idx);
+          idx_scores(q, L.w, rope_, qraw_ + r * 512, pos, 1, ptab, idx, scores_, stride_);
+          select(q, scores_, stride_, pos, 1, sel_, nsel_);
+          resolve(q, cache, sel_, nsel_, pos, ++L.step[size_t(ch.slot)], slots_, tc_, miss_);
+          gather(q, cache, miss_, ptab, L.host);
+          Picks pk{slots_, kEntries, nsel_, slots_ + kTop, tc_};
+          attend(q, cache.data, qo, go, pk, 1, asx_, out);
+          if (c_.on_picks || c_.on_misses) {
+            int32_t n = 0, m = 0;
+            std::vector<int32_t> sel(kTop);
+            q.memcpy(&n, nsel_, 4);
+            q.memcpy(sel.data(), sel_, kTop * 4);
+            q.memcpy(&m, cache.ctl, 4).wait();
+            if (c_.on_picks) c_.on_picks(layer, ch.slot, pos, sel.data(), n);
+            if (c_.on_misses) c_.on_misses(layer, ch.slot, pos, m);
+          }
         }
+        keep_raw_keys(L, ch);
       } else {
+        const float* qf = qfull_ + ch.row0 * 8192;
+        const float *kk = k_ + ch.row0 * 512, *vv = v_ + ch.row0 * 512;
+        float* qo = qo_ + ch.row0 * 4096;
+        float* go = go_ + ch.row0 * 4096;
+        float* out = att + ch.row0 * 4096;
         const int64_t pos0 = ch.start_pos;
+        invalidate_blocks(L.cache[size_t(ch.slot)], ch.start_pos / kBlock, (ch.start_pos + ch.n + kBlock - 1) / kBlock + 1);
         const int64_t before = (pos0 + kBlock - 1) / kBlock;
         if (before > 0) stage_from_host(q, stage_, ptab, before, L.host);
         prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{stage_, nullptr}, qo, go);
         idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos0, int(ch.n), ptab, idx);
+        keep_raw_keys(L, ch);
         for (int64_t b0 = 0; b0 < ch.n; b0 += kBatch) {
           const int nb = int(std::min<int64_t>(kBatch, ch.n - b0));
           std::vector<int32_t> ts(static_cast<size_t>(nb)), tc(static_cast<size_t>(nb));
@@ -220,6 +342,51 @@ class Qsa final : public Extras {
   }
 
  private:
+  int32_t take_page() {
+    if (free_.empty()) throw PoolFull("qwen4 qsa extras: the K/V pool is full");
+    const int32_t p = free_.back();
+    free_.pop_back();
+    refs_[size_t(p)] = 1;
+    return p;
+  }
+  void unref(int32_t p) {
+    if (--refs_[size_t(p)] == 0) free_.push_back(p);
+  }
+  // The slot's page table covers positions [0, upto).
+  void ensure_pages(int slot, int64_t upto) {
+    auto& pt = ptab_host_[size_t(slot)];
+    const size_t need_blocks = size_t((upto + kBlock - 1) / kBlock);
+    if (pt.size() >= need_blocks) return;
+    if (int64_t(need_blocks) > max_blocks_) throw PoolFull("qwen4 qsa extras: a sequence past max_ctx");
+    const size_t from = pt.size();
+    for (size_t b = from; b < need_blocks; ++b) pt.push_back(take_page());
+    q_.memcpy(ptab_dev_[size_t(slot)] + from, pt.data() + from, (need_blocks - from) * 4);
+  }
+  // The decode cache's entries for blocks [b0, b1) go (their cells changed behind its back, or are being forgotten).
+  void invalidate_blocks(Cache& c, int64_t b0, int64_t b1) {
+    b1 = std::min<int64_t>(b1, c.max_blocks);
+    if (b1 <= b0) return;
+    int32_t *map = c.map, *owner = c.owner, *stamp = c.stamp;
+    q_.parallel_for(sycl::range<1>(size_t(b1 - b0)), [=](sycl::id<1> id) {
+      const int b = int(b0 + int64_t(id[0]));
+      const int s = map[b];
+      if (s >= 0) {
+        owner[s] = -1;
+        stamp[s] = -(1 << 29);
+        map[b] = -1;
+      }
+    });
+  }
+  // The chunk's last raw indexer keys (kraw_ of the layer just run), by position % kHist.
+  void keep_raw_keys(LayerState& L, const Rows::Span& ch) {
+    float* h = L.hist[size_t(ch.slot)];
+    const int64_t m = std::min<int64_t>(ch.n, kHist);
+    for (int64_t i = ch.n - m; i < ch.n;) {
+      const int64_t p = ch.start_pos + i, run = std::min<int64_t>(ch.n - i, kHist - p % kHist);
+      q_.memcpy(h + (p % kHist) * kIdxDim, kraw_ + (ch.row0 + i) * kIdxDim, size_t(run) * kIdxDim * 4);
+      i += run;
+    }
+  }
   float* dev(int64_t n) {
     float* p = sycl::malloc_device<float>(size_t(n), q_);
     if (!p) throw std::runtime_error("qwen4 qsa extras: out of device memory");
@@ -234,7 +401,8 @@ class Qsa final : public Extras {
   std::map<int, int> layer_index_;
   std::vector<int32_t*> ptab_dev_;
   std::vector<std::vector<int32_t>> ptab_host_;
-  std::vector<int32_t> free_;
+  std::vector<int32_t> free_, refs_;
+  std::vector<int64_t> written_;  // per slot: positions whose K/V the pool holds
   std::vector<void*> owned_;
   float *qfull_, *k_, *v_, *kraw_, *qraw_, *qo_, *go_, *scores_;
   int32_t *sel_, *nsel_, *ts_, *tc_, *slots_, *miss_;
