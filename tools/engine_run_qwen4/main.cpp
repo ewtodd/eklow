@@ -673,7 +673,7 @@ int main(int argc, char** argv) {
           for (int side = 0; side < 2; ++side) {
             eng.restore(0, snap);
             eng.set_opt(side ? on : off);
-            run_gen(1);
+            run_gen(gen_chunk);  // --gen-chunk R: rows a step (2: a verify block's shape)
             auto& dst = side ? mb : ma;
             dst.insert(dst.end(), ms.begin(), ms.end());
             (side ? ag_b : ag_a) = agree, (side ? kl_b : kl_a) = klsum / double(std::max<int64_t>(done, 1));
