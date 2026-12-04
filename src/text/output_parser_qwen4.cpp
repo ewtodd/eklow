@@ -121,9 +121,7 @@ peg::Arena build_qwen4_arena(const std::unordered_map<std::string, int32_t>& spe
 
     for (size_t tool_index = 0; tool_index < mode.tools.size(); ++tool_index) {
       const Qwen4Tool& tool = mode.tools[tool_index];
-      bool allowed = mode.allowed.empty();
-      for (const auto& a : mode.allowed) allowed |= a == tool.name;
-      if (!allowed) continue;
+      // (llama.cpp's foreach_function does not look at tool_choice's allowed names: every tool is in the parser)
 
       std::vector<P> required_args, optional_args;
       auto doc = schema_from_json(tool.parameters);  // foreach_parameter
@@ -538,6 +536,8 @@ Qwen4OutputParser::Qwen4OutputParser(const QwenTokenizer& tok, const Qwen4Mode& 
     }
   }
   sent_ = result_;
+  delivered_reasoning_ = result_.reasoning;
+  delivered_content_ = result_.content;
   delivered_calls_ = result_.calls.size();
 }
 
@@ -591,6 +591,7 @@ bool Qwen4OutputParser::diff_throws(const Qwen4Message& prv, const Qwen4Message&
 
 OutputDelta Qwen4OutputParser::advance(bool last) {
   OutputDelta d;
+  diffs_.clear();
   if (failed_) return d;
   Qwen4Message now;
   size_t closed = 0;
@@ -614,15 +615,48 @@ OutputDelta Qwen4OutputParser::advance(bool last) {
     d.errors.push_back("Invalid diff");
     return d;
   }
+  // llama.cpp's compute_diffs(prev, now)
+  diffs_.clear();
+  {
+    auto sdiff = [](const std::string& l, const std::string& c) { return l.empty() ? c : c.compare(0, l.size(), l) == 0 ? c.substr(l.size()) : std::string(); };
+    if (sent_.reasoning != next.reasoning) diffs_.push_back({sdiff(sent_.reasoning, next.reasoning), "", -1, "", "", ""});
+    if (sent_.content != next.content) diffs_.push_back({"", sdiff(sent_.content, next.content), -1, "", "", ""});
+    if (!sent_.calls.empty()) {
+      const size_t idx = sent_.calls.size() - 1;
+      const auto& pref = sent_.calls[idx];
+      const auto& newf = next.calls[idx];
+      const std::string ad = sdiff(pref.arguments, newf.arguments);
+      if (!ad.empty() || pref.id != newf.id || pref.name != newf.name) {
+        Qwen4Diff x;
+        x.tool_call_index = long(idx);
+        if (pref.id != newf.id || pref.name != newf.name) x.name = newf.name, x.id = newf.id;
+        x.arguments = ad;
+        diffs_.push_back(x);
+      }
+    }
+    for (size_t idx = sent_.calls.size(); idx < next.calls.size(); ++idx) {
+      Qwen4Diff x;
+      x.tool_call_index = long(idx);
+      x.name = next.calls[idx].name;
+      x.arguments = next.calls[idx].arguments;
+      x.id = next.calls[idx].id;
+      diffs_.push_back(x);
+    }
+  }
   result_ = std::move(next);
   closed_ = next_closed;
-  // the new text since the last delta
-  d.reasoning = result_.reasoning.size() >= sent_.reasoning.size() && result_.reasoning.compare(0, sent_.reasoning.size(), sent_.reasoning) == 0
-                    ? result_.reasoning.substr(sent_.reasoning.size())
-                    : std::string();
-  d.content = result_.content.size() >= sent_.content.size() && result_.content.compare(0, sent_.content.size(), sent_.content) == 0
-                  ? result_.content.substr(sent_.content.size())
-                  : std::string();
+  // the new text since the last delta: never taken back, so a partial parse that shrinks (a delimiter that began and did not
+  // finish) does not make the next delta repeat it
+  auto fresh = [](const std::string& now, std::string& delivered) {
+    if (now.size() > delivered.size() && now.compare(0, delivered.size(), delivered) == 0) {
+      std::string d = now.substr(delivered.size());
+      delivered = now;
+      return d;
+    }
+    return std::string();
+  };
+  d.reasoning = fresh(result_.reasoning, delivered_reasoning_);
+  d.content = fresh(result_.content, delivered_content_);
   const size_t limit = last ? result_.calls.size() : std::min(closed_, result_.calls.size());
   for (; delivered_calls_ < limit; ++delivered_calls_) {
     const auto& c = result_.calls[delivered_calls_];

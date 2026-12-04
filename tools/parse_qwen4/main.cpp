@@ -45,12 +45,26 @@ int main(int argc, char** argv) {
         const bool feed_only = fo && fo->as_bool();
         std::string reasoning, content;
         std::vector<text::ToolCall> calls;
-        json::Writer deltas(false);
+        json::Writer deltas(false), diffs(false);
         deltas.begin_array();
+        diffs.begin_array();
         auto take = [&](const text::OutputDelta& d) {
           reasoning += d.reasoning;
           content += d.content;
           for (const auto& c : d.tool_calls) calls.push_back(c);
+          diffs.begin_array();
+          for (const auto& x : parser.last_diffs()) {
+            diffs.begin_object();
+            if (!x.reasoning.empty()) diffs.kv("reasoning_content", x.reasoning);
+            if (!x.content.empty()) diffs.kv("content", x.content);
+            if (x.tool_call_index >= 0) {
+              diffs.kv("tool_call_index", int64_t(x.tool_call_index));
+              if (!x.name.empty()) diffs.kv("name", x.name);
+              if (!x.arguments.empty()) diffs.kv("arguments", x.arguments);
+            }
+            diffs.end_object();
+          }
+          diffs.end_array();
           deltas.begin_object().kv("reasoning", d.reasoning).kv("content", d.content).kv("calls", int64_t(d.tool_calls.size())).end_object();
         };
         const text::Qwen4Message before = parser.message();
@@ -60,6 +74,7 @@ int main(int argc, char** argv) {
         }
         if (ids.empty() && !feed_only) take(parser.finish());
         deltas.end_array();
+        diffs.end_array();
         const auto& m = parser.message();
         w.begin_object().key("message").begin_object().kv("reasoning", m.reasoning).kv("content", m.content).key("tool_calls").begin_array();
         for (const auto& c : m.calls) w.begin_object().kv("name", c.name).kv("arguments", c.arguments).end_object();
@@ -70,7 +85,7 @@ int main(int argc, char** argv) {
         w.end_array().end_object();
         w.key("errors").begin_array();
         for (const auto& e : parser.errors()) w.value(e);
-        w.end_array().key("deltas").raw(deltas.str()).end_object();
+        w.end_array().key("deltas").raw(deltas.str()).key("llama_deltas").raw(diffs.str()).end_object();
       } catch (const std::exception& e) {
         w = json::Writer(false);
         w.begin_object().kv("error", std::string(e.what())).end_object();

@@ -42,6 +42,14 @@ struct Qwen4Message {
   bool operator==(const Qwen4Message& o) const { return reasoning == o.reasoning && content == o.content && calls == o.calls; }
 };
 
+// One element of llama.cpp's per-token message diff (common_chat_msg_diff): text appended to the reasoning or the content, or the
+// change of the last call (its name and the arguments appended) or a call that began.
+struct Qwen4Diff {
+  std::string reasoning, content;
+  long tool_call_index = -1;
+  std::string name, arguments, id;
+};
+
 class Qwen4OutputParser {
  public:
   // `generation_ids`: the tokens of Qwen4Chat::generation_prompt as the prompt tokenizes them. `continued`: the request
@@ -62,6 +70,8 @@ class Qwen4OutputParser {
   // llama.cpp's exceptions (the output does not match, a diff that cannot be made, nesting too deep) as they would have been
   // raised; after the first one the message stays as it was before it and further tokens are ignored.
   const std::vector<std::string>& errors() const { return errors_; }
+  // llama.cpp's diff of the last token (for the checks): what its server would have streamed.
+  const std::vector<Qwen4Diff>& last_diffs() const { return diffs_; }
   // The turn's tokens fed so far (without the generation prompt).
   bool failed() const { return failed_; }
 
@@ -81,8 +91,10 @@ class Qwen4OutputParser {
   std::vector<int32_t> tokens_;
   Qwen4Message result_;
   size_t delivered_calls_ = 0, closed_ = 0;
-  Qwen4Message sent_;  // what the deltas have carried
+  Qwen4Message sent_;  // the message of the last token (llama.cpp's diff is made against it)
+  std::string delivered_reasoning_, delivered_content_;  // what the deltas have carried
   std::vector<std::string> errors_;
+  std::vector<Qwen4Diff> diffs_;
   bool failed_ = false, finished_ = false;
 };
 
