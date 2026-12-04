@@ -6269,3 +6269,11 @@ Checks (fiona, production's arguments plus `--mtp --mtp-k 1 --mmproj`, port 1809
 requests with different user messages: the second 10,508 cached of 10,528; its answer "Rome" equals a fresh server's, `--snap-cold`, which sends only that request cold at temperature 0);
 `mtp_check_qwen4.py lossless --n 150`: chi-square 7.1 on 5 degrees of freedom (critical ~10); `qwen4_decode.py --kb 48` (12,253-token prompt): request 0 48.3 s cold, requests 1-5 cached 12,225
 tokens each (1.6-4.6 s). Not tested: images in the final message (the position mapping is by construction), a run of many conversations against the eviction order.
+
+**Round 4 (qwen4/opt-qsa): DeltaNet at decode and verify rows is already one kernel a layer, and it is not the cost.** Decode trace (Level Zero, `EKLOW_TRACE=1`, 12k context, after the stage hook was off, one row and 2-row verify blocks):
+`gdn::Fused` (conv, silu, l2 norm, gates, the scan of the 128 x 128 state over the rows, the gated norm and the quantization: the whole layer after the projections) takes **39.5 us a layer at 1 row, 40.4 us at 2 rows
+(1.2 ms for 30 layers a step; the second row is free)**. The engine's `gdn` stage, 7.5 ms a step at one row, is that plus the projections, which are Q8_0 GEMVs near the card's bandwidth: qkv + z (26.7 MB) ~70 us, ssm_out
+(8.9 MB) ~42 us, the a/b f32 matmuls ~16 us each, quantize ~19 us; a layer's 34 MB of weights alone are ~70 us at 500 GB/s, so ~5-6 ms of the stage is weight traffic and the fused kernel's state traffic (2 MB read + 2 MB written a layer) has a floor of ~8 us. The kernel
+could save at most ~0.9 ms a step (2% of 41 ms). Tried: one column of the state a thread (128 threads a head instead of 64): 38.3 us; the state's loads moved ahead of the convolutions: 39.6 us. Neither moves it (what remains is the chain
+conv loads -> barrier -> scan -> barrier -> norm, a few global round trips at ~10 us each), so both were reverted; the Q3 bit-identity of verify rows against plain chunks and the snapshot/rollback of the pending buffers stay as they were. Not measured: the
+server protocol's step (`qwen4-server.sh`, not in this tree). The lever for DeltaNet's 7.5 ms is the projections' bytes (e.g. fp8/int4 weights for qkv/z/out, a different format), not launches.
