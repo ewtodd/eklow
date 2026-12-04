@@ -17,14 +17,14 @@
 #include "engine/engine_qwen4.hpp"
 #include "kernels/dflash.hpp"
 #include "kernels/fast.hpp"
-#include "kernels/inkling_fast.hpp"
+#include "kernels/step_ops.hpp"
 #include "kernels/kcopy.hpp"
 #include "kernels/qwen4_fast.hpp"
 #include "kernels/ref.hpp"
 
 namespace eklow::engine::qwen4 {
 
-namespace ik = eklow::inkling;
+namespace ik = eklow::step;
 
 void Engine::mtp_pass(const std::vector<int32_t>& tok, const std::vector<int64_t>& cell, const std::vector<int32_t>& slot, const std::vector<Rows::Span>& runs) {
   const int64_t E = cfg_.n_embd, H = cfg_.n_head, D = cfg_.head_dim, NU = cfg_.n_expert_used, HC = cfg_.hc, V = cfg_.n_vocab;

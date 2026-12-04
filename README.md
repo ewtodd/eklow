@@ -5,10 +5,10 @@ eklow is there to be useful: a small assistant you can rely on, with the tools i
 
 | | what it is for | endpoint |
 |---|---|---|
-| **Inkling 2 Mini** | the assistant: Thinking Machines' looped mixture of experts, with thinking, tool calls and image input, and Inco's DFlash 2 draft for speculative decoding | `POST /v1/chat/completions` |
+| **Qwen 4 35B-A3B** | the assistant: Qwen's sparse-attention mixture of experts, with thinking, tool calls and image input, and its own MTP head for speculative decoding | `POST /v1/chat/completions` |
 | **EmbeddingGemma 2** | embeddings of text and images, for retrieval | `POST /v1/embeddings` |
 | **Qwen3-Reranker-0.6B** | reranking retrieved documents, as llama.cpp's server does it | `POST /v1/rerank` |
-| **vega's checker** | laya's System One: yes/no checks of a draft reply before it is sent (off on fiona since 2026-11-24, its card memory went to Inkling's experts) | `POST /v1/systemone` |
+| **vega's checker** | laya's System One: yes/no checks of a draft reply before it is sent | `POST /v1/systemone` |
 
 Text-to-speech and speech-to-text are planned for the same card.
 
@@ -16,64 +16,63 @@ C++20 and SYCL/ESIMD on Level Zero. There is no Python at runtime, and every ker
 no llama.cpp). It builds with Nix. It was built by Claude (Opus 5.5 and Sonnet 5.5) with an engineering log, `DECISIONS.md`,
 that records every measurement and dead end.
 
-Inkling 2 Mini has been fiona's chat model since 2026-11-25: on a sandboxed replay of real assistant turns it scored 110
-of 126 where Nemotron-3.5-Bolt-E4B, the model before it, scored 16 of 48 (DECISIONS 2026-11-24). eklow still serves Bolt
-(with NVIDIA's DFlash draft and the disk prefix cache); until 2026-11-11 it also served Qwen3.6-35B-A3B and its finetunes,
-whose path is gone (DECISIONS 2026-11-11 names the commit that still has it).
+Qwen 4 35B-A3B replaced Inkling 2 Mini as fiona's chat model (DECISIONS 2026-12-03, "Qwen 4 35B-A3B replaces
+Inkling 2 Mini"); on a sandboxed replay of real assistant turns it scored 109 of 126 on llama.cpp where Inkling scored 110. eklow
+still serves Nemotron-3.5-Bolt-E4B (Gemma 4 E4B, with NVIDIA's DFlash draft and the disk prefix cache). The Inkling 2 Mini path
+(model, engine, text layer, tools and kernels) was removed on 2026-12-04 (DECISIONS "Inkling 2 Mini leaves eklow" names the commit
+that still has it, 75b697e), and before it the Qwen3.6-35B-A3B path (DECISIONS 2026-11-11).
 
 ## The machine
 
 ```
                  i7-12700H, 32 GB DDR4
           ┌─────────────────────────────────────────────┐
-          │  CPU: Inkling's cold experts (8 threads,       │
-          │    8.6 GiB of the file's mapping),             │
-          │    tokenizers, scheduler, HTTP server          │
+          │  CPU: Qwen 4's cold experts (8 threads),       │
+          │    the K/V pool (host memory), the n-gram      │
+          │    table (11.5 GB, from NVMe through the page  │
+          │    cache), snapshots, tokenizer, scheduler,    │
+          │    HTTP server                                 │
           │  Iris Xe iGPU: not eklow's                     │
           └──────────────┬──────────────────────────────┘
                          │ PCIe 4.0 x8
           ┌──────────────┴──────────────────────────────┐
           │ Arc A770M (DG2), 16 GB: 32 Xe-cores of XMX    │
-          │   Inkling's dense weights and hot experts      │
-          │     (6.43 GiB), its caches (2.63 GiB)          │
-          │   the DFlash 2 draft (714 MiB)                 │
-          │   the engine's step buffers and scratch        │
+          │   Qwen 4's dense weights and hot experts       │
+          │     (9.1 GiB with the side models loaded)      │
+          │   a cache of the K/V blocks QSA picks          │
+          │   the vision tower, the engine's step buffers  │
           │   EmbeddingGemma 2 (0.27 GiB, projector 269)   │
           │   the reranker (794 MiB)                       │
-          │   Inkling's vision tower (1 MiB: its weights   │
-          │     stay in host memory)                       │
-          │   ~1 GiB free                                  │
           └──────────────────────────────────────────────┘
 ```
 
-Inkling 2 Mini is 24 physical layers of hidden 2,304, with 128 routed experts (8 a token) in every layer. Layers 6-17 run
-three times a token, each pass with its own K/V and convolution state, so a token visits 48 layers and reads the looped
-core's experts three times. There is no RoPE: attention takes a learned relative-position bias and a sink, on a sliding
-window of 1,024 in 40 of the 48 visits and over the whole context in 8. Short causal convolutions on K, V and both
-residual branches are its only per-token recurrence. Unsloth's UD-Q4_K_M is 15.2 GiB, so about half of its experts stay
-on the CPU: the busiest go on the card by a routing profile (`data/inkling-2-mini-experts.json`), the CPU computes the
-rest in decode, and long prefill steps copy the busiest cold ones onto the card.
+Qwen 4 35B-A3B (llama.cpp's `qwen4exp`) is 40 layers of hidden 2,048: 30 DeltaNet layers (a recurrent state, no K/V) and 10
+attention layers with "Qwen Sparse Attention", which attend only to the top 512 blocks of 4 cells an indexer picks, so a
+decode step reads ~20 MiB of K/V whatever the depth and the K/V can live in host memory (DECISIONS 2026-12-03). It has 256
+routed experts (8 a token) and a shared one in every layer, hyper-connections around each layer's blocks and an n-gram
+embedding (a table of 20B weights). Unsloth's UD-Q4_K_M (two shards) is 33 GB, so most of the experts stay on the CPU: the
+busiest go on the card by a routing profile (`data/qwen4-35b-a3b-experts.json`), the CPU computes the rest in decode, and
+long prefill steps copy the busiest cold ones onto the card. Two slots share one K/V pool of 300,000 positions (each up to
+262,144), in int8 for K and fp16 for V.
 
 ## How well
 
-Measured on the A770M through the server, in production's shape: two slots sharing one K/V pool of 65,536 positions,
-fp16 K/V, the side models loaded, the draft loaded in blocks of 6 (2026-11-26, `docs/bench/inkling-readme-2026-11-26`).
-Prefill is the time to the first token on unique text; decode is one stream of 256 tokens.
+Measured on the A770M through the server (DECISIONS 2026-12-04, "Qwen 4 Q4: the functional sign-off through the server" and
+"Q6"), with production's side models loaded and before the optimization work that follows it. These are the sign-off's
+numbers, not a benchmark of this tree.
 
-| Inkling 2 Mini | |
+| Qwen 4 35B-A3B | |
 |---|---|
-| prefill at 8k / 32k / 60k | 1,320 / 1,316 / 1,197 tok/s (6.2 s to the first token for 8k from empty, 50 s for 60k) |
-| decode, greedy, plain / with the DFlash 2 draft | ~24 tok/s at 12k plain; on short prompts ~22 plain, ~34 with the draft (3.7-4.3 tokens a verify) |
-| decode at 8k / 32k / 60k, temperature 1, top-p 0.95, plain | 16.4 / 15.0 / 14.3 tok/s |
-| the same with the draft | 16.7 / 14.6 / 13.7 tok/s |
-| GSM8K chat requests, temperature 1, top-p 1, with / without the draft | 23.8-35.0 / 17.4-19.0 tok/s (3.4-4.3 tokens a verify) |
-| an image (~250 tokens) | 0.1 s to encode (972 tokens: 0.27 s) |
+| decode, plain / with MTP, k = 1 (a long JSON reply) | 23.1 / 35.0 tok/s (1.89 tokens a verify on the replay's traffic, 89% of drafts accepted) |
+| decode over the replay's requests (tool-call turns, grammar on) | median 27 tok/s |
+| prefill of a cold 10-16k tail through the server | 350-380 tok/s (the engine alone: ~800 tok/s at short depth) |
+| short prompt, time to the first token | 0.17-0.2 s |
+| replay through the server, set 1 x 6 (8 moments) | 44 of 48 pass; llama.cpp on the 4090 passed 109 of 126 over all moments |
 
-Decode with top-p and no top-k is held by the host sampler today: its top-p stage sorts all 200,058 candidates, ~18 ms a
-token, and once a row for each drafted token, which is why the draft gains nothing there. A sampler that does not sort the
-whole vocabulary is the next change.
+93% of the replay's prompt tokens came from a slot or a snapshot. The numbers of the side models, measured beside Bolt
+(2026-11-11, the same kernels):
 
-| the side models (measured beside Bolt, 2026-11-11; the same kernels) | idle |
+| the side models | idle |
 |---|---|
 | rerank, 8 documents (2,214 tokens) | 97 ms |
 | rerank, 24 documents (6,640 tokens) | 263 ms |
@@ -82,13 +81,11 @@ whole vocabulary is the next change.
 A side request holds the chat scheduler while it runs, so a stream pauses for about as long and then continues.
 
 **Accuracy.**
-- **Inkling 2 Mini.** eklow's fp32 reference forward matches llama.cpp to 1e-7 a tensor when given llama.cpp's own streams
-  and rounding. Free-running, the model is unusually sensitive to rounding (llama.cpp's own CPU and CUDA runs differ by a
-  mean KL of 5e-2 to 0.46), and the serving engine sits inside that spread: on prompts of 12k and 33k tokens its last
-  logits agree with llama.cpp CUDA's top-1 on 237 of 256 and 114 of 128 positions (median KL 5.6e-3 and 2.6e-3).
-  - On the private replay through eklow-server, 40 of 41 episodes pass where llama.cpp passed 41 of 42 on the same
-    moments.
-  - The vision tower matches llama.cpp's mtmd to ~1e-3 a row, and the logits after an image to a KL of at most 4e-10.
+- **Qwen 4 35B-A3B.** The host reference forward and the serving engine are checked against llama.cpp 59b71652 (CUDA, the
+  4090) on fixed prompts; free-running, the engine's KL against it is the band llama.cpp's own CPU and CUDA runs span
+  (DECISIONS 2026-12-03/04, "Qwen 4 Q2" and "QSA accuracy"). Its tokenizer, chat template, output parser and tool grammar
+  equal llama.cpp's on every gate. The vision tower matches llama.cpp's mtmd, and the engine with an image matches it in
+  KL (DECISIONS "Qwen 4 35B-A3B's vision").
 - **EmbeddingGemma 2.** Cosine 0.99987-0.99995 against `google/embeddinggemma-2` (fp32) for text up to 6,989 tokens, and
   0.99958-0.99994 for images.
 - **The reranker.** Within 0.0021 of llama.cpp with an f16 cache, and within 0.00036 of an fp32 run of the same weights.
@@ -96,42 +93,37 @@ A side request holds the chat scheduler while it runs, so a stream pauses for ab
   son-of-anton's cut-offs.
 
 Speculative decoding is lossless in distribution. The acceptance is checked by chi-square against plain sampling on fixed
-logits for 17 sampler configurations (`eklow-spec-test`). The engine's rollback is checked with oracle drafts (the plain
-run's own tokens, cut at random places, garbage after the cut): every token comes out as plain decoding's. The draft's
-acceptance matches llama.cpp's on the same requests (GSM8K, greedy: 4.9 tokens a verify against 5.2).
+logits for 17 sampler configurations (`eklow-spec-test`) and, for Qwen 4's MTP head, through the server on 150 requests at
+temperature 1 (chi-square 6.5 on 5 degrees of freedom). The engine's rollback is checked with oracle drafts (the plain run's
+own tokens, cut at random places, garbage after the cut): every token comes out as plain decoding's.
 
 ## Features
 
 - **OpenAI-compatible chat** (`eklow-server`): `/v1/chat/completions` (SSE streaming or whole), `/v1/models`, `/health`,
   and `/metrics` (Prometheus text, for llmtop).
-  - Requests take `reasoning_content`, tool calls and `tool_choice`, stop strings, `seed`, usage with `cached_tokens`, and
-    image_url parts.
-  - With the draft, the usage reports `speculation`, `"speculative": false` decodes a request plain, and a number sets
-    its block size.
-- **The text layer, ported rather than interpreted.** Inkling's chat template renders byte for byte as llama-server's on
-  the 41 ground-truth cases and 10,602 random and hand-written requests; its tokenizer gives Hugging Face's ids on 9,246
-  strings; the streaming parser separates reasoning, content and tool calls. Bolt's and Gemma 4's templates are ported
-  the same way.
-- **Tool calls that cannot be malformed.** A grammar over Inkling's tool-call syntax constrains sampling while a call is
-  open. Inside a drafted block, each row is checked against the grammar state after the tokens before it.
+  - Requests take `reasoning_content`, the reasoning efforts (xhigh, high, low, off), tool calls and `tool_choice`, stop
+    strings, `seed`, usage with `cached_tokens`, and image_url parts.
+  - With `--mtp`, the usage reports `speculation`, and `"speculative": false` decodes a request plain.
+- **The text layer, ported rather than interpreted.** Qwen 4's chat template, tokenizer, streaming output parser (llama.cpp's
+  PEG parser for its tool-call dialect) and tool grammar are ports of llama.cpp's own and equal to it on the gates in
+  `tools/ref/qwen4/text_gates.sh`. Bolt's and Gemma 4's templates are ported the same way.
+- **Tool calls that cannot be malformed.** llama.cpp's grammar sampler runs on the grammar its parser builds, from the first
+  token, and inside a drafted block each row is checked against the grammar state after the tokens before it.
 - **Sampling as llama-server does it**:
   - its chain: penalties, top-n-sigma, top-k, typical, top-p, min-p, XTC, temperature, mirostat 1 and 2;
   - its defaults, under the GGUF's `general.sampling.*`, under the request's fields;
   - checked candidate for candidate against llama.cpp's own samplers (`tools/sampler_test`).
-- **Speculative decoding** (`--draft`, `--draft-block`): Inco's DFlash 2 draft reads Inkling's stream at three layer
-  visits and its final norm, writes a block in one pass, and the target checks it as one chunk; a rejected token's
-  convolution state is rolled back from per-row snapshots. It stays lossless for every sampler feature and the tool
-  grammar. Two generating slots verify in one step.
+- **Speculative decoding** (`--mtp`, `--mtp-k`): Qwen 4's own MTP head (in the main GGUF) drafts k tokens a step and the
+  target verifies them as one chunk, accepted losslessly for every sampler feature and the tool grammar. Bolt takes a
+  DFlash draft (`--draft`, `--draft-block`).
 - **Experts between the card and the CPU.** The busiest experts by a routing profile live on the card; the CPU computes
   a step's cold pairs (AVX2 and AVX-VNNI, from the file's mapping, at fiona's memory bandwidth) while the card runs the
   hot ones, and long prefill steps copy the busiest cold sets onto the card.
-- **Scheduling.** Continuous batching of two slots with chunked prefill (1,024 tokens a chunk, up to 8,192 a step),
-  generating slots first. The slots share one K/V pool for the full-attention visits, and the sliding ones keep rings.
-  Prefix reuse keeps a slot's K/V for the next turn; checkpoints of the rings and convolution states in host memory let a
-  slot go back to an earlier point of its conversation.
-- **Image input** (`--mmproj`). Pictures are prepared as llama.cpp's mtmd does and encoded by Inkling's 23-layer tower on
-  the matrix units. Its weights stay in host memory and stream in a layer at a time, and it runs in the engine's idle step
-  buffers, so it costs the card 1 MiB.
+- **Scheduling.** Continuous batching of two slots with chunked prefill (2,048 tokens), generating slots first. The slots
+  share one K/V pool in host memory; the DeltaNet states cannot be cut back, so snapshots of them (8, in pinned host memory)
+  let a slot go back to an earlier point of its conversation.
+- **Image input** (`--mmproj`). Pictures are prepared as llama.cpp's mtmd does and encoded by the Qwen3-VL tower on the
+  matrix units, up to `--image-max-tokens` (1,024) rows.
 - **Embeddings** (`--embed-model`, `--embed-mmproj`). EmbeddingGemma 2 runs on its own queue and port. It takes text and
   image inputs.
 - **The reranker** (`--rerank-*`). llama.cpp's `POST /v1/rerank` (also `/rerank`, `/v1/reranking`) over ggml-org's
@@ -159,23 +151,21 @@ nix develop -c bash -c 'cmake -S . -B build -G Ninja && ninja -C build'
 Installed binaries use the system's Level Zero driver from `/run/opengl-driver` (on NixOS,
 `hardware.graphics.extraPackages = [ pkgs.intel-compute-runtime ]`). The dev shell carries its own copy of the drivers.
 
-The model files are flake packages too (`nix/models.nix`), fetched at pinned revisions: `inkling-2-mini` and
-`inkling-2-mini-mmproj` (Unsloth's), `inkling-2-mini-dflash2` (Inco's draft, which llama.cpp 55d48281's converter wrote
-as a GGUF and eklow publishes in Q8_0), `qwen3-reranker`, and Bolt's files.
+The model files are flake packages too (`nix/models.nix`), fetched at pinned revisions: `qwen4-35b-a3b` (both of Unsloth's
+UD-Q4_K_M shards in one directory) and `qwen4-35b-a3b-mmproj`, `qwen3-reranker`, and Bolt's files.
 
 ## Running
 
 ```sh
-eklow-server --model Inkling-2-Mini-UD-Q4_K_M.gguf --alias inkling-2-mini --host 0.0.0.0 --port 8081 \
-  --expert-profile data/inkling-2-mini-experts.json --mmproj mmproj-F16.gguf \
-  --draft Inkling-2-Mini-DFlash2-Q8_0.gguf \
+eklow-server --model Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --alias qwen4-35b-a3b --host 0.0.0.0 --port 8081 \
+  --expert-profile data/qwen4-35b-a3b-experts.json --kv-pool 300000 --mmproj mmproj-F16.gguf --mtp --mtp-k 1 \
   --embed-model embeddinggemma-2-Q8_0.gguf --embed-mmproj mmproj-embeddinggemma-2-Q8_0.gguf --embed-port 8082 \
   --rerank-model qwen3-reranker-0.6b-q8_0.gguf --rerank-port 8085
 ```
 
 ```sh
 curl http://localhost:8081/v1/chat/completions -H 'Content-Type: application/json' -d '{
-  "model": "inkling-2-mini",
+  "model": "qwen4-35b-a3b",
   "messages": [{"role": "user", "content": "Why is the sky blue?"}],
   "stream": true
 }'
@@ -207,12 +197,13 @@ The flake's module, `services.eklow`, serves named chat instances, each as the u
 services.eklow = {
   enable = true;
   package = inputs.eklow.packages.${system}.default;
-  instances.inkling = {
-    model = inputs.eklow.packages.${system}.inkling-2-mini;
-    mmproj = inputs.eklow.packages.${system}.inkling-2-mini-mmproj;
-    draft = inputs.eklow.packages.${system}.inkling-2-mini-dflash2;
-    expertProfile = "${inputs.eklow.packages.${system}.default}/share/eklow/inkling-2-mini-experts.json";
-    alias = "inkling-2-mini";
+  instances.qwen4 = {
+    model = "${inputs.eklow.packages.${system}.qwen4-35b-a3b}/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";
+    mmproj = inputs.eklow.packages.${system}.qwen4-35b-a3b-mmproj;
+    expertProfile = "${inputs.eklow.packages.${system}.default}/share/eklow/qwen4-35b-a3b-experts.json";
+    kvPool = 300000;
+    mtp = 1;
+    alias = "qwen4-35b-a3b";
     port = 8081;
   };
   reranker.model = inputs.eklow.packages.${system}.qwen3-reranker;
@@ -230,11 +221,10 @@ The log, on stdout (`journalctl -u eklow-<name>`), has:
 ## Hardware assumptions
 
 This is not a general-purpose engine:
-- One Intel Arc DG2 card, through Level Zero (for Inkling, the runtime's v2 adapter, which eklow-server selects: a
-  dependent small kernel costs ~2 us there against ~4.5). The kernels are tuned for the A770M's 32 Xe-cores, 128 registers
+- One Intel Arc DG2 card, through Level Zero. The kernels are tuned for the A770M's 32 Xe-cores, 128 registers
   a thread and 64 KB of shared memory a work-group.
-- For Inkling, host memory for its cold experts (~8.6 GiB of the file's mapping) and the slots' checkpoints (pinned, 324
-  MiB each), and CPU cores to compute the cold experts.
+- For Qwen 4, host memory for its cold experts (from the file's mapping), the K/V pool, the snapshots (pinned, ~68 MB
+  each) and the n-gram table (11.5 GB, read through the page cache), and CPU cores to compute the cold experts.
 - Card memory is sized from the free memory the driver reports (Level Zero Sysman), because allocations succeed past what
   the card holds and the first kernels then fail.
 - Nothing else may use the card beside the server. A second program on it starves the running server into
@@ -244,16 +234,16 @@ This is not a general-purpose engine:
 
 | | |
 |---|---|
-| `src/engine` | the serving forward passes: Inkling's (`engine_inkling`: the loop, hot and cold experts, the shared K/V pool and sliding rings, checkpoints, the draft's captures and verify rollback) and Bolt's (`engine_gemma4`) |
-| `src/kernels` | XMX matmuls for the files' formats (NVFP4 and Q4_K experts, int8 GEMVs for decode, fp16 GEMMs for prefill), flash attention over the paged cache with Inkling's bias and sink, long prefill attention in key segments, the short convolutions and depth mixes, the drafts' kernels, fused small kernels; `ref` holds the reference kernels |
+| `src/engine` | the serving forward passes: Qwen 4 35B-A3B's (`engine_qwen4`: hot and cold experts, QSA over the host K/V pool, snapshots, the MTP head and verify rollback) and Bolt's (`engine_gemma4`) |
+| `src/kernels` | XMX matmuls for the files' formats (Q4_K, IQ4_XS, Q5_K and Q6_K experts, int8 GEMVs for decode, fp16 GEMMs for prefill), flash attention over the paged cache, long prefill attention in key segments, Qwen 4's sparse attention, DeltaNet, hyper-connections and n-gram embedding kernels, the drafts' kernels; `ref` holds the reference kernels |
 | `src/cpu` | the cold experts' FFN on the host CPU |
-| `src/model` | GGUF loading, Inkling 2 Mini's and Gemma 4 E4B's configurations and reference forward passes, the DFlash drafts, the vision towers, EmbeddingGemma 2, Qwen3-Reranker |
+| `src/model` | GGUF loading, Qwen 4 35B-A3B's host reference and Gemma 4 E4B's configuration and reference forward pass, the DFlash drafts, the vision towers, EmbeddingGemma 2, Qwen3-Reranker |
 | `src/vega` | vega's checker: the Qwen3.5-0.8B reader, vegaml's prompt and engine, laya's policies and System One |
 | `src/serve`, `src/text` | the schedulers, OpenAI layers and tool-call grammars, the sampler and lossless acceptance, the disk prefix cache; the tokenizers, the chat templates and output parsers |
 | `src/rt`, `src/image` | device selection and free memory, the copy engine; image decoding and preparation |
 | `tools/` | `eklow-server` (`tools/server`), the engine, kernel and draft tests and benchmarks, the reference runs and comparisons (`tools/ref`), the checker's and the reranker's tools, the server tests and benchmarks (`tools/server`, `tools/bench`) |
 | `nix/` | the package, the NixOS module, the model files (`models.nix`), and llama.cpp builds as the oracle |
-| `data/` | Inkling's routing profile |
+| `data/` | Qwen 4's routing profile |
 | `DESIGN.md` | the original target and the shape of the system |
 | `DECISIONS.md` | dated decisions with their measurements: why each piece is the way it is |
 | `STATUS.md` | what's done and what's open |
@@ -265,13 +255,12 @@ eklow links [cpp-httplib](https://github.com/yhirose/cpp-httplib) (MIT) for its 
 pictures; it carries no other code from other projects.
 
 The models' math follows llama.cpp's graphs (MIT), and llama.cpp is also the oracle (`nix/oracle*.nix` build it); the
-quantized layouts are ggml's. The chat templates are ports of Inkling 2 Mini's, Gemma 4's and Nemotron-3.5-Bolt-E4B's
+quantized layouts are ggml's. The chat templates are ports of Qwen 4 35B-A3B's (llama.cpp's `Qwen4-35B-A3B.jinja`), Gemma 4's and Nemotron-3.5-Bolt-E4B's
 `chat_template.jinja`. The tokenizers follow Hugging Face's `tokenizer.json`. The checker follows vegaml and laya; the
 reranker follows llama.cpp's rank pooling.
 
 The models' licenses are their own:
-- Inkling 2 Mini is Thinking Machines' (Apache-2.0); its GGUFs are Unsloth's.
-- Inkling-2-Mini-DFlash2 is Inco's (Apache-2.0).
+- Qwen 4 35B-A3B is Qwen's (Apache-2.0); its GGUFs are Unsloth's.
 - EmbeddingGemma 2 and Gemma 4 E4B's projector are Google's (Apache-2.0).
 - Qwen3.5-0.8B and Qwen3-Reranker-0.6B are Alibaba's (Apache-2.0).
 - Nemotron-3.5-Bolt-E4B and its DFlash draft are NVIDIA's (OpenMDW-1.1).

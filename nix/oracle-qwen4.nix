@@ -1,6 +1,6 @@
 # eklow-oracle, eklow-chat-oracle and eklow-grammar-oracle against llama.cpp master 59b71652 (after "model: qwen4",
 # #33626) built with CUDA (sm_89, e-workstation's 4090): Qwen 4 35B-A3B's reference (qwen4exp). The same two build fixes
-# as oracle-inkling.nix: no web UI (its PWA step fails in the sandbox), and NVML's headers for ggml-cuda.
+# as the former Inkling oracle: no web UI (its PWA step fails in the sandbox), and NVML's headers for ggml-cuda.
 #   nix-build --impure nix/oracle-qwen4.nix -o oracle-qwen4
 #   LD_LIBRARY_PATH=/run/opengl-driver/lib oracle-qwen4/bin/eklow-oracle --ngl 99 ...
 let

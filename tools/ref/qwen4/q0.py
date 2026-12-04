@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Qwen 4 35B-A3B's Q0 ground truth from llama.cpp 59b71652 (DECISIONS 2026-12-03): the chat template and output
 parser cases, the tokenizer strings, and the forward prompts. Every case is synthetic or eklow's own public text.
-After Inkling's m0.py (tools/ref/inkling/m0.py).
+After Inkling's m0.py (removed with Inkling, DECISIONS 2026-12-04).
 
   q0.py cases   OUT_DIR             write cases.json (template + parser) and strings.json (tokenizer)
   q0.py prompts OUT_DIR ORACLE GGUF render the forward requests with eklow-chat-oracle, cut to length, and
