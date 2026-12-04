@@ -9,10 +9,12 @@
 #                  indexer picks and router picks)
 # short and tools run in reference mode (fp32 K/V, no flash attention), every layer on the card (--ngl 99; the
 # n-gram table's rows are looked up on the CPU); long and deep run --fast (flash attention, f16 K/V, as llama-server
-# runs), the only way the 12k and 33k prompts fit beside the weights. Names a graph gives twice (the hc_* tensors, once
+# runs; with Q0_NGL=0 Q0_FWD=cpu the same dumps from the CPU backend, into cpu/), the only way the 12k and 33k prompts fit beside the weights. Names a graph gives twice (the hc_* tensors, once
 # for attention and once for the FFN) are NAME and NAME#1; hc_combine-L is the residual after attention, l_last-L after the FFN. Holds ~/.local/state/4090.lock for the forward passes.
 set -euo pipefail
 out=$1 gguf=$2 bin=$3 names=${4:-short tools long deep}
+# Q0_GEN=N overrides the number of greedy tokens (0 for the CPU band)
+ngl=${Q0_NGL:-99} fwd=${Q0_FWD:-fwd} threads=${Q0_THREADS:-8}  # Q0_NGL=0 Q0_FWD=cpu: llama.cpp's CPU backend, the band of CPU against CUDA
 export LD_LIBRARY_PATH=/run/opengl-driver/lib
 cd "$out"
 [[ -s chat.json ]] || "$bin/eklow-chat-oracle" --model "$gguf" --cases cases.json --out chat.json
@@ -40,13 +42,13 @@ exec 9>"$HOME/.local/state/4090.lock"
 flock 9
 run() {  # name ubatch dump_last generate tensors extra_flags
   [[ " $names " == *" $1 "* ]] || return 0
-  mkdir -p "fwd/$1"
-  nice -n 19 "$bin/eklow-oracle" --model "$gguf" --out "fwd/$1" --prompt-file "prompts/$1.txt" --ngl 99 --threads 8 \
-    --ubatch "$2" --dump-last "$3" --generate "$4" --tensors "$5" --gen-tensors "$gen" $6 2>"fwd/$1/oracle.log"
-  tail -2 "fwd/$1/oracle.log"
+  mkdir -p "$fwd/$1"
+  nice -n 19 "$bin/eklow-oracle" --model "$gguf" --out "$fwd/$1" --prompt-file "prompts/$1.txt" --ngl "$ngl" --threads "$threads" \
+    --ubatch "$2" --dump-last "$3" --generate "${Q0_GEN:-$4}" --tensors "$5" --gen-tensors "$gen" $6 2>"$fwd/$1/oracle.log"
+  tail -2 "$fwd/$1/oracle.log"
 }
 run short 0 0 64 "$every$short_extra" ""
 run tools 512 512 64 "$every$detail" ""
 run long 512 256 32 "$every$detail" --fast
 run deep 512 128 32 "$every" --fast
-du -sh fwd/*
+du -sh "$fwd"/*
