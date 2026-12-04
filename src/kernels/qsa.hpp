@@ -169,7 +169,7 @@ constexpr int kPickSplits = 32, kSplits = kPickSplits + 1;  // 16 blocks a split
 struct AttnScratch {  // the matrix-unit kernel: partials of up to kMaxSplitRows (R x splits) rows: m and l [rows][16], o [rows][16][256]; the scalar kernel's [R][16][kSplits]
   float *m = nullptr, *l = nullptr, *o = nullptr;
 };
-constexpr int kMaxSplitRows = 512, kMaxSplits = 132;  // (R x splits) rows of partials; 129 chunks of 4 entries are the most a row has to split
+constexpr int kMaxSplitRows = 512, kMaxSplits = 65;  // (R x splits) rows of partials, and the most splits a row gets (the merge reads them all; 33 to 129 measured within noise of each other, 65 a little ahead)
 AttnScratch alloc_attn_scratch(sycl::queue& q, int R);
 void free_attn_scratch(sycl::queue& q, AttnScratch& s);
 
