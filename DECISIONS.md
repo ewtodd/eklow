@@ -5562,3 +5562,32 @@ Q2 prefill is chunked, decode was only checked free-running). Candidates: the co
 draft's acceptance is judged against is 1-row. Not chased here.
 **Not done:** the draft's taps are only the callback; DeltaNet snapshot memory is pinned (malloc_host) per snapshot (67.7 MB each, 19
 at 16k spacing to 300k is 1.3 GB); the 300k pool itself was not allocated in these runs (20k and 4k pools; 300k = 3.2 GB pinned).
+
+## 2026-12-04 — Qwen 4 Q3 continued: one-row steps against chunks against llama.cpp, and the images merged in
+
+**One row against many, each against Q0** (`eklow-engine-run-qwen4 --qsa --gen 40 --gen-both 8`: the prompt prefilled in 512-row chunks or one row a step, then
+the gen steps from llama.cpp's greedy tokens run twice from one snapshot, one row a step and in chunks of 8; real profile, 5.6-5.8k experts on the card; the
+placement differs a little between runs, which moves the numbers as below):
+
+| case | llama.cpp CPU vs CUDA | prefill 512-row chunks | prefill one row a step | gen, one row | gen, 8-row chunks |
+|---|---|---|---|---|---|
+| short, last 75 | 63/75, KL 0.119 | 63/75, 0.127 | 62/75, 0.128 (65/75, 0.137 another placement) | 36/40, 0.027 (37/40, 0.030) | 38/40, 0.028 (37/40, 0.037) |
+| tools, last 64 | 55/64, KL 0.100 | 53/64, 0.171 | 55/64, 0.376 (56/64, 0.283 another placement) | 38/40, 0.028 (37/40, 0.026) | 38/40, 0.027 (37/40, 0.030) |
+
+Neither path is clearly further from llama.cpp: on short both sit at its CPU-against-CUDA distance; on tools both are above it, and the spread between two
+placements of the same path (0.28-0.38 one-row, 0.17-0.34 chunked) is as large as the gap between the paths; the decode steps on llama.cpp's own tokens agree
+to 0.026-0.037 KL whichever shape. So the 0.2-0.9 relative logits difference between one-row and 2+-row runs of the same tokens (entry above) is the model's
+sensitivity to rounding (near-tied routing, the sparse picks), not a bug in either path; the extra KL of tools over the band is QSA attention's (the fp32
+dense-attention ablation gets 0.142), which qwen4/qsa-acc works on. For speculative decoding the consequence is that verify rows (2+ rows) and plain decode
+(one row) are two draws of that noise, equally close to the model.
+
+**Images.** `qwen4/vision-engine` (bbb35b0, e0297e6) merged into qwen4/q3 (conflicts only in `Chunk` and the decode/prefill branches of `Qsa::attention`, both
+resolved by keeping the verify loop and passing `RPos{rows.rpos_dev + row, rows.n}` to prep/idx_pool/idx_scores). Additions on top: `Chunk::rope_delta` defaults to -1 =
+the slot's own, which the engine tracks (`Engine::rope_delta(slot)`; the vision driver's explicit values still work), snapshots carry it and restore sets it;
+a verify block may not hold image rows. The indexer's `ring_pos` (the M-RoPE position of the block in progress's first member) is part of QSA's snapshot,
+and a rollback restores it from a per-(layer, slot) history of the last 32 rows' positions (`hist_rp`), as it does the ring's raw keys. Checks through the merge
+(`eklow-engine-run-qwen4-image`, case one and two, oracle's rows and eklow's rows, 16 logits rows, 12 greedy tokens): bit for bit the numbers and ids of the
+vision branch's own build run in the same session (one: 15/16, KL 0.0496 and 14/16, 0.0514; two: 11/16, 0.619 and 14/16, 0.535; the same greedy ids), and a
+snapshot after the prefill, rewind and the same greedy steps with the engine's own rope_delta: ids identical, logits bit for bit, 4 of 4. The Q3 checks run
+again on the merged build: all pass as above. Not covered: a snapshot or rollback with an image block in progress at a position that is not a multiple of 4
+(both prompts end on a block boundary, 280 and 204), so `ring_pos`'s restore and rollback paths are written but unexercised.
