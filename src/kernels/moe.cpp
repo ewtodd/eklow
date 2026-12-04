@@ -1248,18 +1248,34 @@ void gemv_down_s(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles) 
   q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(max_tiles) * S, size_t(units)), sycl::range<2>(S, 1)), k);
 }
 
-// K splits of the GEMVs (threads a work-group): gate_up's K is 36 steps, down's 18 (Q8_0's records are bigger: 3 threads and
-// one column group each). NVFP4 runs scale-after (Gemv::compute); the others dequantize with their scales first.
+// K splits of the GEMVs (threads a work-group): gate_up's K is 36 steps (Inkling) / 32 (Qwen), down's 18 / 8 (Q8_0's records are bigger: 3 threads and
+// one column group each). NVFP4 runs scale-after (Gemv::compute); the others dequantize with their scales first. EKLOW_MOE_GU_S / EKLOW_MOE_DOWN_S
+// (a test of more threads a unit: each thread's chain of record steps is the kernel's latency) pick the split where it divides K.
+inline int env_split(const char* name, int dflt) {
+  const char* e = std::getenv(name);
+  return e ? std::atoi(e) : dflt;
+}
 template <Format F, int CG>
 void gemv_gu(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles, float beta, float lb) {
+  static const int want = env_split("EKLOW_MOE_GU_S", 4);
+  const int kst = int(L.gate_up.k / kStepK);
+  if (want == 16 && kst % 16 == 0) return gemv_gu_s<F, CG, 16, F == Format::NVFP4>(q, L, s, max_tiles, beta, lb);
+  if (want == 8 && kst % 8 == 0) return gemv_gu_s<F, CG, 8, F == Format::NVFP4>(q, L, s, max_tiles, beta, lb);
   gemv_gu_s<F, CG, 4, F == Format::NVFP4>(q, L, s, max_tiles, beta, lb);
 }
 
 // down's K is 18 steps for Inkling (3 threads) and 8 for Qwen (4).
 template <Format F, int CG>
 void gemv_down(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles) {
-  if constexpr (F == Format::NVFP4 || F == Format::Q8_0) gemv_down_s<F, CG, 3, F == Format::NVFP4>(q, L, s, max_tiles);
-  else gemv_down_s<F, CG, 4, false>(q, L, s, max_tiles);
+  static const int want = env_split("EKLOW_MOE_DOWN_S", 4);
+  const int kst = int(L.down.k / kStepK);
+  if constexpr (F == Format::NVFP4 || F == Format::Q8_0) {
+    gemv_down_s<F, CG, 3, F == Format::NVFP4>(q, L, s, max_tiles);
+  } else {
+    if (want == 8 && kst % 8 == 0) return gemv_down_s<F, CG, 8, false>(q, L, s, max_tiles);
+    if (want == 2 && kst % 2 == 0) return gemv_down_s<F, CG, 2, false>(q, L, s, max_tiles);
+    gemv_down_s<F, CG, 4, false>(q, L, s, max_tiles);
+  }
 }
 
 // The formats of a layer's tables, to the kernels.
