@@ -6,9 +6,10 @@
 //
 // Inputs are random unit-variance rows routed by the layer's own router (softmax over ffn_gate_inp . x, the 8 best, weights
 // renormalised). Check: relative L2 of each token's output row against the reference (median and max over tokens), gate
-// <= 3e-3 median and <= 1e-2 max (fp16 activations and fp16-rounded scales on the card); with --hot only the hot experts
-// count on both sides. --dequant also checks the formats' decoded weights alone: every weight of one expert against ggml's
-// dequantization through a one-hot activation (K = 1 token), reporting the max relative error of the fp16 pipeline.
+// <= 3e-3 median and <= 1e-2 max (fp16 activations and fp16-rounded scales on the card). With --hot the experts not on the card
+// run on the CPU (cpu::experts_ffn_pairs, int8 activations) and are added, as the engine does: the sum is held to the same
+// bounds against the reference over all 256 experts, loosened to 2e-2 and 3e-2 where the CPU is involved (it quantizes both stages'
+// activations to int8: about 1.1e-2 on random rows, the same for every format); --hot 0 is the CPU alone.
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
@@ -24,6 +25,7 @@
 #include <vector>
 
 #include "kernels/moe.hpp"
+#include "cpu/expert.hpp"
 #include "kernels/ref.hpp"
 #include "model/qwen4.hpp"
 #include "rt/device.hpp"
@@ -74,6 +76,17 @@ void par(int64_t n, Fn fn) {
   for (auto& x : th) x.join();
 }
 
+cpu::QType cpu_type(gguf::Type t) {
+  switch (t) {
+    case gguf::Type::Q8_0: return cpu::QType::Q8_0;
+    case gguf::Type::Q5_K: return cpu::QType::Q5_K;
+    case gguf::Type::Q4_K: return cpu::QType::Q4_K;
+    case gguf::Type::Q6_K: return cpu::QType::Q6_K;
+    case gguf::Type::IQ4_XS: return cpu::QType::IQ4_XS;
+    default: throw std::runtime_error(std::string("no CPU kernel for ") + gguf::type_name(t));
+  }
+}
+
 const gguf::Tensor& need(const model::GgufSet& f, const std::string& n) {
   const gguf::Tensor* t = f.tensor(n);
   if (!t) throw std::runtime_error("missing tensor " + n);
@@ -96,10 +109,10 @@ par(rows, [&](int64_t r) { model::dequantize_row(t.type, base + uint64_t(r) * rb
 int main(int argc, char** argv) {
   std::string path;
   std::vector<int64_t> layers = {0, 3, 4}, tokens = {1, 2, 8, 64, 512};
-  std::vector<int> hot_pct = {100, 60};
+  std::vector<int> hot_pct = {100, 60, 0};
   int reps = 20;
   uint32_t seed = 1;
-  bool check = true, timing = true, dq = false;
+  bool check = true, timing = true;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
@@ -110,7 +123,6 @@ int main(int argc, char** argv) {
     else if (a == "--seed") seed = uint32_t(std::atoi(next().c_str()));
     else if (a == "--no-check") check = false;
     else if (a == "--no-time") timing = false;
-    else if (a == "--dequant") dq = true;
     else if (a == "--hot") {
       hot_pct.clear();
       for (int64_t v : list(next())) hot_pct.push_back(int(v));
@@ -129,6 +141,7 @@ int main(int argc, char** argv) {
     const model::Qwen4Config cfg = model::Qwen4Config::from_gguf(f);
     const int64_t E = cfg.n_embd, F = cfg.n_ff_exp, NE = cfg.n_expert, NU = cfg.n_expert_used;
     const int64_t max_tok = *std::max_element(tokens.begin(), tokens.end());
+    cpu::Pool* pool = new cpu::Pool(std::min(16u, std::max(2u, std::thread::hardware_concurrency())));
     moe::Scratch* scratch = moe::reserve(q, max_tok, NU, E, F);
     std::printf("scratch %.1f MiB (slab %lld tokens)\n", double(moe::scratch_bytes(*scratch)) / 1048576.0, (long long)moe::scratch_slab());
     bool all_ok = true;
@@ -189,6 +202,51 @@ int main(int argc, char** argv) {
         return dqs[size_t(e)];
       };
 
+      // the reference over all experts, per token count, once (fp32 weights from ggml's dequantization, double sums)
+      std::vector<std::vector<double>> refs(tokens.size());
+      if (check)
+        for (size_t ti = 0; ti < tokens.size(); ++ti) {
+          const int64_t Tn = tokens[ti];
+          for (int64_t t = 0; t < Tn; ++t)
+            for (int64_t i = 0; i < NU; ++i) get(ids[size_t(t * NU + i)]);
+          refs[ti].assign(size_t(Tn * E), 0.0);
+          par(Tn, [&](int64_t t) {
+            std::vector<float> s(static_cast<size_t>(F));
+            for (int64_t i = 0; i < NU; ++i) {
+              const int e = ids[size_t(t * NU + i)];
+              const Dq& d = dqs[size_t(e)];
+              for (int64_t o = 0; o < F; ++o) {
+                double a = 0, c = 0;
+                for (int64_t k = 0; k < E; ++k) a += double(d.g[size_t(o * E + k)]) * double(x[size_t(t * E + k)]), c += double(d.u[size_t(o * E + k)]) * double(x[size_t(t * E + k)]);
+                s[size_t(o)] = float(a / (1.0 + std::exp(-a)) * c);
+              }
+              for (int64_t o = 0; o < E; ++o) {
+                double a = 0;
+                for (int64_t k = 0; k < F; ++k) a += double(d.d[size_t(o * F + k)]) * double(s[size_t(k)]);
+                refs[ti][size_t(t * E + o)] += double(w[size_t(t * NU + i)]) * a;
+              }
+            }
+          });
+        }
+      auto rel_l2 = [&](size_t ti, const std::vector<float>& got, const char* what, int64_t Tn, int hp_now) {
+        std::vector<float> rels(static_cast<size_t>(Tn));
+        for (int64_t t = 0; t < Tn; ++t) {
+          double num = 0, den = 0;
+          for (int64_t o = 0; o < E; ++o) {
+            const double dlt = double(got[size_t(t * E + o)]) - refs[ti][size_t(t * E + o)];
+            num += dlt * dlt;
+            den += refs[ti][size_t(t * E + o)] * refs[ti][size_t(t * E + o)];
+          }
+          rels[size_t(t)] = float(den > 0 ? std::sqrt(num / den) : std::sqrt(num));
+        }
+        std::sort(rels.begin(), rels.end());
+        const float med = rels[rels.size() / 2], mx = rels.back();
+        const bool cpu_in = hp_now < 100;  // int8 activations in both stages of the CPU path: about 1e-2 on random rows
+        const bool ok = cpu_in ? (med <= 2e-2f && mx <= 3e-2f) : (med <= 3e-3f && mx <= 1e-2f);
+        all_ok = all_ok && ok;
+        std::printf("  T=%-5lld %-10s rel L2 median %.2e max %.2e  %s\n", (long long)Tn, what, med, mx, ok ? "ok" : "FAIL");
+      };
+
       for (int hp : hot_pct) {
         std::vector<bool> hot(static_cast<size_t>(NE), true);
         if (hp < 100) {
@@ -199,57 +257,76 @@ int main(int argc, char** argv) {
           std::fill(hot.begin(), hot.end(), false);
           for (int64_t i = 0; i < NE * hp / 100; ++i) hot[size_t(perm[size_t(i)])] = true;
         }
-        const auto t0 = std::chrono::steady_clock::now();
-        moe::Layer layer = moe::upload_split(q, graw, gstride, uraw, ustride, draw, dstride, NE, hp < 100 ? &hot : nullptr);
-        const double up_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::printf("\nlayer %lld hot %d%%: gate/up %s, down %s, %.1f MiB on the card (uploaded in %.1f s)\n", (long long)L, hp,
-                    gguf::type_name(tg.type), gguf::type_name(td.type), double(layer.bytes) / 1048576.0, up_s);
-        for (int64_t Tn : tokens) {
+        moe::Layer layer;
+        if (hp > 0) {
+          const auto t0 = std::chrono::steady_clock::now();
+          layer = moe::upload_split(q, graw, gstride, uraw, ustride, draw, dstride, NE, hp < 100 ? &hot : nullptr);
+          const double up_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+          std::printf("\nlayer %lld hot %d%%: gate/up %s, down %s, %.1f MiB on the card (uploaded in %.1f s)\n", (long long)L, hp,
+                      gguf::type_name(tg.type), gguf::type_name(td.type), double(layer.bytes) / 1048576.0, up_s);
+        } else {
+          std::printf("\nlayer %lld on the CPU alone: gate/up %s, down %s\n", (long long)L, gguf::type_name(tg.type), gguf::type_name(td.type));
+        }
+        for (size_t ti = 0; ti < tokens.size(); ++ti) {
+          const int64_t Tn = tokens[ti];
+          // the cold experts on the CPU: each cold expert's pairs, int8 activations, weighted by the router's and summed
+          std::vector<float> cold_out(size_t(Tn * E), 0.0f);
+          int cold_pairs = 0;
+          auto run_cold = [&]() {
+            std::fill(cold_out.begin(), cold_out.end(), 0.0f);
+            std::vector<std::vector<int>> by(static_cast<size_t>(NE));  // pair indices
+            for (int64_t p = 0; p < Tn * NU; ++p)
+              if (!hot[size_t(ids[size_t(p)])]) by[size_t(ids[size_t(p)])].push_back(int(p));
+            std::vector<cpu::ExpertRef> refs_e;
+            std::vector<int> off{0};
+            std::vector<const float*> xs;
+            std::vector<int> pairs;
+            for (int64_t e = 0; e < NE; ++e) {
+              if (by[size_t(e)].empty()) continue;
+              cpu::ExpertRef r;
+              r.gu_type = cpu_type(tg.type);
+              r.dn_type = cpu_type(td.type);
+              r.gu = tg.data + uint64_t(e) * gstride;
+              r.up = tu.data + uint64_t(e) * ustride;
+              r.dn = td.data + uint64_t(e) * dstride;
+              r.gu_scale = r.dn_scale = 1.0f;
+              refs_e.push_back(r);
+              for (int p : by[size_t(e)]) {
+                xs.push_back(&x[size_t(p / NU) * size_t(E)]);
+                pairs.push_back(p);
+              }
+              off.push_back(int(pairs.size()));
+            }
+            cold_pairs = int(pairs.size());
+            if (pairs.empty()) return;
+            std::vector<std::vector<float>> ys(pairs.size(), std::vector<float>(static_cast<size_t>(E)));
+            std::vector<float*> yp;
+            for (auto& v : ys) yp.push_back(v.data());
+            cpu::experts_ffn_pairs(refs_e.data(), int(refs_e.size()), off.data(), E, F, xs.data(), yp.data(), 0.0f, 0.0f, *pool);
+            for (size_t i = 0; i < pairs.size(); ++i) {
+              const int p = pairs[i];
+              const float wt = w[size_t(p)];
+              float* o = &cold_out[size_t(p / NU) * size_t(E)];
+              for (int64_t c = 0; c < E; ++c) o[c] += wt * ys[i][size_t(c)];
+            }
+          };
           if (check) {
-            q.memset(d_out, 0, size_t(Tn * E) * 4).wait();
-            moe::ffn(q, layer, d_x, Tn, d_ids, d_w, NU, 0.0f, 0.0f, *scratch, d_out);
-            q.wait();
-            std::vector<float> got(static_cast<size_t>(Tn * E));
-            q.memcpy(got.data(), d_out, got.size() * 4).wait();
-            std::vector<float> rels(static_cast<size_t>(Tn));
-            // reference: dequantize every expert the tokens touch (hot ones only), then fp32/double arithmetic
-            for (int64_t t = 0; t < Tn; ++t)
-              for (int64_t i = 0; i < NU; ++i)
-                if (hot[size_t(ids[size_t(t * NU + i)])]) get(ids[size_t(t * NU + i)]);
-par(Tn, [&](int64_t t) {
-              std::vector<double> acc(static_cast<size_t>(E), 0.0);
-              std::vector<float> s(static_cast<size_t>(F));
-              for (int64_t i = 0; i < NU; ++i) {
-                const int e = ids[size_t(t * NU + i)];
-                if (!hot[size_t(e)]) continue;
-                const Dq& d = dqs[size_t(e)];
-                for (int64_t o = 0; o < F; ++o) {
-                  double a = 0, c = 0;
-                  for (int64_t k = 0; k < E; ++k) a += double(d.g[size_t(o * E + k)]) * double(x[size_t(t * E + k)]), c += double(d.u[size_t(o * E + k)]) * double(x[size_t(t * E + k)]);
-                  s[size_t(o)] = float(double(a) / (1.0 + std::exp(-a)) * c);
-                }
-                for (int64_t o = 0; o < E; ++o) {
-                  double a = 0;
-                  for (int64_t k = 0; k < F; ++k) a += double(d.d[size_t(o * F + k)]) * double(s[size_t(k)]);
-                  acc[size_t(o)] += double(w[size_t(t * NU + i)]) * a;
-                }
-              }
-              double num = 0, den = 0;
-              for (int64_t o = 0; o < E; ++o) {
-                const double dlt = double(got[size_t(t * E + o)]) - acc[size_t(o)];
-                num += dlt * dlt;
-                den += acc[size_t(o)] * acc[size_t(o)];
-              }
-              rels[size_t(t)] = float(den > 0 ? std::sqrt(num / den) : std::sqrt(num));
-            });
-            std::vector<float> sorted = rels;
-            std::sort(sorted.begin(), sorted.end());
-            const float med = sorted[sorted.size() / 2], mx = sorted.back();
-            const bool ok = med <= 3e-3f && mx <= 1e-2f;
-            all_ok = all_ok && ok;
-            std::printf("  T=%-5lld rel L2 median %.2e max %.2e  %s\n", (long long)Tn, med, mx, ok ? "ok" : "FAIL");
+            std::vector<float> got(static_cast<size_t>(Tn * E), 0.0f);
+            if (hp > 0) {
+              q.memset(d_out, 0, size_t(Tn * E) * 4).wait();
+              moe::ffn(q, layer, d_x, Tn, d_ids, d_w, NU, 0.0f, 0.0f, *scratch, d_out);
+              q.wait();
+              q.memcpy(got.data(), d_out, got.size() * 4).wait();
+            }
+            if (hp < 100) {
+              run_cold();
+              for (size_t i = 0; i < got.size(); ++i) got[i] += cold_out[i];
+            }
+            char what[32];
+            std::snprintf(what, sizeof what, hp == 100 ? "card" : hp == 0 ? "cpu" : "card+cpu(%d)", cold_pairs);
+            rel_l2(ti, got, what, Tn, hp);
           }
-          if (timing) {
+          if (timing && hp > 0) {
             q.memset(d_out, 0, size_t(Tn * E) * 4).wait();
             moe::ffn(q, layer, d_x, Tn, d_ids, d_w, NU, 0.0f, 0.0f, *scratch, d_out);
             q.wait();
@@ -257,12 +334,20 @@ par(Tn, [&](int64_t t) {
             for (int r = 0; r < reps; ++r) moe::ffn(q, layer, d_x, Tn, d_ids, d_w, NU, 0.0f, 0.0f, *scratch, d_out);
             q.wait();
             const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - s0).count() / reps;
-            std::printf("  T=%-5lld %9.1f us a layer  (%.0f tok/s a layer)\n", (long long)Tn, us, double(Tn) / us * 1e6);
+            std::printf("  T=%-5lld card %9.1f us a layer  (%.0f tok/s a layer)\n", (long long)Tn, us, double(Tn) / us * 1e6);
+          }
+          if (timing && hp < 100) {
+            run_cold();
+            const auto s0 = std::chrono::steady_clock::now();
+            const int cr = std::max(1, reps / 4);
+            for (int r = 0; r < cr; ++r) run_cold();
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - s0).count() / cr;
+            std::printf("  T=%-5lld cpu  %9.1f us a layer for %d cold pairs (%.1f us a pair, with the host-side packing)\n", (long long)Tn, us, cold_pairs,
+                        cold_pairs ? us / cold_pairs : 0.0);
           }
         }
-        moe::free_layer(q, layer);
+        if (hp > 0) moe::free_layer(q, layer);
       }
-      if (dq && !check) std::printf("(--dequant needs the one-hot path: not implemented in this build)\n");
       sycl::free(d_ids, q);
       sycl::free(d_w, q);
       sycl::free(d_x, q);

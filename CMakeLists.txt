@@ -328,5 +328,5 @@ target_link_libraries(eklow-cpu-expert-test PRIVATE eklow_cpu eklow_host)
 # and the experts' formats on the card against them.
 target_sources(eklow_model PRIVATE src/model/qwen4.cpp)
 add_executable(eklow-moe-qwen4-test tools/moe_qwen4_test/main.cpp)
-target_link_libraries(eklow-moe-qwen4-test PRIVATE eklow_model)
+target_link_libraries(eklow-moe-qwen4-test PRIVATE eklow_model eklow_cpu)
 eklow_sycl(eklow-moe-qwen4-test)
