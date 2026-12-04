@@ -269,7 +269,7 @@ class Engine {
     bool shared_early = true;  // the shared expert queued before the host waits for the cold experts' rows
     bool q8_threads = true;    // one-row Q8_0 GEMVs with 16,384 threads, not 4,096 (xmx::g_q8_threads1; process-wide)
     bool route_pack = true;    // the routing and the cold path's host copies in one launch
-    bool router_fused = true;  // the router's matmul, top-k and the cold path's host copies in one launch (counter in rcount_)
+    bool router_fused = false;  // (off: no gain measured, 36.85 against 36.91 ms) the router's matmul, top-k and the cold path's host copies in one launch (counter in rcount_)
     bool up4 = true;           // the hyper-connection mix's second kernel with a sub-group a stream (hc::g_up4; process-wide)
   };
   const Opt& opt() const { return opt_; }
