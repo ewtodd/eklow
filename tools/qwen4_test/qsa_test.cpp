@@ -397,7 +397,7 @@ void bench_attend(sycl::queue& q, int64_t depth, int R) {
   AttnScratch as = alloc_attn_scratch(q, R);
   Picks pk{d_sel, kTop, d_n, d_ts, d_tc};
   std::printf("attend alone, %d queries, 512 picks each, a stage of %lld positions (%d blocks):\n", R, (long long)depth, n_blocks);
-  for (int var : {0, 1, 2, 3})
+  for (int var : {0, 1, 2})
   for (int dbg : {0, 1, 2, 4}) {
     g_attx_var = var;
     g_attx_dbg = dbg;

@@ -1028,7 +1028,6 @@ struct AttnX {
               simd<sycl::half, 128> A;
 #pragma unroll
               for (int mm = 0; mm < 8; ++mm) A.select<16, 1>(mm * 16) = rh.select<16, 1>(mm * 64 + k4 * 16);
-              if constexpr (V & 2) B4[0] = esimd::block_load<sycl::half, 128>(qbp + (g * 4 + k4) * 128);
               ag = xmxd::dpas<8, 8, float>(ag, B4[(V & 2) ? 0 : k4], A);
             }
           }
