@@ -138,6 +138,7 @@ void matmul_f32(sycl::queue& q, const float* w, int64_t n, int64_t k, const floa
         sycl::group_barrier(it.get_group());
         for (int32_t kk = 0; kk < len; kk += 4) {
           const sycl::float4 wv = wr[(k0 + kk) / 4];
+#pragma unroll
           for (int t = 0; t < kTok; ++t) {
             const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(&xs[t * kChunk + kk]);
             acc[t] += wv.x() * xv.x() + wv.y() * xv.y() + wv.z() * xv.z() + wv.w() * xv.w();
@@ -145,6 +146,7 @@ void matmul_f32(sycl::queue& q, const float* w, int64_t n, int64_t k, const floa
         }
         sycl::group_barrier(it.get_group());
       }
+#pragma unroll
       for (int t = 0; t < kTok; ++t)
         if (g * kTok + t < M) out[int64_t(g * kTok + t) * N + c] = acc[t];
     });

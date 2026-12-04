@@ -512,7 +512,7 @@ void mix(sycl::queue& q, const Mixer& m, const float* x_in, const Pre* pre, int6
 }
 
 void combine(sycl::queue& q, const float* x, const float* block, const float* inject, int64_t rows, float* x_out) {
-  // a flat range with work-groups of 256 (the 2-D range left the group size to the runtime: 3.4 ms a call at 4,096 rows against 0.9 ms of traffic)
+  // a flat range with work-groups of 256 (measured at 4,096 rows: 704 us for 302 MB, the traffic; the 2-D range it replaced took 731 us in the step: the same)
   constexpr int kPerRow = kEmbd / 4, kWg = 256;
   const size_t items = size_t(rows) * kStreams * kPerRow;
   note(q.parallel_for(sycl::nd_range<1>((items + kWg - 1) / kWg * kWg, kWg), [=](sycl::nd_item<1> it) {

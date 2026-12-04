@@ -257,7 +257,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
 
   // Workspace.
   x_ = dev(B * HCD);
-  xalt_ = dev(kFuseRows * HCD);
+  xalt_ = dev(c_.mtp ? kFuseRows * HCD : B * HCD);  // without the MTP block's buffers (mh_) the prefill rows' second stream buffer is its own
   rcount_ = sycl::malloc_device<int32_t>(16, q_);
   if (!rcount_) throw std::runtime_error("qwen4 engine: out of device memory");
   q_.memset(rcount_, 0, 16 * sizeof(int32_t)).wait();
@@ -717,9 +717,9 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   const auto t_work0 = std::chrono::steady_clock::now();
   // Decode-sized steps fold each block's combine into the next mix (hc_mix_fused): the streams ping-pong between x_ and xalt_, `pend` is the
   // block (with inj_) whose combine into xc is still to do. Dumps, teachers and taps want every combine as a stage of its own.
-  // Prefill chunks too (opt hc_prefill_fuse), with the MTP draft's idle buffer mh_ as the second stream buffer (a step has no draft pass inside it): the combine pass over
+  // Prefill chunks too (opt hc_prefill_fuse), with the MTP draft's idle buffer mh_ as the second stream buffer (a step has no draft pass inside it; xalt_ without the draft): the combine pass over
   // the streams (0.7 ms a call at 4,096 rows) goes into the mix's first kernel (+0.34 ms there).
-  float* const alt = T <= kFuseRows ? xalt_ : (opt_.hc_prefill_fuse && c_.mtp && T * HCD <= c_.max_batch * HCD ? mh_ : nullptr);
+  float* const alt = T <= kFuseRows ? xalt_ : (opt_.hc_prefill_fuse ? (c_.mtp ? mh_ : xalt_) : nullptr);
   const bool fuse = opt_.hc_fuse && alt && !dump && !teacher && !tap_ && extras_->hc_fused();
   float* xc = x_;
   float* xo = alt;
