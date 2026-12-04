@@ -6316,3 +6316,48 @@ Checks (fiona, production's arguments plus `--mtp --mtp-k 1 --mmproj`, port 1809
 requests with different user messages: the second 10,508 cached of 10,528; its answer "Rome" equals a fresh server's, `--snap-cold`, which sends only that request cold at temperature 0);
 `mtp_check_qwen4.py lossless --n 150`: chi-square 7.1 on 5 degrees of freedom (critical ~10); `qwen4_decode.py --kb 48` (12,253-token prompt): request 0 48.3 s cold, requests 1-5 cached 12,225
 tokens each (1.6-4.6 s). Not tested: images in the final message (the position mapping is by construction), a run of many conversations against the eviction order.
+
+## 2026-12-04 — Qwen 4 decode, round 3: tools KL attributed, the CPU is the last in every layer, checks on the merged head, the margin with an image
+
+Head: qwen4/opt-decode with main (80e10ea) and qwen4/opt-int (ff15697: opt-qsa 0edf251, whose fix removes the engine tool's per-layer QSA stage readbacks) merged.
+
+**Tools KL by option** (`tools/bench/qwen4-kl.sh`; Q0 `tools`, chunks 128/256/512, the real profile, 8 CPU threads, whole-card placement; prefill = the last 64 positions, top-1 / KL;
+decode = 40 steps fed llama.cpp's tokens, top-1 / KL):
+
+| configuration | prefill 128 | 256 | 512 | decode 128 | 256 | 512 |
+|---|---|---|---|---|---|---|
+| qwen4/opt-qsa's own build | 53 / 0.184 | 55 / 0.194 | 54 / 0.158 | 38 / 0.0282 | 38 / 0.0327 | 38 / 0.0424 |
+| every option off | 54 / 0.184 | 55 / 0.196 | 53 / 0.149 | 38 / 0.0283 | 38 / 0.0300 | 37 / 0.0390 |
+| defaults (all on) | 54 / 0.184 | 55 / 0.196 | 53 / 0.149 | 38 / 0.0280 | 37 / 0.0328 | 37 / 0.0396 |
+| hc_fuse alone, shared_early alone, route_pack alone | identical to off | | | identical to off | | |
+| q8_threads alone | identical to off | | | 38 / 0.0274 | 38 / 0.0296 | 37 / 0.0387 |
+| up4 alone | identical to off | | | 38 / 0.0271 | 38 / 0.0300 | 37 / 0.0438 |
+
+Prefill KL is bit-identical across every configuration (the options act on steps of up to 16 rows). Decode KL moves by +-0.003 between q8_threads, up4 and the rest, in both
+directions (rounding), and three options are bit-identical to off: no option moves it systematically. The 0.184/0.196/0.149 is what qwen4/opt-qsa's own build gives in this
+harness (0.184/0.194/0.158); it is not the options. The 0.106/0.124/0.116 the QSA worker quotes I could not reproduce with their binary and the same arguments, with the
+profile derived from Q0's own tokens (`profile-q0.json`) and 16 threads either (0.315/0.261/0.125): the harness, not the merge, differs.
+
+**Overlap of the CPU experts and the card.** With `EKLOW_STEP_TIMING` a barrier after the hot and shared experts tells, when the CPU's rows are ready, whether the card is done:
+in every layer with cold experts (36-38 of 40 a step) the CPU finished last, with the shared expert queued early and late, and the rows never waited for the card.
+Hot (7.4 ms) and shared experts already run under the CPU's 5.9-7.9 ms; the card is idle for the rest of a layer's CPU path, and the host waits 14-23 ms a step for the routing
+(the chain before it). There is nothing further to move behind the CPU on the card; the CPU path (the pack -> host -> CPU -> add round trip, 160-200 us a layer) is the critical one.
+Next-layer work cannot start before this layer's cold rows are added (its first input).
+
+**Stage times on the merged head** (`--gen-chunk R`, `--profile`; ms a step, the QSA hook gone):
+
+| rows | step | hc | cold | hot | QSA | DeltaNet | router |
+|---|---|---|---|---|---|---|---|
+| 1 | 37.5 | 4.6 | 7.0 | 7.4 | 5.4 | 6.6 | 1.9 |
+| 2 | 45.2 | 6.8 | 10.1 | 7.9 | 5.8 | 6.9 | 2.6 |
+| 3 | 55.0 | 10.5 | 13.2 | 9.0 | 6.3 | 7.2 | 2.5 |
+| 4 | 60.0 | 11.6 | 14.8 | 9.9 | 8.1 | 6.9 | 2.5 |
+
+The options' A/B (all five on against off, 4 rounds x 31 steps): 37.06 -> 36.22 ms (+2.3%).
+
+**Checks on the merged head:** `eklow-engine-q3-qwen4` all modes passed (27 PASS, 0 failed; the rerun, two-slot and snapshot comparisons exact bit for bit; the pool test passed);
+`serve_test_qwen4.py` all ok (tools, efforts, streaming, cached prefix 10,508 of 10,528, two at once, cancel, end of turn under the grammar x8: 0 bad).
+
+**Margin with an image.** Production's shape with the 384 MiB default: 419 MB free after the experts; through serve_test, a 1,344 x 1,008 image (1,003 rows) and 10k-token tool prompts the
+lowest free memory was 332 MB (87 MB used after placement; the 2,048-row chunk is where it fell): the vision tower's buffers fit. Decode through the server on house-shaped
+requests: 35.9, 35.9 and 39.6 tok/s (1.82-1.97 tokens a verify).
