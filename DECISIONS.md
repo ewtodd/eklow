@@ -6445,3 +6445,45 @@ and `route_pack` (top-8 of 256 a row plus the copy of the layer's 4,096 x 2,048 
 goes away when the cold experts of a prefill chunk are staged to the card instead of computed on the CPU (the prefill worker's stager: not in this tree); the router GEMM could run on the matrix units with fp16 high/low parts of both operands (3 dpas a tile, accuracy ~1e-6: top-8 ties may still flip against fp32), ~10x faster (~0.2 s of the 0.23 s), at the price of either
 2 MB a layer of VNNI hi/lo weights (80 MB of card memory) or a 16-32 MB transposed hi/lo copy of the activations as scratch. Not built: ~2% of a prefill chunk (3.5 s at 1,200 tok/s) for a numerics change in the routing and card memory; the chunk's bulk is `moe_cold` (16-21 s of 23 s at 12k in the engine tool with the CPU path) and the hot experts' and shared expert's GEMMs
 (`Gemm16Kernel` Q8_0I at ~12 TFLOPS for the shared expert's gate/up against 26-55 for the dense fp16 GEMM), which belong to the prefill worker's GEMM work. Not checked: the `.zeinfo` of those kernels for EU fusion.
+
+## 2026-12-04 — Qwen 4 prefill, the expert GEMMs at prefill rows (qwen4/opt-qsa round 9)
+
+Head: qwen4/opt-qsa with qwen4/opt-prefill (8ff046b) merged in, to measure the staged cold path. fiona's card shared with two other workers (CPU load 5-10 throughout).
+Kernel numbers are `eklow-moe-qwen4-test --tokens 4096 --hot 100 --no-check` with `EKLOW_MOE_PROFILE=1` on a queue with profiling (new: the stages' times by the card's own
+timestamps of barriers either side, `g_dev`; and TFLOPS over the useful rows and over the tiles' padded rows); `--uniform` (new) routes every expert exactly 128 rows (full tiles).
+
+**The premise is mostly wrong: the K-quant GEMM is not at 12 TFLOPS.** On full tiles (`--uniform`, 256 tiles of 128 rows) `moe::Gemm` runs at **Q4_K gate_up 51.8, Q5_K gate_up 47.3, Q5_K/Q6_K down 43, IQ4_XS gate_up
+31.6 TFLOPS** (the dense fp16 GEMM's 26-55). `.zeinfo` (`IGC_ShaderDumpEnable=1` while linking): all six `Gemm` instances are fused (no `require_disable_eufusion`), 128 GRF, no spills, 32 KB of shared local
+memory (the Gemv ones carry `require_disable_eufusion`: the decode worker's). Where 12 goes: the real routing at 4,096 tokens (random rows through the layer's own router, 256 experts, ~128 rows each) needs
+373-418 tiles for 256 tiles' worth of pairs, so the useful rate is 62-65% of the padded one: gate_up 36 / down 31 TFLOPS useful (Q4_K / Q5_K layer 10) against 53 / 46 padded; the rest of a layer call is
+the gather (1.5-2.5 ms, a third of the GEMM's time), the group kernel and combine (launch-gap dominated in this harness), and the host's tile-count readback. A layer at 4,096 tokens, all 256 experts hot, wall:
+layer 3 (IQ4_XS/Q5_K) 9.69 ms, layer 10 (Q4_K/Q5_K) 8.41, layer 39 (Q5_K/Q6_K) 9.57 before; 8.49 / 7.22 / 8.35 after (-12 / -14 / -13%).
+Shared expert (`Gemm16Kernel` Q8_0I): the engine's `shared` stage is 0.12 s over the 12k prompt with the CPU cold path (1.0 ms a call for 25.8 GFLOP plus the add, i.e. ~26 TFLOPS), 0.33-0.37 s only
+while the cold sets are staged: the 12 TFLOPS in the lead's trace is the DMA's tax (and the stage mark may count a wait), not the kernel. Left alone.
+The prefill worker's cold stage inflates every stage by 20-50% while the DMA runs; the cold set's GEMMs are ~0.6-0.9 s of its 3.3 s `moe_cold` (a 66%-hot layer: gate_up 2.5 + down 1.5 ms a call, 245 tiles), the
+rest is the copy's wait and tax.
+
+**What changed (`moe::Gemm`, all numerically identical: the same fp16 values, same tile order within a tile).**
+- **Fused gather.** `Gather` wrote every pair's act16 row (134 MB a call at 4,096 tokens, 1.8-2.5 ms) for gate_up to read back. Now `group` also writes `src[sorted row] = token`, a `CastRows` kernel turns the slab's fp32
+  rows into fp16 once (16 MB), and each gate_up thread gathers its A piece (8 rows x 16 K) straight from them with one 32-lane 64-bit gather (lane 4 j + c is row j's bytes 8 c .. 8 c + 7; eight 32-byte block loads cost the
+  kernel +0.3-0.5 ms, the 64-bit gather nothing: gate_up 3.92 -> 3.80 ms Q4_K, 4.59 -> 4.59 Q5_K). `EKLOW_MOE_FUSE=0` is the old path. Down keeps reading `h` (already in act16 order).
+- **IQ4_XS table in global memory.** The 512-byte byte-pair table made a work-group 33,280 B of shared local memory: 4 x 33,280 > 128 KB, so an Xe-core held 3 work-groups of 4. The table is a 512-byte device buffer
+  in the scratch now, gathered from L1 (`Dec<IQ4_XS>::dequant_g`): gate_up 31.6 -> 34.8 TFLOPS on full tiles (4.35 -> 3.95 ms). Q4_K gate_up is 51.8 with the same dequant cost class, so IQ4_XS is still 33% short: its lookup
+  (64 byte-pair gathers a piece) is the cost, not the shared memory any more. Layers 0-7 only: ~25 ms over 12k.
+- `EKLOW_MOE_TAILS=1` (off): tiles of up to 64 rows as WM 4 tiles (two runs in the tile list, `tl[2]`, `tl[3]`). Measured: the padded rate falls 45 -> 37 and the layer's time does not move (gate_up 3.79 / 3.77 ms,
+  down 2.22 / 2.27 ms layer 10; 4.59 / 4.56 and 2.45 / 2.37 layer 39; group 0.7 -> 0.8 ms): a WM 4 tile costs as much as a WM 8 one for a shorter K chain. Kept only as a switch. `EKLOW_MOE_WM=1,2,4,8` (test hook): full
+  64-row tiles run at 26 TFLOPS, 32-row 12, 16-row 3.4: a tile costs ~3.6 us of dequantization (all column groups) plus ~0.1 us a row.
+- Found on the way: the down GEMM's fp16 output overwrites the same memory as the fused gather's source rows (`y` = `a`), so two launches of (gate_up, down) in a row corrupt the second; all gate_ups run before any down (a test at
+  1,000 tokens caught it, max rel L2 1.3).
+- Why 50 and not 100: the thread's 16 x 32 register tile needs 6 shared-local-memory loads of 256 B for 8 dpas (192 B per dpas, ~380 B/clk at the XMX rate against ~128 B/clk of local memory): the GEMM is local-memory-bandwidth bound
+  at ~40-50% of the matrix units' peak, which the dense fp16 kernel shares. A taller tile does not fit 128 GRF (acc 16 x 32 = 64 GRF already); the way up is feeding A from registers/L1 instead of shared memory, not built.
+
+**Results.** `eklow-moe-qwen4-test` (layers 3, 10, 39; 300 and 1,000 tokens; 100% and 50% hot, CPU the rest): all ok, rel L2 median 1.0-1.4e-3 (card), 7.4-7.9e-3 (card + CPU), max <= 1.65e-3 / 1.27e-2 as before; part 1 of the checks
+(layers 0, 10, 35; 1/8/64 tokens): all ok. Engine, staged cold path (`EKLOW_COLD_STAGE=1`), 12k prompt, `--chunk 4096 --profile`, three alternating pairs: `moe_hot` 0.952 / 0.971 / 0.976 s with `EKLOW_MOE_FUSE=0` against
+0.904 / 0.901 s fused (-6%); `moe_cold` 4.51 / 3.39 / 3.36 against 3.43 / 3.32 s (-2%); `shared` 0.37 / 0.34 / 0.32 against 0.35 / 0.35; prefill 11.57 / 9.87 / 9.85 s against 10.10 / 9.71 s (~1,200 tok/s; the gain is ~0.1-0.15 s,
+inside the machine's noise). Q0 (`qwen4-checks.sh 1`): short top-1 51/64, KL 0.141, decode 59/63 KL 0.0215 (options off: 51/64, 0.141, 0.0186); tools 128 / 256 / 512 top-1 52 / 55 / 56, KL 0.315 / 0.151 / 0.111, decode 37 / 38 / 37,
+KL 0.0363 / 0.0317 / 0.0456. These are the harness's numbers (the opt-decode round 3 got 0.315 / 0.261 / 0.125 with `profile-q0.json`): chunk 128 never reaches the GEMM and chunk 512 gives the same top-1 and KL to the digit with
+`EKLOW_MOE_FUSE=0` and with `EKLOW_MOE_TAILS=1`. Q3 (`qwen4-checks.sh 3`): straight, two, snapshot, verify and the pool test all passed (0 failed). **Server** (`tools/bench/qwen4-server.sh OUT 48 --batch 4096 --chunk 4096`, production's shape: 7,280 cold
+experts on the CPU, 8.44 GiB on the card): the cold 12,253-token prompt gave 513 (first start after the build: the cold experts come in from disk), 1,024 (page cache warm), and in four alternated starts FUSE=0 764 / 529, FUSE=1 502 / 580 tok/s
+(ttft 12-24 s): the server numbers swing 2x with the other workers' CPU and page-cache load, far more than a 0.1 s change; decode 28-35 tok/s. **The server's 1,200-1,500 tok/s is not reached by the expert GEMMs**: they are ~1.5 s of a
+~10 s prompt, the rest being the DMA tax and wait (moe_cold 3.3 s), gdn 1.4, hc 2.1, attn 1.0, router 0.7.
