@@ -117,6 +117,19 @@ class Extras {
   virtual void hc_mix(sycl::queue& q, int layer, bool ffn, const float* x, int64_t n, float* cur, float* inject) = 0;
   // x[t][s][:] += block[t][:] * 2 sigmoid(inject[t][s]).
   virtual void hc_combine(sycl::queue& q, const float* block, const float* inject, int64_t n, float* x) = 0;
+  // Decode-sized steps (qwen4/opt-decode): the previous block's combine folded into the next mix. hc_mix_fused writes
+  // x_out = x_in + block * 2 sigmoid(inject_prev) (x_out another buffer than x_in) and mixes it, in two launches in place of three;
+  // hc_combine_to is the combine alone into another buffer. Off (hc_fused false) for Extras without them.
+  virtual bool hc_fused() const { return false; }
+  virtual void hc_mix_fused(sycl::queue& q, int layer, bool ffn, const float* x_in, float* x_out, const float* block, const float* inject_prev, int64_t n, float* cur,
+                            float* inject) {
+    (void)q, (void)layer, (void)ffn, (void)x_in, (void)x_out, (void)block, (void)inject_prev, (void)n, (void)cur, (void)inject;
+    throw std::runtime_error("qwen4 extras: no fused mix");
+  }
+  virtual void hc_combine_to(sycl::queue& q, const float* x_in, const float* block, const float* inject, int64_t n, float* x_out) {
+    (void)q, (void)x_in, (void)block, (void)inject, (void)n, (void)x_out;
+    throw std::runtime_error("qwen4 extras: no combine into another buffer");
+  }
   // The output's mix (llama.cpp's result_norm): cur [n][n_embd] from the streams of the n rows given.
   virtual void hc_head(sycl::queue& q, const float* x, int64_t n, float* cur) = 0;
   // A QSA attention layer's whole attention from the raw projections (QSA owns the heads: its prep norms and rotates q and k): qkv [n][9216] =
@@ -245,6 +258,13 @@ class Engine {
   int64_t hot_experts() const { return n_hot_; }
   uint64_t free_at_placement() const { return free_at_placement_; }
   void set_profile(std::map<std::string, double>* p) { profile_ = p; }
+  // Decode optimizations (qwen4/opt-decode), each switchable for interleaved A/B runs (EKLOW_Q4_OPT="-name,+name" at construction, or set_opt).
+  struct Opt {
+    bool hc_fuse = true;       // the combine folded into the next hyper-connection mix (steps of up to 16 rows)
+    bool shared_early = true;  // the shared expert queued before the host waits for the cold experts' rows
+  };
+  const Opt& opt() const { return opt_; }
+  void set_opt(const Opt& o) { opt_ = o; }
   void drain() { q_.wait(); }
   Extras& extras() { return *extras_; }
 
@@ -335,6 +355,9 @@ class Engine {
   std::unique_ptr<cpu::Pool> pool_;
 
   // Workspace, sized for max_batch tokens.
+  Opt opt_;
+  float* xalt_ = nullptr;  // the second residual buffer of the fused mixes (kFuseRows rows)
+  static constexpr int64_t kFuseRows = 16;
   float *x_ = nullptr, *cur_ = nullptr, *inj_ = nullptr, *o_ = nullptr, *f_ = nullptr, *fm_ = nullptr, *sh_ = nullptr, *sg_ = nullptr;
   float *qkvz_ = nullptr, *ba_ = nullptr, *qkv_ = nullptr, *Q_ = nullptr, *K_ = nullptr, *V_ = nullptr, *G_ = nullptr, *att_ = nullptr;
   float *lg_ = nullptr, *wts_ = nullptr, *rows_ = nullptr, *logits_ = nullptr, *e0_ = nullptr, *zbuf_ = nullptr;

@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iterator>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -234,6 +235,18 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
 
   // Workspace.
   x_ = dev(B * HCD);
+  xalt_ = dev(kFuseRows * HCD);
+  if (const char* o = std::getenv("EKLOW_Q4_OPT")) {
+    std::stringstream ss(o);
+    for (std::string t; std::getline(ss, t, ',');) {
+      if (t.empty()) continue;
+      const bool on = t[0] != '-';
+      const std::string n = (t[0] == '-' || t[0] == '+') ? t.substr(1) : t;
+      if (n == "hc_fuse") opt_.hc_fuse = on;
+      else if (n == "shared_early") opt_.shared_early = on;
+      else throw std::runtime_error("EKLOW_Q4_OPT: unknown option " + n);
+    }
+  }
   cur_ = dev(B * E);
   inj_ = dev(B * cfg_.hc);
   o_ = dev(B * E);
@@ -646,13 +659,31 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   };
   mark("embed");
   const auto t_work0 = std::chrono::steady_clock::now();
+  // Decode-sized steps fold each block's combine into the next mix (hc_mix_fused): the streams ping-pong between x_ and xalt_, `pend` is the
+  // block (with inj_) whose combine into xc is still to do. Dumps, teachers and taps want every combine as a stage of its own.
+  const bool fuse = opt_.hc_fuse && T <= kFuseRows && !dump && !teacher && !tap_ && extras_->hc_fused();
+  float* xc = x_;
+  float* xo = xalt_;
+  const float* pend = nullptr;
+  auto mixin = [&](int il, bool ffn) {
+    if (fuse && pend) {
+      extras_->hc_mix_fused(q_, il, ffn, xc, xo, pend, inj_, T, cur_, inj_);
+      std::swap(xc, xo);
+      pend = nullptr;
+    } else {
+      extras_->hc_mix(q_, il, ffn, xc, T, cur_, inj_);
+    }
+  };
   for (int il = 0; il < NL; ++il) {
     const Layer& L = layers_[size_t(il)];
     // ---- the token mixer
     const bool forced_mix = has_teacher(nm("hc_mixed", il));
-    if (cfg_.is_ple[size_t(il)] && !forced_mix) extras_->ple(q_, il, rows, x_);
+    if (cfg_.is_ple[size_t(il)] && !forced_mix) {
+      if (pend) extras_->hc_combine(q_, pend, inj_, T, xc), pend = nullptr;
+      extras_->ple(q_, il, rows, xc);
+    }
     mark("ple");
-    if (!forced(nm("hc_mixed", il), cur_, T * E)) extras_->hc_mix(q_, il, false, x_, T, cur_, inj_);
+    if (!forced(nm("hc_mixed", il), cur_, T * E)) mixin(il, false);
     forced(nm("hc_inject", il), inj_, T * HC);
     emit(nm("hc_mixed", il), cur_, {E, T});
     emit(nm("hc_inject", il), inj_, {HC, T});
@@ -698,12 +729,13 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       emit(nm("attn_output", il), o_, {E, T});
     }
     mark("attn");
-    if (!forced(nm("hc_combine", il), x_, T * HC * E)) extras_->hc_combine(q_, o_, inj_, T, x_);
+    if (fuse) pend = o_;
+    else if (!forced(nm("hc_combine", il), x_, T * HC * E)) extras_->hc_combine(q_, o_, inj_, T, x_);
     emit(nm("hc_combine", il), x_, {E, HC, T});
     mark("hc_combine");
 
     // ---- the FFN
-    if (!forced(nm("hc_mixed", il, true), cur_, T * E)) extras_->hc_mix(q_, il, true, x_, T, cur_, inj_);
+    if (!forced(nm("hc_mixed", il, true), cur_, T * E)) mixin(il, true);
     forced(nm("hc_inject", il, true), inj_, T * HC);
     emit(nm("hc_mixed", il, true), cur_, {E, T});
     emit(nm("hc_inject", il, true), inj_, {HC, T});
@@ -726,24 +758,32 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     if (L.experts.base) moe::ffn(q_, L.experts, cur_, T, ids_, wts_, NU, 0.0f, 0.0f, *moe_scratch_, fm_);
     else q_.memset(fm_, 0, size_t(T * E) * sizeof(float));
     mark("moe_hot");
+    // the shared expert under its one-row gate: queued before the host waits for the cold rows (Opt::shared_early), so that the card works
+    // through it while the CPU computes them
+    auto shared = [&] {
+      act_.k = E;
+      xmx::quantize(q_, cur_, T, act_);
+      xmx::matmul_geglu(q_, act_, L.shexp_gu, act_sh_, sh_gu_, xmx::Glu::Silu);
+      xmx::matmul(q_, act_sh_, L.shexp_dn, sh_);
+      ik::matmul_f32(q_, L.shexp_gate, 1, E, cur_, E, T, sg_, 1);
+    };
+    const bool early = opt_.shared_early && cold_cpu;
+    if (early) shared();
     if (cold_cpu) cold(L, T, packed);
     mark("moe_cold");
     emit(nm("ffn_moe_out", il), fm_, {E, T});
-    // the shared expert under its one-row gate
-    act_.k = E;
-    xmx::quantize(q_, cur_, T, act_);
-    xmx::matmul_geglu(q_, act_, L.shexp_gu, act_sh_, sh_gu_, xmx::Glu::Silu);
-    xmx::matmul(q_, act_sh_, L.shexp_dn, sh_);
-    ik::matmul_f32(q_, L.shexp_gate, 1, E, cur_, E, T, sg_, 1);
+    if (!early) shared();
     eklow::qwen4::add_gated(q_, fm_, sh_, sg_, T, E, f_, dump ? zbuf_ : nullptr);
     if (dump) emit(nm("ffn_shexp_gated", il), zbuf_, {E, T});
     emit(nm("ffn_out", il), f_, {E, T});
     mark("shared");
-    if (!forced(nm("l_last", il), x_, T * HC * E)) extras_->hc_combine(q_, f_, inj_, T, x_);
+    if (fuse) pend = f_;
+    else if (!forced(nm("l_last", il), x_, T * HC * E)) extras_->hc_combine(q_, f_, inj_, T, x_);
     if (tap_) tap_(il, x_, rows);
     emit(nm("l_last", il), x_, {E, HC, T});
     mark("hc_combine");
   }
+  if (pend) extras_->hc_combine_to(q_, xc, pend, inj_, T, x_);  // the last layer's combine, into x_ whichever buffer the streams are in
   q_.wait();
   gdn::free_plan(q_, plan);
   (void)t_work0;

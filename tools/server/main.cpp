@@ -675,7 +675,8 @@ int main(int argc, char** argv) {
     // launch there against ~4.5 on the default one, decode +10% and prefill +7%, the same accuracy against llama.cpp,
     // checked with the side models and the vision tower (DECISIONS 2026-11-26). SYCL_UR_USE_LEVEL_ZERO_V2=0 keeps the
     // default.
-    if (inkling && !std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2")) setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "1", 1);
+    // Qwen 4 runs on it too (DECISIONS 2026-12-04, qwen4/opt-decode).
+    if ((inkling || qwen4) && !std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2")) setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "1", 1);
     if (arch != "gemma4" && !inkling && !qwen4)
       throw std::runtime_error(model_path + ": architecture " + arch +
                                "; eklow serves gemma4 (Gemma 4 E4B: Nemotron-3.5-Bolt-E4B), inkling2_loop (Inkling 2 Mini) and qwen4exp (Qwen 4 35B-A3B), and no longer qwen35moe (2026-11-11)");
