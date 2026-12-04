@@ -56,6 +56,7 @@ class Request {
   bool prefill_only = false;       // the prompt into a slot, nothing generated: the lowest priority
   std::vector<std::string> stop;   // strings that end the content (not included)
   bool no_draft = false;           // "speculative": false or 0 in the request: plain decode even with the MTP head on
+  int64_t snap_at = 0;             // where the final message starts (snapshot there, from 512), 0: none
   std::string tag;                 // names the request in the log (the completion id)
 
   bool next(Event& e, std::chrono::milliseconds wait);
@@ -134,6 +135,7 @@ class Scheduler {
     engine::qwen4::Engine::SnapshotId id;
     std::shared_ptr<const std::vector<int32_t>> tokens;  // the sequence it holds
     uint64_t used = 0;
+    int64_t hits = 0;  // restores from it: the most reused are kept longest
   };
   bool admit();
   void start(int s, std::shared_ptr<Request> r, int64_t keep, int snap);

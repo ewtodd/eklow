@@ -219,6 +219,7 @@ void Scheduler::start(int s, std::shared_ptr<Request> r, int64_t keep, int snap)
     try {
       eng_.restore(s, snaps_[size_t(snap)].id);
       snaps_[size_t(snap)].used = ++admissions_;
+      ++snaps_[size_t(snap)].hits;
       q.tokens = *snaps_[size_t(snap)].tokens;
       ++snap_restored_;
     } catch (const std::exception& e) {
@@ -300,7 +301,7 @@ bool Scheduler::drop_oldest_snapshot() {
   if (snaps_.empty()) return false;
   size_t k = 0;
   for (size_t i = 1; i < snaps_.size(); ++i)
-    if (snaps_[i].used < snaps_[k].used) k = i;
+    if (snaps_[i].hits < snaps_[k].hits || (snaps_[i].hits == snaps_[k].hits && snaps_[i].used < snaps_[k].used)) k = i;
   eng_.drop(snaps_[k].id);
   snaps_.erase(snaps_.begin() + std::ptrdiff_t(k));
   return true;
@@ -502,6 +503,8 @@ void Scheduler::step() {
       if (m < final_at && !inside_image_at(q.req->images, m)) n = std::min(n, m - fed);
     }
     if (final_at > fed && final_at >= 512) n = std::min(n, final_at - fed);
+    // and at the start of the prompt's final message (a shared system prompt and earlier turns are reused by a different last message)
+    if (const int64_t sa = q.req->snap_at; sa >= 512 && sa > fed && sa < final_at && !inside_image_at(q.req->images, sa)) n = std::min(n, sa - fed);
     // An image goes in one chunk, whole: a chunk that would end inside one ends before it, and a chunk that starts at one holds it.
     bool fits = true;
     for (const auto& im : q.req->images) {
@@ -639,7 +642,7 @@ void Scheduler::step() {
       q.fed += c.tokens.size();
       {
         const int64_t Pn = int64_t(q.req->prompt.size()), fa = q.req->prefill_only ? Pn : Pn - 1, at = int64_t(q.fed);
-        if ((at == fa && fa >= 512) || (c_.snapshot_every > 0 && at % c_.snapshot_every == 0 && at < fa)) snap_slots.push_back(it.slot);
+        if ((at == fa && fa >= 512) || (c_.snapshot_every > 0 && at % c_.snapshot_every == 0 && at < fa) || (at == q.req->snap_at && at >= 512 && at < fa)) snap_slots.push_back(it.slot);
       }
       if (it.rows == 0) {
         feed(it.slot, int64_t(c.tokens.size()), -1, 0);
