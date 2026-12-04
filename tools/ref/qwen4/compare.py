@@ -10,7 +10,7 @@ being the whole sequence, is cut to the reference's last positions along it.
 
 For each layer and tensor kind: relative L2 error |t - r| / |r| (NAME#1 of the hc_* kinds is the FFN's second mix).
 Router picks (ffn_moe_topk of the test, the first n_expert_used of the oracle's ffn_moe_argsort): the share of positions
-whose set of 8 experts is the same. indexer_top_k: the share of positions whose set of picked blocks is the same.
+whose set of 8 experts is the same. indexer_top_k: the mean share of a position's picked visible blocks (of the reference) that the test picked too.
 Logits: top-1 agreement and KL(ref || test) over the positions both hold, mean, median and max. --all prints every layer;
 otherwise a layer whose errors are all below 1.5x the previous printed row's is folded.
 """
@@ -119,8 +119,13 @@ def main():
                 x = x[len(x) - len(r):]
                 pos0 = ti["n_tokens"] - len(r)
                 kp = a.kpool
-                same = [set(u[u < (pos0 + i + 1) // kp]) == set(v[v < (pos0 + i + 1) // kp]) for i, (u, v) in enumerate(zip(r, x))]
-                top = f"{np.mean(same):7.4f}"
+                share = []
+                for i, (u, v) in enumerate(zip(r, x)):
+                    nv = (pos0 + i + 1) // kp
+                    su, sv = set(u[u < nv].tolist()), set(v[v < nv].tolist())
+                    if su:  # positions that see no pooled block pick nothing
+                        share.append(len(su & sv) / len(su))
+                top = f"{np.mean(share):7.4f}"
         got = [v for v in vals if v is not None]
         if not got and not router and not top:
             continue
@@ -133,6 +138,8 @@ def main():
         p = pair(a.ref, rt, a.test, tt, n)
         if p is not None:
             print(f"{n}: rel L2 {rel(*p):.2e}")
+    if not (Path(a.test) / "logits.f32").exists():
+        return  # a run stopped after a few layers has none
     V = ri["n_vocab"]
     rr, tr = ri.get("logits_rows", ri["n_tokens"]), ti.get("logits_rows", ti["n_tokens"])
     rl = np.fromfile(Path(a.ref) / "logits.f32", dtype=np.float32).reshape(rr, V)
