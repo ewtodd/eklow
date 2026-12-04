@@ -244,6 +244,10 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   // Workspace.
   x_ = dev(B * HCD);
   xalt_ = dev(kFuseRows * HCD);
+  rcount_ = sycl::malloc_device<int32_t>(16, q_);
+  if (!rcount_) throw std::runtime_error("qwen4 engine: out of device memory");
+  q_.memset(rcount_, 0, 16 * sizeof(int32_t)).wait();
+  owned_.push_back(rcount_);
   if (const char* v = std::getenv("EKLOW_MTP_VOCAB")) c_.mtp_vocab = std::atoll(v);  // experiments: the draft's head over the first N ids
   if (const char* o = std::getenv("EKLOW_Q4_OPT")) {
     std::stringstream ss(o);
@@ -255,6 +259,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
       else if (n == "shared_early") opt_.shared_early = on;
       else if (n == "q8_threads") opt_.q8_threads = on;
       else if (n == "route_pack") opt_.route_pack = on;
+      else if (n == "router_fused") opt_.router_fused = on;
       else if (n == "up4") opt_.up4 = on;
       else throw std::runtime_error("EKLOW_Q4_OPT: unknown option " + n);
     }
@@ -779,11 +784,15 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     emit(nm("hc_inject", il, true), inj_, {HC, T});
     mark("hc_mix");
     // router
-    mm32(L.router, cfg_.n_expert, E, cur_, lg_);
     const bool cold_cpu = !L.cold_ref.empty();
     sycl::event packed;
+    // the router's matmul, the routing and the host copies as one launch (Opt::router_fused), else the matmul and then route_pack or route
+    const bool fused_router = cold_cpu && opt_.router_fused && T <= 16 && E % 256 == 0 && E % 128 == 0;
+    if (fused_router) packed = eklow::qwen4::router_pack(q_, L.router, cur_, T, cfg_.n_expert, E, NU, lg_, ids_, wts_, hids_, hw_, hx_, rcount_);
+    else mm32(L.router, cfg_.n_expert, E, cur_, lg_);
     // with cold experts the routing and the cold path's host copies are one launch (Opt::route_pack), else two
-    if (cold_cpu && opt_.route_pack && E % 256 == 0) packed = eklow::qwen4::route_pack(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_, cur_, E, hids_, hw_, hx_);
+    if (fused_router) {
+    } else if (cold_cpu && opt_.route_pack && E % 256 == 0) packed = eklow::qwen4::route_pack(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_, cur_, E, hids_, hw_, hx_);
     else eklow::qwen4::route(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_);
     emit(nm("ffn_moe_logits", il), lg_, {cfg_.n_expert, T});
     emit(nm("ffn_moe_weights_norm", il), wts_, {NU, T});
@@ -794,7 +803,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       dump->put(nm("ffn_moe_topk", il), std::vector<float>(h.begin(), h.end()), {NU, T});
     }
     // experts: the cold ones on the host while the card runs the hot ones
-    if (cold_cpu && !(opt_.route_pack && E % 256 == 0)) packed = ik::pack_host(q_, ids_, wts_, cur_, T, NU, E, hids_, hw_, hx_);
+    if (cold_cpu && !fused_router && !(opt_.route_pack && E % 256 == 0)) packed = ik::pack_host(q_, ids_, wts_, cur_, T, NU, E, hids_, hw_, hx_);
     if (L.experts.base) moe::ffn(q_, L.experts, cur_, T, ids_, wts_, NU, 0.0f, 0.0f, *moe_scratch_, fm_);
     else q_.memset(fm_, 0, size_t(T * E) * sizeof(float));
     mark("moe_hot");

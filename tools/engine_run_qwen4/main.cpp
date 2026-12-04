@@ -661,6 +661,7 @@ int main(int argc, char** argv) {
           else if (n == "shared_early") on.shared_early = true, off.shared_early = false;
           else if (n == "q8_threads") on.q8_threads = true, off.q8_threads = false;
           else if (n == "route_pack") on.route_pack = true, off.route_pack = false;
+          else if (n == "router_fused") on.router_fused = true, off.router_fused = false;
           else if (n == "up4") on.up4 = true, off.up4 = false;
           else throw std::runtime_error("--ab: unknown option " + n);
         }
