@@ -11,6 +11,8 @@
 
 namespace eklow::serve {
 
+bool g_grammar_old_pass = false;
+
 using Pu = Qwen4GrammarVocab::Pu;
 
 namespace {
@@ -514,6 +516,46 @@ class Qwen4GrammarProgram {
     return false;
   }
 
+  // ---- loop states: a state whose every step on a code point of the vocabulary stays in it or dies (free text inside a string, say). The tokens it
+  // allows are then all those whose code points avoid the dying ones, so its set costs the tokens that contain such a code point, not a pass that steps
+  // every token. loop_exits is the dying code points (null if some step leaves the state, or too many die). Code points the grammar's character
+  // elements cannot tell apart (between two of their boundaries) step alike, so one step a class judges them all.
+  const std::vector<uint32_t>* loop_exits(uint32_t id) {
+    auto it = loops_.find(id);
+    if (it != loops_.end()) return it->second.first ? &it->second.second : nullptr;
+    if (!bounds_ready_) {
+      for (const Elem& e : elems_)
+        if (e.type == G_CHAR || e.type == G_CHAR_NOT || e.type == G_CHAR_RNG_UPPER || e.type == G_CHAR_ALT) bounds_.push_back(e.value), bounds_.push_back(e.value + 1);
+      std::sort(bounds_.begin(), bounds_.end());
+      bounds_.erase(std::unique(bounds_.begin(), bounds_.end()), bounds_.end());
+      bounds_ready_ = true;
+    }
+    const auto& index = vocab_->cp_index;
+    std::vector<uint32_t> exits;
+    bool ok = true;
+    for (auto cur = index.begin(); cur != index.end() && ok;) {
+      const uint32_t cp = cur->first;
+      const size_t cls = size_t(std::upper_bound(bounds_.begin(), bounds_.end(), cp) - bounds_.begin());
+      const auto end = cls < bounds_.size() ? index.lower_bound(bounds_[cls]) : index.end();  // this class's code points: [cur, end)
+      const uint32_t nx = step_cp(id, cp);
+      if (nx != id) {
+        if (!sets_[nx].empty()) ok = false;
+        else
+          for (auto k = cur; k != end; ++k) exits.push_back(k->first);
+        if (exits.size() > 256) ok = false;
+      }
+      cur = end;
+    }
+    auto& slot = loops_[id];
+    slot.first = ok;
+    if (ok) slot.second = std::move(exits);
+    return ok ? &slot.second : nullptr;
+  }
+  void mark_opaque(std::vector<uint8_t>& mark) const {
+    for (const auto& [lo, hi] : opaque_)
+      for (uint64_t t = lo; t <= hi && t < mark.size(); ++t) mark[t] = 0;
+  }
+
   std::mutex mu;  // guards the memos and the interning, and the allowed cache
   std::unordered_map<std::string, std::shared_ptr<const std::vector<int32_t>>> allowed_cache;
   size_t cached_ids = 0;
@@ -525,6 +567,9 @@ class Qwen4GrammarProgram {
   std::vector<Elem> elems_;
   std::vector<uint32_t> rule_start_;
   std::vector<std::pair<uint32_t, uint32_t>> opaque_;
+  std::unordered_map<uint32_t, std::pair<bool, std::vector<uint32_t>>> loops_;
+  std::vector<uint32_t> bounds_;
+  bool bounds_ready_ = false;
   std::vector<std::vector<Stack>> sets_;
   std::unordered_map<std::string, uint32_t> ids_;
   std::unordered_map<uint64_t, uint32_t> cp_memo_, tok_memo_;
@@ -697,6 +742,12 @@ Qwen4GrammarVocab::Qwen4GrammarVocab(const text::QwenTokenizer& tok, std::vector
     cp_pool.insert(cp_pool.end(), cps.begin(), cps.end());
   }
   cp_off[n] = uint32_t(cp_pool.size());
+  // the tokens holding each code point (ascending ids, each once)
+  for (size_t id = 0; id < n; ++id)
+    for (uint32_t k = cp_off[id]; k < cp_off[id + 1]; ++k) {
+      auto& l = cp_index[cp_pool[k]];
+      if (l.empty() || l.back() != uint32_t(id)) l.push_back(uint32_t(id));
+    }
 }
 
 // ---- the grammar ---------------------------------------------------------------------------------------------------------------
@@ -740,8 +791,36 @@ const std::vector<int32_t>& Qwen4ToolGrammar::allowed() {
   // The pass over the vocabulary is the cost of a state met for the first time. Most code points are ASCII and most steps stay in the same set:
   // a table of the next set per (set, ASCII code point), built as met, replaces the memo's hash lookup, and the token elements are looked at only
   // when a stack has one on top.
-  static const bool old_pass = std::getenv("EKLOW_GRAMMAR_OLD") != nullptr;  // for A/B timing: the pass as it was
+  const bool old_pass = g_grammar_old_pass || std::getenv("EKLOW_GRAMMAR_OLD") != nullptr;  // for A/B timing and the equivalence check: the pass as it was
   const bool tok_top = old_pass || p_->has_token_stack(set_);
+  bool fast = false;
+  if (!old_pass && !tok_top && pu_.n_remain == 0) {
+    if (const std::vector<uint32_t>* exits = p_->loop_exits(set_)) {
+      std::vector<uint8_t> mark(v.n, 1);
+      for (uint32_t cp : *exits)
+        for (uint32_t t : v.cp_index.at(cp)) mark[t] = 0;
+      p_->mark_opaque(mark);
+      std::map<std::pair<uint32_t, int>, bool> ends;  // by the pending character a token ends with
+      const bool ends0 = p_->ends_here(set_, Pu{});
+      out->reserve(v.n);
+      for (size_t id = 0; id < v.n; ++id) {
+        if (v.is_eog[id]) {
+          if (end_ok) out->push_back(int32_t(id));
+          continue;
+        }
+        if (v.dead[id] || !mark[id]) continue;
+        const Pu endp = v.end_pu[id];
+        if (endp.n_remain == 0) {
+          if (ends0) out->push_back(int32_t(id));
+          continue;
+        }
+        auto e = ends.find({endp.value, endp.n_remain});
+        if (e == ends.end()) e = ends.emplace(std::make_pair(endp.value, endp.n_remain), p_->ends_here(set_, endp)).first;
+        if (e->second) out->push_back(int32_t(id));
+      }
+      fast = true;
+    }
+  }
   std::unordered_map<uint32_t, std::vector<uint32_t>> tabs;
   uint32_t tab_state = UINT32_MAX;
   std::vector<uint32_t>* tab = nullptr;
@@ -756,7 +835,7 @@ const std::vector<int32_t>& Qwen4ToolGrammar::allowed() {
     if (n == UINT32_MAX) n = p_->step_cp(cur, cp);
     return n;
   };
-  for (size_t id = 0; id < v.n; ++id) {
+  for (size_t id = 0; !fast && id < v.n; ++id) {
     if (v.is_eog[id]) {
       if (end_ok) out->push_back(int32_t(id));
       continue;
