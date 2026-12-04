@@ -6227,3 +6227,50 @@ sign-off's of 2026-12-04, before the optimization branches.
   with its DFlash draft: a whole chat plain and with the draft answers the same text, and a streamed tool-using request streams reasoning.
 - Not run: the Q0 dumps through `eklow-engine-run-qwen4` and the DFlash gates (neither's code changed beyond two `#include`/namespace lines and the 
   attention's removed path), the replay, and the packaged server on the card.
+
+## 2026-12-04 — Qwen 4 decode, round 2: checks, a step's stages by rows, the grammar's cold pass, the MTP block's experts, the margin
+
+**Checks** (fiona, real profile; merged head with qwen4/opt-int's opt-qsa round 1; all options on): Q0 `short` (64 last positions) top-1 52/64, mean KL 0.144 (the
+same with every option off: 52, 0.144), decode fed llama.cpp's tokens 59/63 KL 2.4e-2 (off: 60/63, 1.9e-2); `tools` at chunks 128/256/512: top-1 54/55/53, KL
+0.184/0.196/0.149 (mean 0.176; round 1's head 0.122/0.165/0.142), decode 38/37/37 of 40, KL 2.8e-2/3.3e-2/4.0e-2 (the TASK's ~0.03); `eklow-hc-test` all within
+tolerance; `eklow-moe-qwen4-test` (layers 0, 10, 35; 1/8/64 tokens; 100/50/0% hot) all ok; `eklow-engine-mtp-qwen4 check` top-1 71/74 (as before), `accept` over gsm8k-00,
+-01, house-01, -02: k = 1 / 2 / 3: 1.91 / 2.35 / 2.58 tokens a verify, 52.5 / 66.0 / 78.2 ms a step (the card shared with other workers' runs), 36.3 / 35.6 / 33.0 tok/s;
+`eklow-engine-q3-qwen4` passed on round 1's head (straight, two, snapshot, verify, pool: all passed); on the merged head it was queued behind other workers' holds and
+not read; `serve_test_qwen4.py` not run. The KL of `tools` sits a little above round 1's: the options are not the cause (short is identical on and off), the run-to-run noise
+of the CPU experts' thread order is (DECISIONS 2026-12-03).
+
+**A step's stages by the rows of the step** (`--gen 31 --gen-chunk R`, `--profile`: the host waits at each mark; ms a step; 12k; production placement; the card shared):
+
+| rows | step | hc mixes | cold experts (wait + CPU) | hot experts | QSA | DeltaNet | router |
+|---|---|---|---|---|---|---|---|
+| 1 | 46.5 | 5.2 | 11.4 | 7.4 | 10.6 | 6.8 | 2.1 |
+| 2 | 54.2 | 7.2 | 12.7 | 8.4 | 9.6 | 7.3 | 2.8 |
+| 3 | 62.9 | 11.3 | 12.9 | 9.2 | 12.0 | 7.2 | 2.4 |
+| 4 | 70.9 | 13.0 | 15.8 | 10.2 | 16.8 | 7.2 | 2.6 |
+
+A row costs 8 ms: the hyper-connection mixes (+2.4 ms a row after the first: their 2-row kernel is 53 us against 33 us for one row, and rows 3-4 are a second pass),
+the experts (+1 ms hot, +1-2 ms cold: the union of the rows' experts), QSA (+0.4 per row up to 3). DeltaNet and the shared expert are flat. At k = 2 and 3 a round is
+~12 ms (k = 2) and ~12 ms more (k = 3) dearer, which is what the acceptance gains (1.91 -> 2.35 -> 2.58 tokens a verify) do not pay back: k = 1 stays the best, 36 tok/s in
+the engine loop. A 4-row hc pass measured 111 us against 106 for two of 2 (3 rows: 98 against 86): not better, reverted.
+
+**Host time per stage** (EKLOW_HOST_PROFILE: wall time between submissions, no waits; 12k decode, merged head): QSA's `attention` 11.0 ms a step (1.1 ms a layer, 10 layers),
+hc mixes 1.5, DeltaNet (qkvz, ba, scan, ssm_out submissions) 1.3, hot experts 1.2, router 0.5, shared expert 0.3, n-gram embedding 0.3, qkv projection 0.1. The cold
+experts' stage is 23 ms of host wall time: 17.3 of it waiting for the card's routing (the card's backlog) and 5.8 on the CPU experts (EKLOW_STEP_TIMING). Submitting the layers
+takes 37.7 ms of the 41.9 ms step: the host is as slow as the card, so any wait or slow submission costs card time. The QSA worker measures `Qsa::attention`'s host time at 114 us a layer;
+here the same call is 1.1 ms between two marks. The difference is not a wait inside it that I could find without editing qsa_extras.cpp (not mine): the next step is
+per-submission host timers inside it under the same conditions (the host far ahead of the card, v2 adapter).
+
+**The grammar's cold pass.** A state whose every step on a vocabulary code point stays in it or dies (free text inside a string) now takes the tokens that hold a dying code
+point out of the vocabulary (a code point index built once per vocabulary; code points the grammar's character elements cannot tell apart are stepped once a class):
+22 ms -> 1.5 ms for `root ::= [^"\\]*`, same set (hash equal), and 720 allowed sets on random walks through three grammars compared against the old pass: 0 differ
+(`eklow-decode-bench grammar-eq`). Structured states (few allowed tokens) take the old path, 3 ms. Not counted on replay traffic: `EKLOW_GRAMMAR_LOG=1` logs each cold pass.
+
+**The MTP block's experts on the card.** `eklow-engine-mtp-qwen4 accept` counts the block's routing (`EKLOW_MTP_ROUTING_OUT`); `tools/bench/merge_mtp_profile.py` makes the 41st row.
+At the placement of 3,810 trunk experts the block gets 180 hot (the average row ranks them evenly) or 109 (its own counts), and the rounds are the same within noise
+(61 against 61 ms a step at k = 1, 79 against 77 at k = 2; the card shared). In production's placement (3,563 hot) the average row places none; with its own counts the busiest
+experts (up to 5,086 of 292,615) would be hot: not measured at that placement.
+
+**Placement margin.** Under replay-shaped traffic through the server (12k prompts with tools, MTP, 2-row verify, 2,048-row prefill chunks) the lowest free memory was 1,005
+MB after 1,087 MB at the experts' placement: 82 MB used after it. `--card-margin-mib` now defaults to 384 for Qwen 4 (the vision tower's buffers and the side models' are
+allocated before; images were not in that traffic): ~640 MiB more for experts, ~300 experts, ~1.2 ms a step by the 1.8 ms a GiB measured. The server run's prefill and decode rates in that run
+(130-177 tok/s prefill, 6-31 tok/s decode) were taken while other jobs held the CPU and the card's queue: not usable as speed numbers.
