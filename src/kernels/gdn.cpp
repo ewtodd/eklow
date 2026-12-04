@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -100,7 +101,8 @@ Scratch alloc_scratch(sycl::queue& q, int64_t max_rows) {
   if (!p) throw std::runtime_error("gdn::alloc_scratch: out of device memory");
   Scratch s{};
   s.max_rows = max_rows, s.in = p, s.gb = p + max_rows * kChannels, s.o = p + max_rows * (kChannels + 64);
-  if (max_rows >= kChunkMinTokens) {
+  const char* chunk_env = std::getenv("EKLOW_GDN_SCAN");
+  if (max_rows >= kChunkMinTokens && chunk_env && std::string(chunk_env) == "chunk") {  // 38 MB of card memory: only when asked for
     s.rec = sycl::malloc_device<sycl::half>(size_t(kChunkEntries) * kValueHeads * kChunkRecHalves, q);
     s.glast = sycl::malloc_device<float>(size_t(kChunkEntries) * kValueHeads, q);
     if (!s.rec || !s.glast) throw std::runtime_error("gdn::alloc_scratch: out of device memory (chunk operands)");
