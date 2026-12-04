@@ -5270,3 +5270,56 @@ template and parser from 9548266^, Qwen 4's template with its efforts xhigh/high
 slots and pool; Q4 the server, whose replay must reproduce the 4090's 109/126; Q5 vision; Q6 speed (the MTP head against
 RadixArk's DFlash 2 draft); then Nix and /etc/nixos (maitred's efforts mapped to Qwen 4's four), the owner deploys,
 Inkling's code leaves.
+
+## 2026-12-04 — Qwen 4 35B-A3B's text layer: tokenizer, template, parser and grammar, each equal to llama.cpp 59b71652
+
+Branch `qwen4/text`. The Qwen3.6 text layer of 9548266^ was not brought back as it was: it followed vLLM's reading of the XML dialect,
+and llama-server's is what the replay (109/126) ran through, so every piece here is a port of llama.cpp's own and is gated against its
+chat path (`eklow-chat-oracle`, `eklow-grammar-oracle` on the GGUF) and Hugging Face. Tools: `tools/ref/qwen4/text_gates.sh`.
+
+**What exists.** `QwenTokenizer` reads pre `qwen4`; `chat_qwen4.*` (the template and llama-server's request path), `peg.*` (llama.cpp's
+PEG combinators), `output_parser_qwen4.*` (common/parsers/qwen3-coder.cpp, the message mapper, the session's diffs),
+`tool_schema_qwen4.*` (common/json-schema.cpp), `grammar_text_qwen4.*` (the GBNF llama.cpp builds), `serve/tool_grammar_qwen4.*` (its grammar
+sampler); the tools `eklow-chat-qwen4`, `eklow-parse-qwen4`, `eklow-grammar-test-qwen4`.
+
+**Findings.**
+- The GGUF's template is llama.cpp's `models/templates/Qwen4-35B-A3B.jinja` (11,373 bytes, sha256 50383841...), not Qwen's
+  `tokenizer-compat/chat_template.jinja` (11,897 bytes): an assistant turn is always `<think>REASONING</think>CONTENT` there, where Qwen's writes
+  `<think></think>` for a turn without reasoning at effort off. The port is the GGUF's and refuses other templates by size and FNV-1a.
+- Efforts: llama-server finds the levels low, high, xhigh by rendering; `reasoning_effort` none or off sets `enable_thinking` false and
+  drops the kwarg; minimal, medium and max are refused by the server; any other string reaches the template, which raises. A
+  `chat_template_kwargs` value overrides what the server computed, so `reasoning_effort: off` with kwarg `enable_thinking: true` is effort high.
+  `preserve_thinking` defaults to true (reasoning kept in all turns); false drops it before the last user message.
+- Tokenizer: the qwen35 regex, no NFC (tokenizer-compat has no normalizer), `ignore_merges` (a pre-token that is a token is that token),
+  33 added tokens (all HF-special but the fim, repo and file ones). Vocabulary 248,320 with ids from 248,077 empty (never allowed by the grammar).
+- Reasoning ends at `</think>` and at the `<tool_call>` token (tokens, not text); the parser reads all tools, whatever `tool_choice` names
+  (llama.cpp's foreach_function ignores the allowed names); a parameter's value is the raw text for a string type and JSON for the rest, with
+  Python spellings and single quotes fixed; required parameters may come in any order.
+- llama.cpp quirks that eklow follows, because the gates compare with it: (1) a continued assistant message that is empty leaves the generation
+  prompt out of the prompt; (2) its partial parse of a prefix can read reasoning as content for a token, when the reasoning's closing newline is
+  followed by half a UTF-8 character (the final message is right; llama-server streams that content too; eklow's own deltas never take text back, so
+  the client would see it once: `parse_compare.py` counts those outputs); (3) its grammar sampler is fed the generation prompt's tokens first
+  (`accept_forced`); (4) a tool property name with a backslash makes it write an invalid character class: its sampler refuses the grammar,
+  and the gate checks that eklow's parser refuses the same ones; (5) `tool_choice` named or allowed tools do not narrow the parser or the grammar.
+- Tool schemas: llama.cpp refuses requests whose schema its converter cannot take (not an object, a false schema, an integer bound
+  that overflows, an unknown type, ...); the renderer raises the same, after the template, as the server does.
+
+**Gates (all 0 differences unless said).**
+- Tokenizer: llama.cpp's 71 strings in both modes, its 51 rendered prompts, 19,686 tokenizations of the corpus; Hugging Face's
+  tokenizer-compat on 9,843 strings (524 repository files, slices, edge cases, 5,000 random) and 592 decode sequences x 2; the pre-tokenizer on every
+  code point (1,112,063 x 39 contexts = 43.4 million strings).
+- Template and request path: Q0's 68 cases, 10,988 fuzzed requests (efforts, kwargs, tools, continuation, tool-result order) against the oracle:
+  prompt, generation prompt, grammar text, ids, error presence and the template's error text; 1 difference (below). 300 requests with special-token text:
+  eklow's ids are the prompt around llama.cpp's plain tokens. HF's Python Jinja2 renders 6,162 of 7,233 identical; the rest are explained
+  (integers past 64 bits, kwargs that are objects, float spelling). 972 real fiona requests (the replay's conversations, tools, 4 efforts, up to 195,905 prompt tokens): equal.
+- Parser: Q0's outputs and 1,000 random outputs under each of 19 requests, 19,042 outputs: final message and the per-token diffs equal,
+  llama.cpp's own exceptions (4,439 outputs) reproduced; 600 real assistant turns (530 calls) written as the model writes them: equal.
+- Grammar: text equal on 11,000+ requests; the engine against the grammar sampler over 233 requests (1,130 grammars, 16,950 sequences: valid, mutated, random walks),
+  789,252 steps, 156 billion ids compared, 0 set, accept or end differences; check-vocab 248,320 tokens.
+
+**Open.** (1) A float constant (enum, const) in a tool schema where nlohmann's Grisu2 writes 17 digits for a double whose shortest is 16
+(1 in 11,000 fuzzed requests; real schemas use short decimals): the grammar text then differs in that constant. (2) The grammar engine is generic
+(llama.cpp's stacks, interned and memoized): the first allowed set of a state costs a pass over the vocabulary; nothing serves it yet. (3) The parser reparses the whole
+output after each token as llama.cpp does (linear per token); fine for turns of thousands of tokens, to be made incremental if the server shows it. (4) Images:
+the media marker becomes `<|vision_start|><|image_pad|><|vision_end|>` (mtmd's chunk), untested without an mmproj; the vision worker confirms. (5) Wiring into the server
+(Nix, the scheduler) is not done.
