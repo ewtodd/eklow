@@ -164,6 +164,7 @@ class Qsa final : public Extras {
     q.wait();
   }
   ~Qsa() override {
+    for (const auto& [k, v] : prof_map_) std::fprintf(stderr, "qsa prof: %-8s %.3f s\n", k.c_str(), v);
     if (host_time_)
       for (int n = 0; n < 10; ++n)
         if (host_stats_[n].calls) std::fprintf(stderr, "qsa host time: %s%d rows: %.1f us a layer call, %.1f kernels, %ld calls\n", n == 9 ? ">" : "", n == 9 ? 8 : n, host_stats_[n].us / host_stats_[n].calls, double(host_stats_[n].kernels) / host_stats_[n].calls, host_stats_[n].calls);
@@ -342,6 +343,7 @@ class Qsa final : public Extras {
   }
   // EKLOW_QSA_HOSTTIME=1: the host time of each attention() call (submission only) and the kernels it submitted, printed at exit by call size
   void attention(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* qkv, float* att) override {
+    if (prof_) q.wait(), prof_t_ = std::chrono::steady_clock::now();
     if (!host_time_) return attention_impl(q, layer, rows, cur, qkv, att);
     const long l0 = g_launches;
     const auto t0 = std::chrono::steady_clock::now();
@@ -420,6 +422,7 @@ class Qsa final : public Extras {
         float* go = go_ ? go_ + ch.row0 * 4096 : nullptr;
         float* out = att + ch.row0 * 4096;
         const int64_t pos0 = ch.start_pos;
+        ph(q, "pre");
         invalidate_blocks(L.cache[size_t(ch.slot)], ch.start_pos / kBlock, (ch.start_pos + ch.n + kBlock - 1) / kBlock + 1);
         // The layer's K/V of the blocks the chunk reaches go through the stage whole, or, where they do not fit it, a window at a time
         // (after the scores and picks of all the chunk's rows: the picks of a window's blocks are what its attend uses).
@@ -452,10 +455,12 @@ class Qsa final : public Extras {
         } else if (!windowed && before > 0) {
           stage_from_host(q, stage_, ptab, before, L.host);
         }
+        ph(q, "stage");
         const RPos rp{rows.rpos_dev + ch.row0, rows.n};
         prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{windowed ? nullptr : stg, nullptr}, qo, go, rp, qb_ + ch.row0 * 4096, 9216, 9216);
         idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos0, int(ch.n), ptab, idx, rp);
         keep_raw_keys(L, ch, rows);
+        ph(q, "prep");
         const int64_t sst = (pos0 + ch.n) / kBlock + 8;  // a scores row as long as the context at the chunk's end; the batch as many rows as the scores buffer holds
         const int64_t nbat = std::max<int64_t>(1, std::min<int64_t>(kBatch, score_cap_ / sst));
         for (int64_t b0 = 0; b0 < ch.n; b0 += nbat) {
@@ -471,11 +476,14 @@ class Qsa final : public Extras {
             });
           }
           idx_scores(q, L.w, rope_, qraw_ + (ch.row0 + b0) * 512, pos0 + b0, nb, ptab, idx, scores_, sst, RPos{rows.rpos_dev + ch.row0 + b0, rows.n});
+          ph(q, "scores");
           select(q, scores_, sst, pos0 + b0, nb, selp, nselp);
+          ph(q, "select");
           if (!windowed) {
             Picks pk{selp, kTop, nselp, tsp, tcp};
             attend(q, stg, qo ? qo + b0 * 4096 : nullptr, go ? go + b0 * 4096 : qf + b0 * 9216 + 256, pk, nb, asx_, out + b0 * 4096, qb_ + (ch.row0 + b0) * 4096,
                    int(std::min<int64_t>(kTop, (pos0 + b0 + nb) / kBlock)), go ? kHeads * kDim : 9216, go ? kDim : 512);
+            ph(q, "attend");
             stage_hook(q, layer, ch.slot, pos0 + b0, nb, qo ? qo + b0 * 4096 : nullptr, out + b0 * 4096);
           }
           if (c_.on_picks) {
@@ -503,6 +511,14 @@ class Qsa final : public Extras {
     }
   }
 
+  // EKLOW_QSA_PROF=1: the prefill phases of a layer call, each timed to its own queue wait (the host and the card together)
+  void ph(sycl::queue& q, const char* n) {
+    if (!prof_) return;
+    q.wait();
+    const auto t = std::chrono::steady_clock::now();
+    prof_map_[n] += std::chrono::duration<double>(t - prof_t_).count();
+    prof_t_ = t;
+  }
   void stage_hook(sycl::queue& q, int layer, int slot, int64_t pos0, int n, const float* qo, const float* att) {
     if (!c_.on_stage) return;
     std::vector<float> v(size_t(n) * 4096);
@@ -581,6 +597,9 @@ class Qsa final : public Extras {
   std::vector<void*> owned_;
   float *kraw_, *qraw_, *qo_, *go_, *scores_;
   sycl::half* qb_;
+  bool prof_ = std::getenv("EKLOW_QSA_PROF") != nullptr;
+  std::chrono::steady_clock::time_point prof_t_ = std::chrono::steady_clock::now();
+  std::map<std::string, double> prof_map_;
   bool host_time_ = std::getenv("EKLOW_QSA_HOSTTIME") != nullptr;
   struct HostStat { long calls = 0, kernels = 0; double us = 0; } host_stats_[10];
   int32_t *sel_, *nsel_, *ts_, *tc_, *slots_, *tslot_, *miss_;
