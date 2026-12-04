@@ -17,10 +17,13 @@
 //     select          the top 512 of them
 //     resolve         the cache lookup of the 512 picks and the tail block, victims for the misses (least recently used)
 //     gather          the misses' pages from host memory into their cache slots
-//     attend, merge   softmax over the picked cells (split over blocks, merged by log-sum-exp), times sigmoid of the gate
-// A prefill chunk runs the same kernels for R queries at once; the cache is replaced by a STAGE of the layer's whole K/V
-// (identity slots: block b at slot b) that the chunk fills with its own cells and `stage_from_host` fills with the earlier ones, and
-// `select`'s picks are the slots directly. All of them only enqueue on an in-order queue.
+//     attend, merge   softmax over the picked cells (split over the picks' blocks, merged by log-sum-exp), times sigmoid of the gate; on the
+//                     matrix units for the K int8 / V fp16 pages (see AttnX in qsa.cpp: a work-group of 8 threads a (query, KV head, split),
+//                     the scores' partials through shared local memory, the same kernel for decode and prefill)
+// A verify block's few rows go through the decode kernels together (resolve_rows: one step, a block several rows pick looked up once).
+// A prefill chunk runs the same kernels for R queries at once; the cache is replaced by a STAGE of the layer's K/V (identity slots: block b
+// at slot b) that the chunk fills with its own cells and `stage_from_host` fills with the earlier ones, and `select`'s picks are the slots
+// directly. A chunk reaching past the stage's blocks goes through it a window at a time (AttnWindow). All of them only enqueue on an in-order queue.
 #pragma once
 
 #include <sycl/sycl.hpp>
@@ -113,7 +116,7 @@ struct Mirror {
 
 // ---- the kernels ------------------------------------------------------------------------------------------------------------
 
-// R tokens at positions pos0 .. pos0 + R - 1 of one sequence. qfull [R][16][512] ([q | gate] a head), k and v [R][2][256]: the
+// R tokens at positions pos0 .. pos0 + R - 1 of one sequence. qfull [R][16][512] ([q | gate] a head; rows q_stride floats apart), k and v [R][2][256] (rows kv_stride apart): the
 // projections' outputs. Writes q [R][16][256] (normed, roped), gate [R][16][256] (as projected), and the quantized K/V of each token
 // into page ptab[pos / 4] of `host` at cell pos % 4 and into `mirror`.
 void prep(sycl::queue& q, const Weights& w, const Rope& rope, const float* qfull, const float* k, const float* v, int64_t pos0, int R,
