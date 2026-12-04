@@ -1195,7 +1195,8 @@ void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gat
     if constexpr (kKvMode == 4) {
       if (!qb) throw std::runtime_error("qsa: attend needs prep's qb tiles");
       const int chunks = (std::min(max_full, kTop) + 1 + 3) / 4;  // the picks and the tail, four entries a chunk
-      const int S = win ? 1 : std::max(1, std::min({kMaxSplitRows / rb, kMaxSplits, chunks, g_attx_splits > 0 ? g_attx_splits : kMaxSplits}));
+      // (the split count depends on the rows of the call only, so that a row gives the same bits whatever it is batched with and however long the picks)
+      const int S = win ? 1 : std::max(1, std::min({kMaxSplitRows / rb, g_attx_splits > 0 ? g_attx_splits : kMaxSplits}));
       const int cpt = (chunks + S - 1) / S;
       const int32_t flags = win ? 1 | (win->carry_in ? 2 : 0) | (win->carry_out ? 4 : 0) : 0;
       float *pm = win ? win->cm + int64_t(r0) * kHeads : s.m, *pl = win ? win->cl + int64_t(r0) * kHeads : s.l;
