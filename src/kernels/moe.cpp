@@ -353,6 +353,18 @@ struct Dec<Format::IQ4_XS> {
     p.c = esimd::block_load<uint8_t, 64>(rec + 32 + 64 * h);
   }
   SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> dequant(Pc& p, uint32_t tab) { return core(p.s, p.c, tab); }
+  // The same with the table in global memory (the GEMM: 512 B of shared local memory more a work-group cost it one of the four
+  // work-groups an Xe-core holds, 33,280 B x 4 > 128 KB); the 512 B stay in L1.
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> dequant_g(Pc& p, const uint16_t* gtab) {
+    esimd::simd<sycl::half, 8> ds = p.s.template bit_cast_view<sycl::half>();
+    esimd::simd<uint32_t, 64> off = esimd::simd<uint32_t, 64>(p.c) << 1;
+    esimd::simd<uint16_t, 64> w16;
+    w16.template select<32, 1>(0) = esimd::gather<uint16_t, 32>(gtab, off.template select<32, 1>(0));
+    w16.template select<32, 1>(32) = esimd::gather<uint16_t, 32>(gtab, off.template select<32, 1>(32));
+    esimd::simd<int8_t, 128> q8 = w16.template bit_cast_view<int8_t>();
+    esimd::simd<sycl::half, 128> w = q8;
+    return w * vnni_cols(ds);
+  }
 };
 
 template <Format F>
@@ -382,7 +394,7 @@ SYCL_ESIMD_FUNCTION inline esimd::simd<float, 8> situ8(esimd::simd<float, 8> g, 
 //   tl[0] = number of tiles, tl[1] = rows used (segments start at multiples of 8); from tl[4], four ints a tile: expert,
 //   first row, rows holding pairs. An expert's pairs fill its segment in token order (stable, so results do not depend on
 //   scheduling); a segment is cut into tiles of T rows. rop[p] = pair p's row.
-void group(sycl::queue& q, const int32_t* ids, const int32_t* slot_of, int64_t P, int64_t E, int T, int32_t* tl, int32_t* rop) {
+void group(sycl::queue& q, const int32_t* ids, const int32_t* slot_of, int64_t P, int64_t E, int T, int32_t* tl, int32_t* rop, int32_t* src = nullptr, int n_used = 1) {
   // 128 items: item i counts the pairs of its contiguous chunk per expert (hist[i][e], 16 bits), item e then turns column e of the
   // table into the chunks' starts within expert e and the expert's count, one item lays out the segments and tiles, and item i
   // places its chunk's pairs: stable, deterministic, no atomics. The table holds 128 experts at a time (up to kMaxExperts experts,
@@ -449,6 +461,7 @@ void group(sycl::queue& q, const int32_t* ids, const int32_t* slot_of, int64_t P
           const int ee = slot_of ? slot_of[ids[p]] : ids[p], e = ee - base;
           if (e < 0 || e >= kExperts) continue;
           rop[p] = start[ee] + int(hist[lid * kExperts + e]);
+          if (src) src[rop[p]] = p / n_used;  // the row's token (the fused gather)
           hist[lid * kExperts + e] += 1;
         }
         sycl::group_barrier(it.get_group());
@@ -523,6 +536,18 @@ struct Gather {
 #pragma unroll
     for (int i = 0; i < 4; ++i)
       esimd::block_store<sycl::half, 16>(a + act16_index(row, (j * 4 + i) * 16, kh), hv.template select<16, 1>(i * 16));
+  }
+};
+
+// x (fp32 token rows) as fp16 rows, the fused-gather GEMM's operand.
+struct CastRows {
+  const float* x;
+  sycl::half* o;
+  int32_t n;
+  void operator()(sycl::id<2> id) const SYCL_ESIMD_KERNEL {
+    const int64_t t = int64_t(id[0]), j = int64_t(id[1]);
+    esimd::simd<float, 128> v = esimd::block_load<float, 128>(x + t * n + j * 128);
+    esimd::block_store<sycl::half, 128>(o + t * n + j * 128, esimd::simd<sycl::half, 128>(v));
   }
 };
 
@@ -725,6 +750,8 @@ struct Gemm {
   static constexpr int kBPieces = BT * KS, kAPieces = AT * KS;
   static constexpr int BP = kBPieces / NT, AP = kAPieces / NT;  // pieces a thread dequantizes / copies a step
   static constexpr uint32_t kBBuf = kBPieces * 256, kBuf = kBBuf + kAPieces * 256;
+  static constexpr bool kGT = F == Format::IQ4_XS;  // its table in global memory (gtab)
+  static constexpr uint32_t kTab = kGT ? 0 : table_bytes<F>();
   static_assert(kBPieces % NT == 0 && kAPieces % NT == 0, "the pieces of a step split evenly over the threads");
   static_assert(2 * kBuf <= 65536, "two buffers in a work-group's shared memory");
   const sycl::half* a;
@@ -736,9 +763,15 @@ struct Gemm {
   sycl::half* out_y;
   int32_t kst, n_out, n_ff;
   float beta, lb;
+  // GU with `src`: the A operand is gathered from the fp16 token rows `x16` ([token][k]) through src (sorted row -> token)
+  // instead of the sorted act16 copy `a` that the Gather kernel writes.
+  const sycl::half* x16 = nullptr;
+  const int32_t* src = nullptr;
+  int32_t ntok = 0;
+  const uint16_t* gtab = nullptr;  // IQ4_XS: the table in global memory (no shared local memory for it), when set
 
   void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
-    esimd::slm_init<2 * kBuf + table_bytes<F>()>();
+    esimd::slm_init<2 * kBuf + kTab>();
     const int tid = int(it.get_local_linear_id()), wi = tid / WN, wj = tid % WN;
     const int tm = int(it.get_group(0)), tn = int(it.get_group(1));
     const int last = tl[0] - 1, t = tm > last ? (last > 0 ? last : 0) : tm;  // past the list: the last tile again
@@ -748,6 +781,19 @@ struct Gemm {
     constexpr uint32_t tab = 2 * kBuf;
     typename Dec<F>::Pc R[BP];
     esimd::simd<sycl::half, 128> Araw[AP];
+    // gathered A (GU with src): the token rows of this thread's activation pieces, as element offsets into x16
+    uint32_t tok_off[AP][8];
+    if constexpr (GU) {
+      if (src) {
+#pragma unroll
+        for (int i = 0; i < AP; ++i)
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const uint32_t tk = uint32_t(src[row0 + ((tid + i * NT) / KS) * 8 + j]);
+            tok_off[i][j] = (tk < uint32_t(ntok) ? tk : uint32_t(ntok - 1)) * uint32_t(kh) * 16u;
+          }
+      }
+    }
     // step s: thread t dequantizes pieces t + i NT, column group p / KS of the work-group, K16 piece (s % SPR) KS + p % KS
     // of record s / SPR, and copies activation pieces t + i NT (8-row tile p / KS, the same K16 pieces)
     auto load = [&](int s) SYCL_ESIMD_FUNCTION {
@@ -760,12 +806,23 @@ struct Gemm {
 #pragma unroll
       for (int i = 0; i < AP; ++i) {
         const int p = tid + i * NT;
+        if constexpr (GU) {
+          if (src) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+              Araw[i].template select<16, 1>(j * 16) = esimd::block_load<sycl::half, 16>(x16 + int64_t(tok_off[i][j]) + (4 * rb + hb + p % KS) * 16);
+            continue;
+          }
+        }
         Araw[i] = esimd::block_load<sycl::half, 128>(a + (int64_t(row0 / 8 + p / KS) * kh + 4 * rb + hb + p % KS) * 128);
       }
     };
     auto store = [&](uint32_t buf) SYCL_ESIMD_FUNCTION {
 #pragma unroll
-      for (int i = 0; i < BP; ++i) esimd::slm_block_store<sycl::half, 128>(buf + (tid + i * NT) * 256, Dec<F>::dequant(R[i], tab));
+      for (int i = 0; i < BP; ++i) {
+        if constexpr (kGT) esimd::slm_block_store<sycl::half, 128>(buf + (tid + i * NT) * 256, Dec<F>::dequant_g(R[i], gtab));
+        else esimd::slm_block_store<sycl::half, 128>(buf + (tid + i * NT) * 256, Dec<F>::dequant(R[i], tab));
+      }
 #pragma unroll
       for (int i = 0; i < AP; ++i) esimd::slm_block_store<sycl::half, 128>(buf + kBBuf + (tid + i * NT) * 256, Araw[i]);
     };
@@ -774,7 +831,7 @@ struct Gemm {
     for (int r = 0; r < 2; ++r)
 #pragma unroll
       for (int c = 0; c < 4; ++c) acc[r][c] = 0;
-    if constexpr (table_bytes<F>() > 0) {
+    if constexpr (kTab > 0) {
       Dec<F>::fill(tid, NT, tab);
       esimd::barrier();
     }
@@ -1050,9 +1107,13 @@ struct Scratch {
   int64_t slab = 0, n_used = 0, n_embd = 0, n_ff = 0, rows = 0, max_tiles = 0;
   int32_t* tl = nullptr;
   int32_t* rop = nullptr;
+  int32_t* src = nullptr;  // sorted row -> token (the GEMM's gathered A operand)
   sycl::half* a = nullptr;  // sorted activations, width n_embd, act16 layout
   sycl::half* h = nullptr;  // SITU output, width n_ff
   sycl::half* y = nullptr;  // down's outputs [row][n_embd], fp16: the same memory as `a`, dead once gate_up has read it
+  uint16_t* iq_tab = nullptr;       // IQ4_XS's byte-pair table (256 words) for the GEMM
+  const sycl::half* x16 = nullptr;  // set by ffn for the fused-gather GEMM: the slab's token rows as fp16 (inside `a`)
+  int64_t ntok = 0;
   uint64_t bytes = 0;
 };
 
@@ -1210,6 +1271,13 @@ Scratch* reserve(sycl::queue& q, int64_t max_tokens, int64_t n_used, int64_t n_e
   };
   s->tl = static_cast<int32_t*>(dev(size_t(4 + 4 * s->max_tiles) * 4));
   s->rop = static_cast<int32_t*>(dev(size_t(P) * 4));
+  s->src = static_cast<int32_t*>(dev(size_t(s->rows) * 4));
+  s->iq_tab = static_cast<uint16_t*>(dev(512));
+  {
+    uint16_t t[256];
+    for (int b = 0; b < 256; ++b) t[b] = uint16_t(uint8_t(xmx::fmt::kIq4Values[b & 15]) | (uint16_t(uint8_t(xmx::fmt::kIq4Values[b >> 4])) << 8));
+    q.memcpy(s->iq_tab, t, 512).wait();
+  }
   // a and h in one block, which lendable() hands out whole
   s->a = static_cast<sycl::half*>(dev(size_t(s->rows * n_embd + s->rows * n_ff) * 2));
   s->h = s->a + s->rows * n_embd;
@@ -1222,6 +1290,8 @@ void free_scratch(sycl::queue& q, Scratch* s) {
   q.wait();
   sycl::free(s->tl, q);
   sycl::free(s->rop, q);
+  sycl::free(s->src, q);
+  sycl::free(s->iq_tab, q);
   sycl::free(s->a, q);
   delete s;
 }
@@ -1302,7 +1372,7 @@ template <Format F, int CG, int WM, int KS, bool PF>
 void gemm_gu(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles, float beta, float lb) {
   const Table& t = L.gate_up;
   constexpr int WN = 4;
-  Gemm<F, true, WM, WN, CG, KS, PF> k{s.a, L.base + t.offset, t.expert_bytes, s.tl, L.gate_up_scale, s.h, nullptr, int32_t(t.k / kStepK), int32_t(t.n), int32_t(L.n_ff), beta, lb};
+  Gemm<F, true, WM, WN, CG, KS, PF> k{s.a, L.base + t.offset, t.expert_bytes, s.tl, L.gate_up_scale, s.h, nullptr, int32_t(t.k / kStepK), int32_t(t.n), int32_t(L.n_ff), beta, lb, s.x16, s.x16 ? s.src : nullptr, int32_t(s.ntok), s.iq_tab};
   q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(max_tiles) * WM, size_t(t.n / 8 / 4 / WN) * WN), sycl::range<2>(WM, WN)), k);
 }
 
@@ -1310,7 +1380,7 @@ template <Format F, int CG, int WM, int KS, bool PF>
 void gemm_down(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles) {
   const Table& t = L.down;
   constexpr int WN = 4;
-  Gemm<F, false, WM, WN, CG, KS, PF> k{s.h, L.base + t.offset, t.expert_bytes, s.tl, L.down_scale, nullptr, s.y, int32_t(t.k / kStepK), int32_t(t.n), 0, 0, 0};
+  Gemm<F, false, WM, WN, CG, KS, PF> k{s.h, L.base + t.offset, t.expert_bytes, s.tl, L.down_scale, nullptr, s.y, int32_t(t.k / kStepK), int32_t(t.n), 0, 0, 0, nullptr, nullptr, 0, s.iq_tab};
   q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(max_tiles) * WM, size_t(t.n / 8 / 4 / WN) * WN), sycl::range<2>(WM, WN)), k);
 }
 
@@ -1320,6 +1390,8 @@ namespace {
 
 // EKLOW_MOE_PROFILE=1: every stage of ffn waits and is timed; profile_print() reports the sums.
 double g_prof[6] = {};
+double g_flops[4] = {};  // useful gate_up, useful down, tile-padded gate_up, tile-padded down (FLOP)
+double g_tiles = 0;
 const char* const kProfNames[6] = {"group", "gather", "gate_up", "down", "combine", "calls"};
 
 template <int WM, int KS, bool PF>
@@ -1356,6 +1428,11 @@ void gemms(sycl::queue& q, const Layer& L, Scratch& s, int64_t tiles, float beta
 
 void profile_print(bool print) {
   for (int i = 0; print && i < 6; ++i) std::printf("    %-8s %9.3f ms\n", kProfNames[i], i == 5 ? g_prof[i] : g_prof[i] / std::max(1.0, g_prof[5]));
+  if (print && g_prof[5] > 0 && g_prof[2] > 0)
+    std::printf("    gate_up %.1f TFLOPS (%.1f over the tiles' padded rows), down %.1f (%.1f), %.0f tiles a call\n", g_flops[0] / g_prof[2] / 1e9, g_flops[2] / g_prof[2] / 1e9,
+                g_flops[1] / g_prof[3] / 1e9, g_flops[3] / g_prof[3] / 1e9, g_tiles / g_prof[5]);
+  for (double& v : g_flops) v = 0;
+  g_tiles = 0;
   for (double& v : g_prof) v = 0;
 }
 
@@ -1364,7 +1441,7 @@ void ffn(sycl::queue& q, const Layer& L, const float* x, int64_t n_tok, const in
   if (n_used != s.n_used || L.n_embd != s.n_embd || L.n_ff != s.n_ff) throw std::runtime_error("moe: scratch shape differs from the layer's");
   // Tokens above which the GEMM beats the GEMVs (measured on layers 6 and 20, DECISIONS 2026-11-24, "Inkling M2: the experts")
   const int64_t gemm_min = env_int("EKLOW_MOE_GEMM_MIN", L.gate_up.format == Format::NVFP4 ? 448 : 256);
-  const int wm = kGemmWM;
+  const int wm = int(env_int("EKLOW_MOE_WM", kGemmWM));  // test hook: the row tile of the GEMM (1, 2, 4 or 8 x 16 rows)
   const bool prof = env_int("EKLOW_MOE_PROFILE", 0) != 0;
   auto stage = [&](int i, auto&& f) {
     if (!prof) return f();
@@ -1377,12 +1454,13 @@ void ffn(sycl::queue& q, const Layer& L, const float* x, int64_t n_tok, const in
   for (int64_t t0 = 0; t0 < n_tok; t0 += s.slab) {
     const int64_t tc = std::min(s.slab, n_tok - t0), P = tc * n_used;
     const bool use_gemm = tc > gemm_min;
+    const bool fuse = use_gemm && P > kExperts && env_int("EKLOW_MOE_FUSE", 1) != 0;  // the GEMM gathers its A rows itself
     const int T = use_gemm ? 16 * wm : kGemvRows;
     // at most one partial tile an expert on the card; the work-groups past the list repeat its last tile
     int64_t tiles = std::max<int64_t>(1, std::min<int64_t>(P, (P + T - 1) / T + L.n_hot));
     stage(0, [&] {
       if (P <= kExperts) group_few(q, ids + t0 * n_used, L.slot_of, P, T, s.tl, s.rop);
-      else group(q, ids + t0 * n_used, L.slot_of, P, L.n_hot, T, s.tl, s.rop);
+      else group(q, ids + t0 * n_used, L.slot_of, P, L.n_hot, T, s.tl, s.rop, fuse ? s.src : nullptr, int(n_used));
     });
     // The GEMM's grid is the exact tile count, read back (a wait on the queue a call): work-groups past the list would
     // repeat a tile (Gemm), 20% of the hot experts' work at 4,096 tokens and more of the cold set's, whose bound counts
@@ -1391,16 +1469,33 @@ void ffn(sycl::queue& q, const Layer& L, const float* x, int64_t n_tok, const in
       int32_t nt = 0;
       q.memcpy(&nt, s.tl, 4).wait();
       tiles = std::max<int64_t>(1, nt);
+      if (prof) {
+        g_tiles += double(tiles);
+        g_flops[0] += 2.0 * double(P) * double(L.gate_up.k) * double(L.gate_up.n);
+        g_flops[1] += 2.0 * double(P) * double(L.down.k) * double(L.down.n);
+        g_flops[2] += 2.0 * double(tiles) * T * double(L.gate_up.k) * double(L.gate_up.n);
+        g_flops[3] += 2.0 * double(tiles) * T * double(L.down.k) * double(L.down.n);
+      }
     }
-    stage(1, [&] {
+    if (fuse) {
+      stage(1, [&] { q.parallel_for(sycl::range<2>(size_t(tc), size_t(L.n_embd / 128)), CastRows{x + t0 * L.n_embd, s.a, int32_t(L.n_embd)}); });
+      s.x16 = s.a;
+      s.ntok = tc;
+    } else stage(1, [&] {
       q.parallel_for(sycl::range<2>(size_t(P), size_t(L.n_embd / 64)), Gather{x + t0 * L.n_embd, s.rop, s.a, int32_t(n_used), int32_t(L.n_embd)});
     });
     if (!use_gemm) {
       stage(2, [&] { run_gemv_gu(q, L, s, tiles, situ_beta, situ_linear_beta); });
       stage(3, [&] { run_gemv_down(q, L, s, tiles); });
     } else {
-      gemms<kGemmWM, 2, true>(q, L, s, tiles, situ_beta, situ_linear_beta, prof);
+      switch (wm) {
+        case 1: gemms<1, 2, true>(q, L, s, tiles, situ_beta, situ_linear_beta, prof); break;
+        case 2: gemms<2, 2, true>(q, L, s, tiles, situ_beta, situ_linear_beta, prof); break;
+        case 4: gemms<4, 2, true>(q, L, s, tiles, situ_beta, situ_linear_beta, prof); break;
+        default: gemms<8, 2, true>(q, L, s, tiles, situ_beta, situ_linear_beta, prof);
+      }
     }
+    s.x16 = nullptr;
     stage(4, [&] {
       q.parallel_for(sycl::range<2>(size_t(tc), size_t(L.n_embd / 128)), Combine{s.y, w + t0 * n_used, s.rop, out + t0 * L.n_embd, cold_rows ? cold_rows + t0 * L.n_embd : nullptr, int32_t(n_used), int32_t(L.n_embd)});
     });

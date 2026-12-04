@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
   std::vector<int> hot_pct = {100, 60, 0};
   int reps = 20;
   uint32_t seed = 1;
-  bool check = true, timing = true;
+  bool check = true, timing = true, uniform = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
@@ -123,6 +123,7 @@ int main(int argc, char** argv) {
     else if (a == "--seed") seed = uint32_t(std::atoi(next().c_str()));
     else if (a == "--no-check") check = false;
     else if (a == "--no-time") timing = false;
+    else if (a == "--uniform") uniform = true;  // a perfectly balanced routing: every expert gets T NU / NE rows (full tiles at 4,096 tokens)
     else if (a == "--hot") {
       hot_pct.clear();
       for (int64_t v : list(next())) hot_pct.push_back(int(v));
@@ -182,6 +183,7 @@ int main(int argc, char** argv) {
         for (int64_t i = 0; i < NU; ++i) {
           ids[size_t(t * NU + i)] = ord[size_t(i)];
           w[size_t(t * NU + i)] = float(lg[size_t(ord[size_t(i)])] / ws);
+          if (uniform) ids[size_t(t * NU + i)] = int32_t((t * NU + i) % NE);
         }
       }
       int32_t* d_ids = to_dev(q, ids.data(), ids.size());
