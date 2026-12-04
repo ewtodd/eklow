@@ -118,8 +118,9 @@ class Qsa final : public Extras {
     nsel_ = sycl::malloc_device<int32_t>(kBatch, q);
     ts_ = sycl::malloc_device<int32_t>(kBatch, q);
     tc_ = sycl::malloc_device<int32_t>(kBatch, q);
-    slots_ = sycl::malloc_device<int32_t>(kEntries, q);
-    miss_ = sycl::malloc_device<int32_t>(2 * kEntries, q);
+    slots_ = sycl::malloc_device<int32_t>(size_t(kResolveRows) * kEntries, q);
+    tslot_ = sycl::malloc_device<int32_t>(kResolveRows, q);
+    miss_ = sycl::malloc_device<int32_t>(size_t(2) * kResolveRows * kEntries, q);
     asx_ = alloc_attn_scratch(q, kBatch);
     act_ = xmx::alloc_activations(q, R, mc.n_embd);
     const int64_t stage_blocks = max_blocks_;
@@ -140,7 +141,7 @@ class Qsa final : public Extras {
     for (auto p : ptab_dev_) sycl::free(p, q_);
     for (void* p : owned_) sycl::free(p, q_);
     free_attn_scratch(q_, asx_);
-    sycl::free(sel_, q_), sycl::free(nsel_, q_), sycl::free(ts_, q_), sycl::free(tc_, q_), sycl::free(slots_, q_), sycl::free(miss_, q_), sycl::free(stage_, q_);
+    sycl::free(sel_, q_), sycl::free(nsel_, q_), sycl::free(ts_, q_), sycl::free(tc_, q_), sycl::free(slots_, q_), sycl::free(tslot_, q_), sycl::free(miss_, q_), sycl::free(stage_, q_);
   }
 
   void ple(sycl::queue&, int, const Rows&, float*) override { no("ple"); }
@@ -321,35 +322,44 @@ class Qsa final : public Extras {
       xmx::matmul(q, act_, L.idx_q, qraw_ + ch.row0 * 512);
       xmx::matmul(q, act_, L.idx_k, kraw_ + ch.row0 * 128);
       Indexer& idx = L.idx[size_t(ch.slot)];
-      // A single row, or a verify block's few rows one after the other as decode steps (the picks and the card cache as a straight decode
-      // run has them: a block's rows then equal that many decode steps, and no layer's whole K/V is staged for a handful of rows).
+      // A single row, or a verify block's few rows together as one decode step (kResolveRows at a time: their scores and picks in one pass, the
+      // cache looked up once for all, one attend; the picks of each row are what a decode run would have picked, and no layer's whole K/V is staged
+      // for a handful of rows).
       if (ch.n == 1 || ch.verify) {
         Cache& cache = L.cache[size_t(ch.slot)];
-        for (int64_t i = 0; i < ch.n; ++i) {
-          const int64_t r = ch.row0 + i, pos = ch.start_pos + i;
-          const RPos rp{rows.rpos_dev + r, rows.n};
-          const float* qf = qfull_ + r * 8192;
-          const float *kk = k_ + r * 512, *vv = v_ + r * 512;
-          float* qo = qo_ ? qo_ + r * 4096 : nullptr;
-          float* go = go_ + r * 4096;
-          float* out = att + r * 4096;
-          prep(q, L.w, rope_, qf, kk, vv, pos, 1, ptab, L.host, Mirror{cache.data, cache.map}, qo, go, rp, qb_ + r * 4096);
-          idx_pool(q, L.w, rope_, kraw_ + r * 128, pos, 1, ptab, idx, rp);
-          idx_scores(q, L.w, rope_, qraw_ + r * 512, pos, 1, ptab, idx, scores_, stride_, rp);
-          select(q, scores_, stride_, pos, 1, sel_, nsel_);
-          resolve(q, cache, sel_, nsel_, pos, ++L.step[size_t(ch.slot)], slots_, tc_, miss_);
-          gather(q, cache, miss_, ptab, L.host);
-          Picks pk{slots_, kEntries, nsel_, slots_ + kTop, tc_};
-          attend(q, cache.data, qo, go, pk, 1, asx_, out, qb_ + r * 4096, int(std::min<int64_t>(kTop, (pos + 1) / kBlock)));
-          stage_hook(q, layer, ch.slot, pos, 1, qo, out);
+        for (int64_t i0 = 0; i0 < ch.n; i0 += kResolveRows) {
+          const int nr = int(std::min<int64_t>(kResolveRows, ch.n - i0));
+          const int64_t r0 = ch.row0 + i0, pos0 = ch.start_pos + i0;
+          const RPos rp{rows.rpos_dev + r0, rows.n};
+          const float* qf = qfull_ + r0 * 8192;
+          const float *kk = k_ + r0 * 512, *vv = v_ + r0 * 512;
+          float* qo = qo_ ? qo_ + r0 * 4096 : nullptr;
+          float* go = go_ + r0 * 4096;
+          float* out = att + r0 * 4096;
+          prep(q, L.w, rope_, qf, kk, vv, pos0, nr, ptab, L.host, Mirror{cache.data, cache.map}, qo, go, rp, qb_ + r0 * 4096);
+          idx_pool(q, L.w, rope_, kraw_ + r0 * 128, pos0, nr, ptab, idx, rp);
+          idx_scores(q, L.w, rope_, qraw_ + r0 * 512, pos0, nr, ptab, idx, scores_, stride_, rp);
+          select(q, scores_, stride_, pos0, nr, sel_, nsel_);
+          if (nr == 1) {
+            resolve(q, cache, sel_, nsel_, pos0, ++L.step[size_t(ch.slot)], slots_, tc_, miss_);
+            gather(q, cache, miss_, ptab, L.host);
+          } else {
+            resolve_rows(q, cache, sel_, nsel_, pos0, nr, ++L.step[size_t(ch.slot)], slots_, tslot_, tc_, miss_);
+            gather(q, cache, miss_, ptab, L.host, nr * kEntries);
+          }
+          Picks pk{slots_, kEntries, nsel_, nr == 1 ? slots_ + kTop : tslot_, tc_};
+          attend(q, cache.data, qo, go, pk, nr, asx_, out, qb_ + r0 * 4096, int(std::min<int64_t>(kTop, (pos0 + nr) / kBlock)));
+          stage_hook(q, layer, ch.slot, pos0, nr, qo, out);
           if (c_.on_picks || c_.on_misses) {
-            int32_t n = 0, m = 0;
-            std::vector<int32_t> sel(kTop);
-            q.memcpy(&n, nsel_, 4);
-            q.memcpy(sel.data(), sel_, kTop * 4);
+            std::vector<int32_t> n(size_t(nr)), sel(size_t(nr) * kTop);
+            int32_t m = 0;
+            q.memcpy(n.data(), nsel_, size_t(nr) * 4);
+            q.memcpy(sel.data(), sel_, sel.size() * 4);
             q.memcpy(&m, cache.ctl, 4).wait();
-            if (c_.on_picks) c_.on_picks(layer, ch.slot, pos, sel.data(), n);
-            if (c_.on_misses) c_.on_misses(layer, ch.slot, pos, m);
+            for (int i = 0; i < nr; ++i) {
+              if (c_.on_picks) c_.on_picks(layer, ch.slot, pos0 + i, &sel[size_t(i) * kTop], n[size_t(i)]);
+              if (c_.on_misses) c_.on_misses(layer, ch.slot, pos0 + i, i == 0 ? m : 0);
+            }
           }
         }
         keep_raw_keys(L, ch, rows);
@@ -468,7 +478,7 @@ class Qsa final : public Extras {
   std::vector<void*> owned_;
   float *qfull_, *k_, *v_, *kraw_, *qraw_, *qo_, *go_, *scores_;
   sycl::half* qb_;
-  int32_t *sel_, *nsel_, *ts_, *tc_, *slots_, *miss_;
+  int32_t *sel_, *nsel_, *ts_, *tc_, *slots_, *tslot_, *miss_;
   uint8_t* stage_;
   AttnScratch asx_;
   xmx::Activations act_;

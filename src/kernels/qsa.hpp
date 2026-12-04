@@ -140,9 +140,15 @@ void select(sycl::queue& q, const float* scores, int64_t stride, int64_t pos0, i
 // increases by one each call of a (layer, sequence).
 void resolve(sycl::queue& q, Cache& cache, const int32_t* sel, const int32_t* n_sel, int64_t pos, int32_t step, int32_t* slots,
              int32_t* tail_cells, int32_t* miss);
+// Decode for R (1 .. kResolveRows) consecutive rows of one slot at positions pos0 .. pos0 + R - 1 (a verify block), one step for all of them:
+// sel [R][kTop], n_sel [R] from select. slots [R][kEntries] (the slot of each pick, -1 past n_sel[i], and at [kTop] the tail block's), tail_slot [R],
+// tail_cells [R]; the misses (one entry a distinct block) go to `miss` [2 * R * kEntries], their count to cache.ctl[0].
+constexpr int kResolveRows = 3;
+void resolve_rows(sycl::queue& q, Cache& cache, const int32_t* sel, const int32_t* n_sel, int64_t pos0, int R, int32_t step, int32_t* slots, int32_t* tail_slot,
+                  int32_t* tail_cells, int32_t* miss);
 // Copies the missed pages from host memory into their slots, one work-group a page; launches kEntries groups, the ones past the
 // count do nothing.
-void gather(sycl::queue& q, const Cache& cache, const int32_t* miss, const int32_t* ptab, const HostPool& host);
+void gather(sycl::queue& q, const Cache& cache, const int32_t* miss, const int32_t* ptab, const HostPool& host, int max_miss = kEntries);
 
 // A prefill chunk's stage: block b's page at stage + b * kPageBytes, for the blocks before the chunk, from the host pool.
 void stage_from_host(sycl::queue& q, uint8_t* stage, const int32_t* ptab, int64_t n_blocks, const HostPool& host);

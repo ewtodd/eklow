@@ -493,13 +493,86 @@ sycl::event resolve_kernel(sycl::queue& q, const Cache& c, const int32_t* sel, c
   });
 }
 
+
+// resolve for a verify block's R (<= kMaxRows) consecutive rows of one slot at once: one step for all of them. A block several rows pick
+// is looked up once (the first lane to find it missing claims it by turning its map entry from -1 to -2), victims are the least recently
+// used slots not used by this step, and every row's entries are filled from the map after the victims are in.
+
+sycl::event resolve_rows_kernel(sycl::queue& q, const Cache& c, const int32_t* sel, const int32_t* n_sel, int64_t pos0, int R, int32_t step, int32_t* slots,
+                                int32_t* tail_slot, int32_t* tail_cells, int32_t* miss) {
+  constexpr int kWg = 512;
+  int32_t *map = c.map, *owner = c.owner, *stamp = c.stamp, *ctl = c.ctl;
+  const int C = c.slots;
+  return q.submit([&](sycl::handler& h) {
+    sycl::local_accessor<uint32_t, 1> sm(sycl::range<1>(264), h);
+    sycl::local_accessor<uint32_t, 1> cnt(sycl::range<1>(1), h);
+    sycl::local_accessor<int32_t, 1> vict(sycl::range<1>(kResolveRows * kEntries), h);
+    h.parallel_for(sycl::nd_range<1>(kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+      const int lid = int(it.get_local_id(0));
+      const auto grp = it.get_group();
+      using aref = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
+      using gref = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space>;
+      const int total = R * kEntries;
+      auto block_of = [&](int e) {
+        const int row = e / kEntries, ei = e % kEntries;
+        const int64_t pos = pos0 + row;
+        if (ei < kTop) return ei < n_sel[row] ? sel[int64_t(row) * kTop + ei] : -1;
+        return (pos + 1) % kBlock != 0 ? int(pos / kBlock) : -1;
+      };
+      if (lid == 0) cnt[0] = 0;
+      sycl::group_barrier(grp);
+      for (int e = lid; e < total; e += kWg) {
+        const int lb = block_of(e);
+        if (lb < 0) {
+          slots[e] = -1;
+          continue;
+        }
+        gref mr(map[lb]);
+        const int s = mr.load();
+        if (s >= 0) {
+          stamp[s] = step;
+          slots[e] = s;
+        } else {
+          int expect = -1;
+          if (s == -1 && mr.compare_exchange_strong(expect, -2)) miss[2 * int(aref(cnt[0]).fetch_add(1u))] = lb;
+          slots[e] = -2;  // filled in below
+        }
+      }
+      sycl::group_barrier(grp);
+      const int M = int(cnt[0]);
+      if (lid == 0) ctl[0] = M;
+      if (lid < R) {
+        const int64_t pos = pos0 + lid;
+        tail_cells[lid] = int32_t((pos + 1) % kBlock);
+      }
+      if (M > 0) {
+        radix_topk<kWg>(
+            grp, lid, sm, [&](int i) { return uint32_t(step - stamp[i]); }, C, M, [&](int j, int i) { vict[j] = i; });
+        sycl::group_barrier(grp);
+        for (int j = lid; j < M; j += kWg) {
+          const int v = vict[j], old = owner[v], blk = miss[2 * j];
+          if (old >= 0) map[old] = -1;
+          owner[v] = blk;
+          map[blk] = v;
+          stamp[v] = step;
+          miss[2 * j + 1] = v;
+        }
+        sycl::group_barrier(grp);
+        for (int e = lid; e < total; e += kWg)
+          if (slots[e] == -2) slots[e] = map[block_of(e)];
+        sycl::group_barrier(grp);
+      }
+      if (lid < R) tail_slot[lid] = slots[lid * kEntries + kTop];
+    });
+  });
+}
 constexpr int kPageVecs = kPageBytes / 16;  // the uint4 of a page
 constexpr int kCopyLanes = kPageVecs <= 272 ? (kPageVecs + 15) / 16 * 16 : 256;  // a work-group's lanes (272 at 4,224 B; 8,192 B loops)
 
-sycl::event gather_kernel(sycl::queue& q, const Cache& c, const int32_t* miss, const int32_t* ptab, const uint8_t* host) {
+sycl::event gather_kernel(sycl::queue& q, const Cache& c, const int32_t* miss, const int32_t* ptab, const uint8_t* host, int max_miss) {
   uint8_t* cdata = c.data;
   const int32_t* ctl = c.ctl;
-  return q.parallel_for(sycl::nd_range<1>(size_t(kEntries) * kCopyLanes, kCopyLanes), [=](sycl::nd_item<1> it) {
+  return q.parallel_for(sycl::nd_range<1>(size_t(max_miss) * kCopyLanes, kCopyLanes), [=](sycl::nd_item<1> it) {
     const int g = int(it.get_group(0)), lane = int(it.get_local_id(0));
     if (g >= ctl[0]) return;
     const uint8_t* src = host + int64_t(ptab[miss[2 * g]]) * kPageBytes;
@@ -788,8 +861,14 @@ void resolve(sycl::queue& q, Cache& cache, const int32_t* sel, const int32_t* n_
   note(resolve_kernel(q, cache, sel, n_sel, pos, step, slots, tail_cells, miss));
 }
 
-void gather(sycl::queue& q, const Cache& cache, const int32_t* miss, const int32_t* ptab, const HostPool& host) {
-  note(gather_kernel(q, cache, miss, ptab, host.data));
+void resolve_rows(sycl::queue& q, Cache& cache, const int32_t* sel, const int32_t* n_sel, int64_t pos0, int R, int32_t step, int32_t* slots, int32_t* tail_slot,
+                  int32_t* tail_cells, int32_t* miss) {
+  if (R < 1 || R > kResolveRows) throw std::runtime_error("qsa: resolve_rows takes 1 to kResolveRows rows");
+  note(resolve_rows_kernel(q, cache, sel, n_sel, pos0, R, step, slots, tail_slot, tail_cells, miss));
+}
+
+void gather(sycl::queue& q, const Cache& cache, const int32_t* miss, const int32_t* ptab, const HostPool& host, int max_miss) {
+  note(gather_kernel(q, cache, miss, ptab, host.data, max_miss));
 }
 
 void stage_from_host(sycl::queue& q, uint8_t* stage, const int32_t* ptab, int64_t n_blocks, const HostPool& host) {
