@@ -412,23 +412,6 @@ sycl::event pack_lo(sycl::queue& q, const float* down_out, int64_t rows, bool he
   });
 }
 
-// P3: mixed[r][i] = mean over s of xn[s][i] sigmoid(gate[r][s][i])
-sycl::event gate_mean(sycl::queue& q, const float* x, const float* gamma, const float* inv, const float* gate, int64_t rows, float* mixed) {
-  return q.parallel_for(sycl::range<2>(size_t(rows), size_t(kEmbd / 4)), [=](sycl::id<2> id) {
-    const int64_t r = int64_t(id[0]);
-    const int i = int(id[1]) * 4;
-    sycl::float4 a(0.f);
-    for (int s = 0; s < kStreams; ++s) {
-      const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(x + r * kDim + s * kEmbd + i);
-      const sycl::float4 gm = *reinterpret_cast<const sycl::float4*>(gamma + s * kEmbd + i);
-      const sycl::float4 gt = *reinterpret_cast<const sycl::float4*>(gate + r * kDim + s * kEmbd + i);
-      const float iv = inv[r * kStreams + s];
-      a += xv * iv * gm * sycl::float4(sigmoidf(gt.x()), sigmoidf(gt.y()), sigmoidf(gt.z()), sigmoidf(gt.w()));
-    }
-    *reinterpret_cast<sycl::float4*>(mixed + r * kEmbd + i) = a * 0.25f;
-  });
-}
-
 }  // namespace
 
 Mixer make_mixer(sycl::queue& q, const uint8_t* down_inject_q8_0, const uint8_t* up_q8_0, const float* gamma, bool head) {
@@ -474,15 +457,14 @@ Scratch alloc_scratch(sycl::queue& q, int64_t max_rows, bool prefill) {
     act(s.act_lo, kRank);
     s.inv = sycl::malloc_device<float>(size_t(max_rows) * kStreams, q);
     s.down_out = sycl::malloc_device<float>(size_t(max_rows) * kDownPad, q);
-    s.gate = sycl::malloc_device<float>(size_t(max_rows) * kDim, q);
-    if (!s.inv || !s.down_out || !s.gate) throw std::runtime_error("hc: out of device memory");
+    if (!s.inv || !s.down_out) throw std::runtime_error("hc: out of device memory");
   }
   return s;
 }
 
 void free_scratch(sycl::queue& q, Scratch& s) {
   for (void* p : {static_cast<void*>(s.part), static_cast<void*>(s.inv), static_cast<void*>(s.act_x.h), static_cast<void*>(s.act_lo.h),
-                  static_cast<void*>(s.down_out), static_cast<void*>(s.gate)})
+                  static_cast<void*>(s.down_out)})
     if (p) sycl::free(p, q);
   s = Scratch{};
 }
@@ -502,19 +484,19 @@ void mix(sycl::queue& q, const Mixer& m, const float* x_in, const Pre* pre, int6
     }
     return;
   }
-  if (!s.gate) throw std::runtime_error("hc: scratch has no prefill buffers");
+  if (!s.inv) throw std::runtime_error("hc: scratch has no prefill buffers");
   note(pack_x(q, x_in, pre, m.gamma, rows, s));
   xmx::set_rows(s.act_x, rows, kDim, true);
   xmx::matmul(q, s.act_x, m.down_inject, s.down_out);
   xmx::set_rows(s.act_lo, rows, kRank, true);
   note(pack_lo(q, s.down_out, rows, m.head, s, inject));
-  static const bool epi = !std::getenv("EKLOW_HC_EPI") || std::atoi(std::getenv("EKLOW_HC_EPI")) != 0;  // the up GEMM's epilogue (xmx::matmul_hcmix), else the gate in memory and gate_mean
-  if (epi) {
-    xmx::matmul_hcmix(q, s.act_lo, m.up, xmx::HcMixArgs{pre ? pre->x_out : x_in, s.inv, m.gamma, mixed});
-    return;
+  // EKLOW_HC_EPI: 1 (default) the epilogue inside xmx's Gemm16Kernel (xmx::matmul_hcmix), 2 the scan worker's copy of the GEMM (hc_gemm.cpp, up_mix)
+  static const int epi = std::getenv("EKLOW_HC_EPI") ? std::atoi(std::getenv("EKLOW_HC_EPI")) : 1;
+  if (epi == 1) xmx::matmul_hcmix(q, s.act_lo, m.up, xmx::HcMixArgs{pre ? pre->x_out : x_in, s.inv, m.gamma, mixed});
+  else {
+  // the up GEMM with the gate, the product with the normed streams and the mean over the streams as its epilogue (hc_gemm.cpp)
+  up_mix(q, s.act_lo, m.up, pre ? pre->x_out : x_in, m.gamma, s.inv, mixed);
   }
-  xmx::matmul(q, s.act_lo, m.up, s.gate);
-  note(gate_mean(q, pre ? pre->x_out : x_in, m.gamma, s.inv, s.gate, rows, mixed));
 }
 
 void combine(sycl::queue& q, const float* x, const float* block, const float* inject, int64_t rows, float* x_out) {

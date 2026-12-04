@@ -316,6 +316,7 @@ endif()
 # qwen4.cpp is the host reference (its GGUF set and ggml dequantization); the tests read the real file's tensors through it.
 add_library(eklow_qwen4 STATIC
   src/kernels/hc.cpp
+  src/kernels/hc_gemm.cpp
   src/kernels/ple.cpp
   src/kernels/qsa.cpp
   src/model/ple.cpp
