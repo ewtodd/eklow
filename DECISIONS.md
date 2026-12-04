@@ -5981,3 +5981,18 @@ one and two through the engine's own rope_delta and snapshot: KL 0.048 / 0.040 (
 the snapshot-rewind-regenerate check bit for bit (the numbers moved a little from the pre-merge 0.050 / 0.051 / 0.619 / 0.535 with the V fp16 format); MTP: `check` 69/74
 argmax against the host reference (worst rel 0.15, mean 0.021), `accept` on gsm8k-00..02 and house-01 at k = 1 / 2 / 3: 1.92 / 2.50 / 2.70 tokens a verify
 (gsm8k k=3 2.85 / 2.84 / 2.82 against MTP's own 2.80 / 2.84 / 2.82; house-01 2.42 against 2.45), 36.1 / 37.4 / 34.7 tokens a second.
+
+## 2026-12-04 — Qwen 4 Q4: the functional sign-off through the server (qwen4/q3 with qsa-acc and MTP merged, head 435aafd)
+
+`eklow-server` with production's arguments (two slots, pool 300,000, `profile-real.json`, EmbeddingGemma 2 with its projector and the reranker beside it) plus `--mtp --mtp-k 1` and
+`--mmproj` (images up to 1,024 tokens): 9.12 GiB of weights on the card, 6,937 experts on the CPU. Checks first: `serve_test_qwen4.py` all ok, `mtp_check_qwen4.py lossless`
+(150 requests each, temperature 1) chi-square 6.5 on 5 degrees of freedom, a picture and a second turn about it (1,002 of 1,062 prompt tokens from the slot, speculation in the usage).
+
+**The private sandboxed replay, set 1 x 6 (8 moments, effort high by default, one 45-minute session): 44 of 48 pass, no failed request** (503 requests; none ended by an error
+or a sampling, grammar or draft failure; the first attempt lost its first three episodes to my SSH tunnel, not to the server). Read by hand, the four failures are the model's, of the
+kinds the llama.cpp run showed: a reminder asked for in Eastern time set at the same hour Central (1), a workout logged in a new file of the model's own instead of the shared workout log (2),
+a recommendation edit that put a watched title first (1). Qwen 4 on llama.cpp (4090, no draft) scored 109/126 over all moments (86.5%); set 1 here is 91.7%, a sample of 48.
+Through the server: **93.4% of prompt tokens from the slot or a snapshot** (352 requests logging decode, 2.80M prompt tokens, 2.62M cached); an episode took 8-62 s by moment (median of
+medians ~22 s); **MTP at k=1: 89.3% of drafted tokens accepted = 1.89 tokens a verify** (per-request median 1.96; the engine's loop measured 1.93 on house prompts at greedy, 1.80 at
+temperature 1 on llama.cpp); decode median 27 tok/s over requests that include the tool-call grammar's turns and 10-60-token tool calls (a 500-token reply decoded at 35 tok/s);
+prefill of a cold 10-16k tail 350-380 tok/s. The rest of the replay (all 21 moments x 6, the optimized build) is later.
