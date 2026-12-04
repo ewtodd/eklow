@@ -1004,14 +1004,17 @@ struct AttnX {
           for (int mm = 0; mm < 8; ++mm)
             raw.select<64, 1>(mm * 64) =
                 esimd::block_load<int8_t, 64>(reinterpret_cast<const int8_t*>(kv + int64_t(boff[tl * 8 + mm]) + kvo + cco[tl * 8 + mm] * kDim + g * 64));
+          const simd<sycl::half, 512> rh = simd<sycl::half, 512>(raw);  // the whole group's bytes to fp16 at once (a region of 16 bytes converted a time was slow)
+          simd<sycl::half, 128> B4[4];
+#pragma unroll
+          for (int k4 = 0; k4 < 4; ++k4) B4[k4] = esimd::block_load<sycl::half, 128>(qbp + (g * 4 + k4) * 128);
           simd<float, 64> ag = 0;
 #pragma unroll
           for (int k4 = 0; k4 < 4; ++k4) {
             simd<sycl::half, 128> A;
 #pragma unroll
-            for (int mm = 0; mm < 8; ++mm) A.select<16, 1>(mm * 16) = simd<sycl::half, 16>(raw.select<16, 1>(mm * 64 + k4 * 16));
-            const simd<sycl::half, 128> B = esimd::block_load<sycl::half, 128>(qbp + (g * 4 + k4) * 128);
-            ag = xmxd::dpas<8, 8, float>(ag, B, A);
+            for (int mm = 0; mm < 8; ++mm) A.select<16, 1>(mm * 16) = rh.select<16, 1>(mm * 64 + k4 * 16);
+            ag = xmxd::dpas<8, 8, float>(ag, B4[k4], A);
           }
           simd<sycl::half, 8> sv;
           sv.select<4, 1>(0) = scv.select<4, 4>(g);
