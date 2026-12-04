@@ -587,7 +587,16 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     } else {
       mm(L.qkv, cur_, E, qkv_);
       if (!forced(nm("attn_output", il), o_, T * E)) {
-        extras_->attention(q_, il, rows, cur_, qkv_, att_);
+        // EKLOW_QWEN4_DENSE_ATTN=1 (an ablation for a chunk from position 0 that holds the whole sequence, whose picks are every cell when it has under
+        // 2,048 positions): the attention in fp32 over fp32 K/V by the reference kernel, not QSA's int8 pages
+        static const bool dense = std::getenv("EKLOW_QWEN4_DENSE_ATTN") != nullptr;
+        if (dense && chunks.size() == 1 && chunks[0].start_pos == 0) {
+          qwenk::attn_heads(q_, qkv_, T, H, HK, D, cfg_.n_rot, L.q_norm, L.k_norm, cfg_.eps, pos3_, rope_sections_, inv_freq_, Q_, K_, V_, G_);
+          ref::attention(q_, Q_, K_, V_, T, H, HK, D, 0, 1.0f / std::sqrt(float(D)), att_);
+          ik::gate(q_, att_, G_, HD, T, HD);
+        } else {
+          extras_->attention(q_, il, rows, cur_, qkv_, att_);
+        }
         mm(L.o, att_, HD, o_);
       }
       emit(nm("attn_output", il), o_, {E, T});

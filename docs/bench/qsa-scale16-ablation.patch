@@ -1,0 +1,90 @@
+diff --git a/src/kernels/qsa.cpp b/src/kernels/qsa.cpp
+index a7b46f7..9c672b0 100644
+--- a/src/kernels/qsa.cpp
++++ b/src/kernels/qsa.cpp
+@@ -42,7 +42,7 @@ sycl::event prep_kernel(sycl::queue& q, const Weights& w, float theta_scale, con
+     sycl::local_accessor<float, 1> xs(sycl::range<1>(kWg), h);
+     sycl::local_accessor<float, 1> red(sycl::range<1>(kWg / 16), h);
+     sycl::local_accessor<int8_t, 1> q8(sycl::range<1>(kWg), h);
+-    sycl::local_accessor<float, 1> scl(sycl::range<1>(4), h);
++    sycl::local_accessor<float, 1> scl(sycl::range<1>(kScalesPerRow), h);
+     h.parallel_for(sycl::nd_range<1>(size_t(R) * kKinds * kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+       const auto grp = it.get_group();
+       const auto sg = it.get_sub_group();
+@@ -77,10 +77,8 @@ sycl::event prep_kernel(sycl::queue& q, const Weights& w, float theta_scale, con
+       const int kvh = (kind - kHeads) % kKvHeads;
+       const int isv = kind >= kHeads + kKvHeads ? 1 : 0;
+       float am = sycl::reduce_over_group(sg, sycl::fabs(x), sycl::maximum<float>());
+-      if (sg.get_local_id()[0] == 0) red[i / 16] = am;
+-      sycl::group_barrier(grp);
++      static_assert(kScaleGroup == 16, "prep: a scale a sub-group of 16 lanes");
+       const int gi = i / kScaleGroup;
+-      am = sycl::fmax(sycl::fmax(red[gi * 4], red[gi * 4 + 1]), sycl::fmax(red[gi * 4 + 2], red[gi * 4 + 3]));
+       const sycl::half sh = sycl::half(am / 127.0f);
+       const float sc = float(sh);
+       float qf = sc > 0.0f ? sycl::round(x / sc) : 0.0f;
+@@ -93,9 +91,10 @@ sycl::event prep_kernel(sycl::queue& q, const Weights& w, float theta_scale, con
+       auto store = [&](uint8_t* page) {
+         uint8_t* dst = page + kvh * 2048 + isv * 1024 + cell * 256;
+         if (i < 16) reinterpret_cast<sycl::uint4*>(dst)[i] = reinterpret_cast<const sycl::uint4*>(&q8[0])[i];
+-        if (i == 16) {
+-          sycl::half hv[4] = {sycl::half(scl[0]), sycl::half(scl[1]), sycl::half(scl[2]), sycl::half(scl[3])};
+-          *reinterpret_cast<sycl::uint2*>(page + kScaleOffset + (((kvh * 2 + isv) * kBlock + cell) * 4) * 2) = *reinterpret_cast<sycl::uint2*>(hv);
++        if (i >= 16 && i < 18) {  // the row's 16 scales, 8 halves a lane
++          sycl::half hv[8];
++          for (int j = 0; j < 8; ++j) hv[j] = sycl::half(scl[(i - 16) * 8 + j]);
++          reinterpret_cast<sycl::uint4*>(page + kScaleOffset + (((kvh * 2 + isv) * kBlock + cell) * kScalesPerRow) * 2)[i - 16] = *reinterpret_cast<sycl::uint4*>(hv);
+         }
+       };
+       store(host + int64_t(ptab[blk]) * kPageBytes);
+@@ -441,7 +440,7 @@ sycl::event resolve_kernel(sycl::queue& q, const Cache& c, const int32_t* sel, c
+   });
+ }
+ 
+-constexpr int kCopyLanes = 272;  // 264 uint4 a page, rounded to sub-groups of 16
++constexpr int kCopyLanes = (kPageBytes / 16 + 15) / 16 * 16;  // the uint4 of a page, rounded to sub-groups of 16
+ 
+ sycl::event gather_kernel(sycl::queue& q, const Cache& c, const int32_t* miss, const int32_t* ptab, const uint8_t* host) {
+   uint8_t* cdata = c.data;
+@@ -535,13 +534,13 @@ sycl::event attend_kernel(sycl::queue& q, const uint8_t* kv, const float* qv, co
+         sycl::uint4 w4[4];
+ #pragma unroll
+         for (int u = 0; u < 4; ++u) w4[u] = krow[u];
+-        const float s = float(*reinterpret_cast<const sycl::half*>(page + kScaleOffset + (((kvh * 2) * kBlock + cj) * 4 + gi) * 2));
++        const sycl::half* ksc = reinterpret_cast<const sycl::half*>(page + kScaleOffset + (((kvh * 2) * kBlock + cj) * kScalesPerRow + gi * 4) * 2);
+ #pragma unroll
+         for (int hh = 0; hh < kGroup; ++hh) {
+           float a = 0;
+ #pragma unroll
+-          for (int u = 0; u < 4; ++u) a += dot16(w4[u], &qs[hh * kDim + gi * 64 + u * 16]);
+-          sc[hh] = a * s * 0.0625f;
++          for (int u = 0; u < 4; ++u) a += dot16(w4[u], &qs[hh * kDim + gi * 64 + u * 16]) * float(ksc[u]);
++          sc[hh] = a * 0.0625f;
+         }
+       }
+ #pragma unroll
+@@ -591,7 +590,7 @@ sycl::event attend_kernel(sycl::queue& q, const uint8_t* kv, const float* qv, co
+             const uint8_t* page = kv + int64_t(cslot[cc]) * kPageBytes;
+             const int cjj = is_tail ? cc : cc % kBlock;
+             vv[u] = float(int8_t(page[kvh * 2048 + 1024 + cjj * kDim + d])) *
+-                    float(*reinterpret_cast<const sycl::half*>(page + kScaleOffset + (((kvh * 2 + 1) * kBlock + cjj) * 4 + vg) * 2));
++                    float(*reinterpret_cast<const sycl::half*>(page + kScaleOffset + (((kvh * 2 + 1) * kBlock + cjj) * kScalesPerRow + vg) * 2));
+           }
+         }
+ #pragma unroll
+diff --git a/src/kernels/qsa.hpp b/src/kernels/qsa.hpp
+index 9fa2e93..309f4d7 100644
+--- a/src/kernels/qsa.hpp
++++ b/src/kernels/qsa.hpp
+@@ -34,8 +34,9 @@ constexpr int kHeads = 16, kKvHeads = 2, kGroup = 8, kDim = 256, kRot = 64, kIdx
+ constexpr int kBlock = 4;       // cells a block (a page)
+ constexpr int kTop = 512;       // blocks picked
+ constexpr int kEntries = kTop + 1;  // the picks and the tail block
+-constexpr int kScaleGroup = 64;
+-constexpr int kPageBytes = 4096 + 128;  // [kv head][K | V][cell][256] int8, then fp16 scales [kv head][K | V][cell][4]
++constexpr int kScaleGroup = 16;  // values a scale (64 first; 16 after the accuracy ablation of 2026-12-03: the scale of a 64-group is set by its outliers)
++constexpr int kScalesPerRow = 256 / kScaleGroup;
++constexpr int kPageBytes = 4096 + 2 * 2 * 4 * kScalesPerRow * 2;  // [kv head][K | V][cell][256] int8, then fp16 scales [kv head][K | V][cell][kScalesPerRow]
+ constexpr int kScaleOffset = 4096;
+ constexpr float kEps = 1e-6f;
+ 

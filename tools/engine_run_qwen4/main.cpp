@@ -165,7 +165,7 @@ void compare_logits(const std::vector<float>& ref, const std::vector<float>& got
 
 int main(int argc, char** argv) {
   std::string model_path, q0_dir, profile, out_dir, band_dir, profile_from, profile_out;
-  bool want_picks = false, use_qsa = false, profile_on = false, teacher_on = false, teacher_attn = false, use_extras = false, verbose = false;
+  bool teacher_noattn = false, want_picks = false, use_qsa = false, profile_on = false, teacher_on = false, teacher_attn = false, use_extras = false, verbose = false;
   int64_t gen_steps = 0, kv_pool = 70000, prefill_bench = 0, chunk = 512, decode_bench = 0, logits = 0, epl = -1;
   int cpu_threads = 8;
   std::vector<int64_t> layers;
@@ -175,6 +175,7 @@ int main(int argc, char** argv) {
     if (a == "--model") model_path = next();
     else if (a == "--q0") q0_dir = next();
     else if (a == "--teacher") teacher_on = true;
+    else if (a == "--teacher-noattn") teacher_on = use_extras = use_qsa = true, teacher_noattn = true;
     else if (a == "--teacher-attn") teacher_attn = use_extras = true;
     else if (a == "--extras") use_extras = true;
     else if (a == "--qsa") use_qsa = use_extras = true;
@@ -403,6 +404,8 @@ int main(int argc, char** argv) {
     engine::qwen4::Teacher teacher = [&](const std::string& name, std::vector<float>& out) {
       static const std::set<std::string> kinds_forced = {"hc_mixed", "hc_inject", "hc_combine", "attn_output", "l_last", "hc_mixed#1", "hc_inject#1"};
       if (teacher_attn && kind_of(name) != "attn_output") return false;  // the hybrid: only the attention layers' blocks are llama.cpp's
+      if (teacher_noattn && kind_of(name) == "attn_output") return false;  // the attention (QSA) computes its block from llama.cpp's input
+      if (!bench && cur_start < q0.first_position) return false;  // no dump of those positions
       if (!kinds_forced.count(kind_of(name))) return false;
       if (!q0.has(name)) return false;
       if (kind_of(name) == "attn_output") {
@@ -416,34 +419,39 @@ int main(int argc, char** argv) {
 
     // prefill in chunks
     const auto tp0 = std::chrono::steady_clock::now();
-    const bool free_run = use_qsa && !teacher_on && !teacher_attn;  // the whole prompt runs, the dumps compared where Q0 has them
+    const bool free_run = use_qsa && (!teacher_on || teacher_noattn);  // the whole prompt runs, the dumps compared where Q0 has them
     if (q0.first_position > 0 && !free_run) {
       std::printf("Q0's dumps start at position %lld: the earlier positions are not run (the DeltaNet state of the rest starts from zero, so the DeltaNet layers' numbers below are not meaningful; everything else is per position)\n", (long long)q0.first_position);
       eng.skip(0, q0.first_position);
     }
+    int64_t lg_agree = 0, lg_rows = 0;
+    double lg_kl = 0;
     for (int64_t s = free_run ? 0 : q0.first_position, step_n = 0; s < N; s += step_n) {
       cur_start = s;
       cur_n = std::min<int64_t>(chunk, N - s);
       const bool predump = free_run && s < q0.first_position;
-      if (predump) cur_n = std::min<int64_t>(cur_n, q0.first_position - s);
+      if (predump && !std::getenv("EKLOW_QWEN4_DENSE_ATTN")) cur_n = std::min<int64_t>(cur_n, q0.first_position - s);
       step_n = cur_n;
       engine::qwen4::Chunk c;
       c.slot = 0;
       c.start_pos = s;
       c.tokens.assign(q0.tokens.begin() + s, q0.tokens.begin() + s + cur_n);
-      c.logits_rows = s + cur_n >= N ? std::min<int64_t>(logits, cur_n) : 0;
+      // logits for the rows of this chunk that lie in the last `logits` positions (the chunks may be single tokens)
+      c.logits_rows = std::max<int64_t>(0, std::min<int64_t>(cur_n, s + cur_n - (N - logits)));
+
       const auto ts = std::chrono::steady_clock::now();
       const std::vector<float> lg = eng.step({c}, predump ? nullptr : &sink, teacher_on || teacher_attn ? &teacher : nullptr);
       if (!lg.empty() && q0.has("result_output")) {
         const int64_t V = mc.n_vocab, R = c.logits_rows;
-        const std::vector<float> ref = q0.rows("result_output", N - R, R);
+        const std::vector<float> ref = q0.rows("result_output", s + cur_n - R, R);
         int64_t agree = 0;
         double kl = 0;
         compare_logits(ref, lg, R, V, agree, kl);
-        std::printf("logits of the last %lld positions: top-1 agrees at %lld, mean KL(llama.cpp || eklow) %.3e\n", (long long)R, (long long)agree, kl);
+        lg_agree += agree, lg_rows += R, lg_kl += kl * double(R);
       }
       if (verbose) std::printf("chunk %lld..%lld: %.2f s\n", (long long)s, (long long)(s + cur_n), std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count());
     }
+    if (lg_rows > 0) std::printf("logits of the last %lld positions: top-1 agrees at %lld, mean KL(llama.cpp || eklow) %.3e\n", (long long)lg_rows, (long long)lg_agree, lg_kl / double(lg_rows));
     const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
     std::printf("prefill of %lld tokens with dumps: %.2f s\n", (long long)N, pf);
 

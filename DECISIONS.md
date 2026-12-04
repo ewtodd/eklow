@@ -5492,3 +5492,26 @@ tokens, missed 10.5 a (layer, step) at 1.6k depth.
 **Open.** Two slots and the shared pool at 300k are built but only slot 0 was run; snapshots/rewind of the QSA state (the pages are a sequence's, the pooled keys and
 ring follow them); the cold-expert copy for prefill (this prefill is CPU-bound: 329 of 642 ms a 512 chunk); K/V in fp16 to separate the int8's share of the KL; the
 indexer in fp32 to see whether any pick flips (the overlap says it is small). The MTP layer, vision, the server.
+
+## 2026-12-04 — Qwen 4 Q2: where tools' free-running KL comes from (ablations)
+
+tools (1,644 tokens, every block picked), last 64 positions, free-running, same placement, against llama.cpp 59b71652 (CPU against CUDA: top-1 55 of 64,
+KL 0.100). One thing at a time (`eklow-engine-run-qwen4`, logits for every chunk's rows inside the last 64):
+
+| run | top-1 | mean KL | l_last median / worst over layers | router top-8 sets |
+|---|---|---|---|---|
+| as it was: QSA, int8 K/V scale per 64, 512-token chunks | 52 | 0.335 | 0.144 / 0.321 | 49.7% |
+| single-token steps (decode paths of hyper-connections, DeltaNet, matmuls: fp32, int8 activations; 280 s) | 56 | 0.276 | 0.151 / 0.323 | 48.7% |
+| 32-token chunks (int8 activations) | 55 | 0.292 | 0.150 / 0.325 | 49.0% |
+| llama.cpp's own attention blocks for the last 512 positions (`--teacher-attn`, QSA elsewhere) | 58 | 0.047 | 0.102 / 0.206 | 54.0% |
+| **fp32 dense causal attention over fp32 K/V** (`EKLOW_QWEN4_DENSE_ATTN=1`, `ref::attention` over `attn_heads`' Q/K/V; the same set of cells as QSA here) | 56 | 0.142 | - | - |
+| QSA with the K/V scale per 16 (page 4,608 B; patch in `docs/bench/qsa-scale16-ablation.patch`, not the default) | 53 | 0.302 | 0.147 / 0.320 | 49.5% |
+
+So the prefill paths (fp16 against fp32, int8 or fp16 activations) and the chunk size cost little (0.28-0.34); the attention block is where the KL is: the same prompt with
+fp32 attention is 0.142 (llama.cpp's band 0.100), with QSA 0.335, with QSA's scale per 16 0.302. The int8 K/V's scale granularity is a small part of it, not the cause.
+Teacher-forced attention blocks (llama.cpp's hc_mixed in, `--teacher-noattn`, `short`, every position): attn_output against Q0 is 1.0e-2 (layer 3), 1.3e-2 (7), 1.7e-2 (11),
+2.0e-2 (23), 1.7e-2 (39) with the fp32 dense attention and 1.2e-2, 1.7e-2, 3.1e-2, 2.7e-2, 1.8e-2 with QSA: fp32 attention itself is ~1-2e-2 off llama.cpp's (its f16 K/V, its
+int8 matmuls), QSA adds up to ~2.5e-2 in quadrature at layer 11 on this 75-token prompt where picks are trivial. Not found: which stage of QSA's path (prep's rope by the
+float recurrence against powf, the q/k norm, the quantization, attend, the gate) holds the rest; the kernels' own test (2e-7 against double over the same dequantized
+pages) says attend is right, so the suspects are prep's rope/norm and the quantization; they need a per-stage dump (Qcur/Kcur_normed against Q0, which `prep` does not expose).
+Found and fixed on the way: stage/gather copy lanes were a constant 272 (264 uint4 a page); they now follow kPageBytes.
