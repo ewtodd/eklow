@@ -5929,5 +5929,13 @@ verify. A failed draft call turns drafts off for the step, not the requests.
 two at once, cancel) all ok. Lossless (`mtp_check_qwen4.py lossless`, 300 requests each with and without, temperature 1, the first five tokens of "a random two-digit number and a color"):
 21 distinct strings, the same top four with 104/58/35/24 against 112/53/31/22, chi-square 11.2 on 10 degrees of freedom (5% critical ~17). Speed (`speed`: an 8.7k-token prompt,
 500 tokens of JSON out, temperature 1, cached prompt): plain decode 23.1-23.2 tok/s, MTP k=1 35.0 tok/s (1.5x; the output was fully predictable: 2.00 tokens a verify, 250 of 250
-accepted, which a house reply is not: the engine's loop measured 1.93 tokens a verify on house prompts); the server's per-step engine time with two requests decoding at once was 159.5 ms
-(a verify of 2 rows for each of two slots) with the draft 5.3 ms. The replay with MTP on has not been run (card sessions of at most 10 minutes until qwen4/qsa-acc lands).
+accepted, which a house reply is not: the engine's loop measured 1.93 tokens a verify on house prompts); the "159.5 ms a step with two requests decoding" first reported here is NOT a decode cost (see the correction below). The replay with MTP on has not been run (card sessions of at most 10 minutes until qwen4/qsa-acc lands).
+
+**Correction: the 159.5 ms a step with two slots.** It came from the log's per-step line during the lossless check, where two clients sent 45-token prompts with 5-token
+answers: every request is one prefill step (the log's own prefill rate there is 135-190 tok/s, ttft 0.27-0.28 s for 45 tokens: the engine's fixed cost of a small step, the
+cold experts' CPU pass and the 40 layers' launches, not the prompt) and two verify steps, and the line averages engine time over all the steps of the interval, prefill steps
+included (~270-330 ms against ~60-80 ms). The scheduler side holds up: both slots' verify rounds are chunks of the same `Engine::step` (one call, `eng_.step(chunks)`) and the
+feeds of both slots one `mtp_draft` call; the only per-slot serial work on the engine thread is the sampler/verify (0.6-0.8 ms a step) and the grammar. Nothing in the server
+serializes the two slots. The measured pure decode steps: one slot 43-55 ms at k=1 (verify of 2 rows plus the draft 2.6-4.5 ms); two slots in a step with no prefill in it were not measured
+(the one `running 2` interval without short requests, 04:03:05, is the two-at-once test with mixed phases: 57.3 ms). To measure it, send two long cached requests together and read the
+per-step line (engine step of 4 rows in two chunks; the expected cost is the engine's rows curve, 55.5 ms for 2 rows, 69.1 ms for 4).
