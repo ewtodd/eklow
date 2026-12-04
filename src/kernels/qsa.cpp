@@ -938,13 +938,14 @@ struct AttnX {
   int64_t stride;
   float *pm, *pl, *po, *att;
   int32_t S, cpt;
+  int32_t w0, wn, flags;  // a window of the stage: blocks w0 .. w0 + wn - 1 (an entry outside it is not there); flags 1 windowed, 2 carry in (S == 1: m, l from pm, pl, O from att), 4 carry out instead of the finish
 
   void operator()(sycl::id<1> id) const SYCL_ESIMD_KERNEL {
     using esimd::simd;
     const int t = int(id[0]);
     const int q4 = t & 3, kvh = (t >> 2) & 1, u = t >> 3, s = u % S, r = u / S;
     const int nf = n_full[r], tc = tail_cells[r], ts = tail_slot[r];
-    const int fb = nf > 0 ? slots[int64_t(r) * stride] : ts;
+    const int fb = (flags & 1) ? 0 : (nf > 0 ? slots[int64_t(r) * stride] : ts);
     const sycl::half* qbp = qb + int64_t(r * kKvHeads + kvh) * 16 * 128;
     const int64_t kvo = kvh * (kKb + kVb);
 
@@ -955,6 +956,15 @@ struct AttnX {
 #pragma unroll
     for (int d = 0; d < 8; ++d) O[d] = 0;
     simd<float, 8> m = -1e30f, l = 0;
+    if (flags & 2) {  // the windows before this one's partial results (S == 1: [row][head], the output rows hold the unnormalized O)
+      m = esimd::block_load<float, 8>(pm + int64_t(r) * kHeads + kvh * kGroup);
+      l = esimd::block_load<float, 8>(pl + int64_t(r) * kHeads + kvh * kGroup);
+#pragma unroll
+      for (int d = 0; d < 8; ++d)
+#pragma unroll
+        for (int h = 0; h < 8; ++h)
+          O[d].select<8, 1>(h * 8) = esimd::block_load<float, 8>(att + (int64_t(r) * kHeads + kvh * kGroup + h) * kDim + q4 * 64 + d * 8);
+    }
 
     for (int ci = 0; ci < cpt; ++ci) {
       const int c = s + ci * S;
@@ -964,9 +974,10 @@ struct AttnX {
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int e = 4 * c + j;
-        const int nv = e < nf ? 4 : (e == nf ? tc : 0);
-        const int sl = e < nf ? slots[int64_t(r) * stride + e] : ts;
-        const int pg = nv > 0 ? sl : fb;
+        const int nv0 = e < nf ? 4 : (e == nf ? tc : 0);
+        const int rel = (e < nf ? slots[int64_t(r) * stride + e] : ts) - w0;
+        const int nv = unsigned(rel) < unsigned(wn) ? nv0 : 0;
+        const int pg = nv > 0 ? rel : fb;
         nvv[j] = nv;
         pgv[j] = pg;
 #pragma unroll
@@ -1072,6 +1083,16 @@ struct AttnX {
       }
     }
     // the head's rows: O [head][dim]
+    if (S == 1 && (flags & 4)) {  // a window that is not the last: m, l and the unnormalized O stay for the next one
+      esimd::block_store<float, 8>(pm + int64_t(r) * kHeads + kvh * kGroup, m);
+      esimd::block_store<float, 8>(pl + int64_t(r) * kHeads + kvh * kGroup, l);
+#pragma unroll
+      for (int d = 0; d < 8; ++d)
+#pragma unroll
+        for (int h = 0; h < 8; ++h)
+          esimd::block_store<float, 8>(att + (int64_t(r) * kHeads + kvh * kGroup + h) * kDim + q4 * 64 + d * 8, O[d].select<8, 1>(h * 8));
+      return;
+    }
     if (S == 1) {
       const simd<float, 8> inv = simd<float, 8>(1.0f) / l;
       const simd<float, 64> invp = inv.replicate_vs_w_hs<8, 1, 8, 0>(0);
@@ -1132,18 +1153,20 @@ void free_attn_scratch(sycl::queue& q, AttnScratch& s) {
 }
 
 void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gate, const Picks& p, int R, AttnScratch& s, float* att, const sycl::half* qb,
-            int max_full, int64_t gate_rs, int64_t gate_hs) {
+            int max_full, int64_t gate_rs, int64_t gate_hs, const AttnWindow* win) {
   for (int r0 = 0; r0 < R; r0 += kAttnBatch) {
     const int rb = std::min(kAttnBatch, R - r0);
     Picks pb{p.slots + int64_t(r0) * p.stride, p.stride, p.n_full + r0, p.tail_slot + r0, p.tail_cells + r0};
     if constexpr (kKvMode == 4) {
       if (!qb) throw std::runtime_error("qsa: attend needs prep's qb tiles");
       const int chunks = (std::min(max_full, kTop) + 1 + 3) / 4;  // the picks and the tail, four entries a chunk
-      const int S = std::max(1, std::min({kMaxSplitRows / rb, kMaxSplits, chunks}));
+      const int S = win ? 1 : std::max(1, std::min({kMaxSplitRows / rb, kMaxSplits, chunks}));
       const int cpt = (chunks + S - 1) / S;
+      const int32_t flags = win ? 1 | (win->carry_in ? 2 : 0) | (win->carry_out ? 4 : 0) : 0;
+      float *pm = win ? win->cm + int64_t(r0) * kHeads : s.m, *pl = win ? win->cl + int64_t(r0) * kHeads : s.l;
       note(q.parallel_for(sycl::range<1>(size_t(rb) * 8 * S),
                           AttnX{kv, qb + int64_t(r0) * kKvHeads * 16 * 128, gate + int64_t(r0) * gate_rs, gate_rs, gate_hs, pb.slots, pb.n_full, pb.tail_slot, pb.tail_cells, pb.stride,
-                                s.m, s.l, s.o, att + int64_t(r0) * kHeads * kDim, S, cpt}));
+                                pm, pl, s.o, att + int64_t(r0) * kHeads * kDim, S, cpt, win ? win->w0 : 0, win ? win->wn : INT32_MAX, flags}));
       if (S > 1) note(merge_x(q, gate + int64_t(r0) * gate_rs, gate_rs, gate_hs, s.m, s.l, s.o, rb, S, att + int64_t(r0) * kHeads * kDim));
     } else {
       note(attend_kernel(q, kv, qv + int64_t(r0) * kHeads * kDim, pb, rb, s.m, s.l, s.o));

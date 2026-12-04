@@ -170,11 +170,20 @@ constexpr int kMaxSplitRows = 512, kMaxSplits = 64;
 AttnScratch alloc_attn_scratch(sycl::queue& q, int R);
 void free_attn_scratch(sycl::queue& q, AttnScratch& s);
 
+// A prefill chunk whose layer's K/V do not all fit the stage goes through it a window of blocks at a time (the stage holds blocks w0 ..
+// w0 + wn - 1 as slots 0 ..; entries of Picks are block ids, those outside the window are skipped). Windows run in order over the same rows, one
+// thread a (row, KV head, quarter) with no splits: the first has carry_in false, all but the last carry_out (the output rows hold the unnormalized
+// O, cm / cl [R][16] the running maximum and sum), the last finishes the heads.
+struct AttnWindow {
+  int32_t w0 = 0, wn = INT32_MAX;
+  bool carry_in = false, carry_out = false;
+  float *cm = nullptr, *cl = nullptr;
+};
 // att [R][16][256] = softmax(q . K / 16) V over each query's cells (picks, then the tail's valid cells), times sigmoid(gate).
 // With the K int8 / V fp16 format (kKvMode 4) this is the matrix-unit kernel: it reads `qb`, prep's qb_out (q / 16 as fp16 B tiles of the
 // scores' dpas), and `qv` is not read; `max_full` bounds the picks' count of every row (the kernel's loop length). Other formats: the scalar kernel.
 void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gate, const Picks& p, int R, AttnScratch& s, float* att,
-            const sycl::half* qb = nullptr, int max_full = kTop, int64_t gate_rs = kHeads * kDim, int64_t gate_hs = kDim);
+            const sycl::half* qb = nullptr, int max_full = kTop, int64_t gate_rs = kHeads * kDim, int64_t gate_hs = kDim, const AttnWindow* win = nullptr);
 
 // A measuring hook as hc's.
 extern std::vector<sycl::event>* g_event_log;
