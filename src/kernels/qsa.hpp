@@ -35,8 +35,20 @@ constexpr int kBlock = 4;       // cells a block (a page)
 constexpr int kTop = 512;       // blocks picked
 constexpr int kEntries = kTop + 1;  // the picks and the tail block
 constexpr int kScaleGroup = 64;
-constexpr int kPageBytes = 4096 + 128;  // [kv head][K | V][cell][256] int8, then fp16 scales [kv head][K | V][cell][4]
-constexpr int kScaleOffset = 4096;
+// The K/V format of the pages (a build choice while it is being measured; DECISIONS 2026-12-04):
+//   0  int8, an fp16 scale per 64 values: [kv head][K | V][cell][256] int8, then fp16 scales [kv head][K | V][cell][4] (4,224 B)
+//   1  as 0, with llama.cpp's Hadamard rotation before the int8: q and k by a 256-point one, v by 64-point blocks (undone on the output)
+//   2  fp16: [kv head][K | V][cell][256] half (8,192 B), no scales
+//   3  K fp16, V int8 (6,272 B);  4  K int8, V fp16 (6,272 B). A page is [kv head][K | V] regions of kKb / kVb bytes, then the scales.
+#ifndef EKLOW_QSA_KV
+#define EKLOW_QSA_KV 0
+#endif
+constexpr int kKvMode = EKLOW_QSA_KV;
+constexpr bool kHadamard = kKvMode == 1, kKf16 = kKvMode == 2 || kKvMode == 3, kVf16 = kKvMode == 2 || kKvMode == 4;
+constexpr int kKb = kKf16 ? 2048 : 1024, kVb = kVf16 ? 2048 : 1024;  // bytes of a K or V region (4 cells x 256) of one kv head
+constexpr int kScaleOffset = 2 * (kKb + kVb);
+constexpr int kPageBytes = kScaleOffset + (kKf16 && kVf16 ? 0 : 128);
+constexpr bool isv_f16(bool v) { return v ? kVf16 : kKf16; }
 constexpr float kEps = 1e-6f;
 
 // IMRoPE for text (all of t, h, w the position): pair i of the first kRot dims turns by pos * theta_scale^i, the angle formed by

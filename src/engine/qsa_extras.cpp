@@ -183,6 +183,7 @@ class Qsa final : public Extras {
         gather(q, cache, miss_, ptab, L.host);
         Picks pk{slots_, kEntries, nsel_, slots_ + kTop, tc_};
         attend(q, cache.data, qo, go, pk, 1, asx_, out);
+        stage_hook(q, layer, ch.slot, pos, 1, qo, out);
         if (c_.on_picks || c_.on_misses) {
           int32_t n = 0, m = 0;
           std::vector<int32_t> sel(kTop);
@@ -214,9 +215,19 @@ class Qsa final : public Extras {
             q.memcpy(ns.data(), nsel_, ns.size() * 4).wait();
             for (int i = 0; i < nb; ++i) c_.on_picks(layer, ch.slot, pos0 + b0 + i, &sel[size_t(i) * kTop], ns[size_t(i)]);
           }
+          stage_hook(q, layer, ch.slot, pos0 + b0, nb, qo + b0 * 4096, out + b0 * 4096);
         }
       }
     }
+  }
+
+  void stage_hook(sycl::queue& q, int layer, int slot, int64_t pos0, int n, const float* qo, const float* att) {
+    if (!c_.on_stage) return;
+    std::vector<float> v(size_t(n) * 4096);
+    q.memcpy(v.data(), qo, v.size() * 4).wait();
+    c_.on_stage("Qcur", layer, slot, pos0, n, v);
+    q.memcpy(v.data(), att, v.size() * 4).wait();
+    c_.on_stage("attn_gated", layer, slot, pos0, n, v);
   }
 
  private:

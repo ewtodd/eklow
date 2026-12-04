@@ -12,6 +12,7 @@
 // The report: per tensor kind, the relative L2 error against Q0 over all positions (the worst layer and the median layer), and the
 // router's top-8 agreement per layer. --decode-bench N then steps N single decode tokens on the teacher's rows (positions continue
 // past the prompt, the teacher's rows repeat) and reports the time a token takes, with the placement used.
+#include <functional>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -258,6 +259,7 @@ int main(int argc, char** argv) {
     std::map<int, PickStat> picks;
     std::map<int, std::vector<int32_t>> topk_cache;
     int64_t miss_total = 0, miss_steps = 0;
+    std::function<void(const std::string&, int, int64_t, int, const std::vector<float>&)> stage_cb;  // QSA's stage outputs against Q0 (set below)
     if (use_extras) {
       std::unique_ptr<engine::qwen4::Extras> qsa;
       if (use_qsa) {
@@ -283,6 +285,9 @@ int main(int argc, char** argv) {
           st.overlap += ref.empty() ? 1.0 : double(both) / double(ref.size());
           st.exact += mine == ref;
           st.n += 1;
+        };
+        qc.on_stage = [&](const std::string& nm, int layer, int, int64_t pos0, int n, const std::vector<float>& d) {
+          if (stage_cb) stage_cb(nm, layer, pos0, n, d);
         };
         if (want_picks) qc.on_misses = [&](int, int, int64_t, int m) { miss_total += m; ++miss_steps; };
         qsa = engine::qwen4::make_qsa(q, model, qc);
@@ -396,6 +401,31 @@ int main(int argc, char** argv) {
         s.den += double(ref[i]) * double(ref[i]);
         s.maxabs = std::max(s.maxabs, std::fabs(d));
         s.refmax = std::max(s.refmax, double(std::fabs(ref[i])));
+      }
+    };
+    stage_cb = [&](const std::string& nm, int layer, int64_t pos0, int n, const std::vector<float>& d) {
+      const int64_t lo = std::max<int64_t>(pos0, q0.first_position);
+      if (lo >= pos0 + n) return;
+      const std::string full = nm + "-" + std::to_string(layer);
+      std::vector<float> ref;
+      try {
+        if (nm == "attn_gated") {
+          ref = q0.rows("attn_pregate-" + std::to_string(layer), lo, pos0 + n - lo);
+          const auto g = q0.rows("gate_sigmoid-" + std::to_string(layer), lo, pos0 + n - lo);
+          for (size_t i = 0; i < ref.size(); ++i) ref[i] *= g[i];
+        } else {
+          ref = q0.rows(full, lo, pos0 + n - lo);
+        }
+      } catch (const std::exception&) {
+        return;
+      }
+      const size_t off = size_t(lo - pos0) * 4096;
+      if (ref.size() + off != d.size()) return;
+      Stat& s = stats[full];
+      for (size_t i = 0; i < ref.size(); ++i) {
+        const double e = double(d[off + i]) - double(ref[i]);
+        s.num += e * e, s.den += double(ref[i]) * double(ref[i]);
+        s.maxabs = std::max(s.maxabs, std::fabs(e)), s.refmax = std::max(s.refmax, double(std::fabs(ref[i])));
       }
     };
     // llama.cpp's tensors as the stages' replacements (for the chunk being run); in the decode bench the rows repeat past the prompt
