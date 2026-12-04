@@ -5,6 +5,7 @@
 # q8_threads route_pack up4): that one on alone, the rest off.
 set -e
 out=${1:?}; shift; mkdir -p "$out"
+export PROFILE THREADS
 flock "$HOME/eklow-perf/gpu.lock" timeout 900 nix develop path:. -c bash -c '
   out='$out'; shift_args="$@"
   M=$HOME/qwen4/gguf/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
@@ -18,7 +19,7 @@ flock "$HOME/eklow-perf/gpu.lock" timeout 900 nix develop path:. -c bash -c '
       *) env=$OFF,+$cfg ;;
     esac
     for c in 128 256 512; do
-      EKLOW_Q4_OPT=$env $bin --model $M --q0 $HOME/qwen4/q0/tools --logits 64 --experts $HOME/qwen4/profile-real.json --cpu-threads 8 --qsa --chunk $c --gen 40 > $out/$cfg-$c.txt 2>&1
+      EKLOW_Q4_OPT=$env $bin --model $M --q0 $HOME/qwen4/q0/tools --logits 64 --experts ${PROFILE:-$HOME/qwen4/profile-real.json} --cpu-threads ${THREADS:-8} --qsa --chunk $c --gen 40 > $out/$cfg-$c.txt 2>&1
     done
   done
 ' || true
