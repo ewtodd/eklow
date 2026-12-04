@@ -6173,3 +6173,57 @@ per (state, first code point) so a free-text state costs a fraction of a pass, o
 
 **Left.** QSA's stage on verify rows (16 ms) and per-layer host stalls (opt-qsa); the CPU path of the cold experts (150 us a layer, DRAM-bound) and its sync
 (4.5 ms of card idle); placement margin and workspace (1.8 ms a GiB); a fused shared expert (2 kernels in place of 7) would not show while the CPU path leads.
+
+## 2026-12-04 — Inkling 2 Mini leaves eklow (branch rm-inkling)
+
+The owner moved fiona to Qwen 4 35B-A3B ("get this inkling shit out of here"). 75b697e is the last commit with Inkling (and what
+/etc/nixos still pins, so that a rollback stays possible); this branch is main's tree without it: 56 files deleted, ~16,000 lines out.
+
+**What went.** The model (`src/model/inkling2.*`, `vision_inkling2v.*`), the engine (`engine_inkling.*`), the text layer
+(`tokenizer_inkling`, `chat_inkling`, `output_parser_inkling`, `inkling_mode.hpp`, `unicode_case_tables.hpp` with its generator), the server
+path (`openai_inkling`, `scheduler_inkling`, `tool_grammar_inkling`, the `inkling2_loop` branch of `tools/server/main.cpp` with
+`--step-tokens`, `--loopcd`, `--checkpoints`, `--cpu-max-tokens`, and the v2 adapter switch), the vision preparation (`image/inkling_image.*`), the
+kernels only it used (`kernels/inkling_fast.*`: depth mix, short convolutions, heads, control, route; `kernels/ref_inkling.*`;
+`xmx_fused.hpp`/`xmx_fused_q8.cpp`, whose `xmx::matmul_fused` only Inkling's engine called; the attention's Bias overload with the sink and
+the head-128 segment kernels, `bias_table*`, the scratch's lent memory, and the group-3 head-128 case of `attend`), the tools
+(`eklow-engine-run-inkling`, `-chat-inkling`, `-parse-inkling`, `-grammar-test-inkling`, `-inkling-fast-test`, `-inkling-vision-test`, the
+`--inkling` cases of `eklow-attn-test` and `eklow-qfmt-test`, Inkling's half of `eklow-ref-run` and `eklow-tok`), `tools/ref/inkling/`,
+`nix/oracle-inkling.nix`, the Nix packages `inkling-2-mini`, `-mmproj` and `-dflash2`, the module's examples and descriptions,
+`data/inkling-2-mini-experts.json` and `docs/bench/inkling-readme-2026-11-26`.
+
+**What stayed, because Qwen 4 or Bolt runs it.** Moved out of Inkling's files: the four small kernels Qwen 4's engine and MTP head called
+(`gate`, `matmul_f32`, `gather_rows`, `pack_host`) are `kernels/step_ops.*` (namespace `eklow::step`; `engine_qwen4.cpp` and `mtp_qwen4.cpp`
+change one `#include` and the `namespace ik = ...` line each, nothing else), and llama.cpp's JSON reader and `jinja_tojson`, which Qwen 4's
+template and server use, are `text/llama_json.*` (out of `chat_inkling`). Kept as they are: `kcopy`, `moe.*`, `src/cpu/*`, the DFlash infrastructure,
+the Qwen3-VL tower, `xmx_fmt`, and the attention kernels Bolt, EmbeddingGemma 2, the reranker and the DFlash drafts run (the check below).
+
+**Gates that used Inkling's file.**
+- `eklow-moe-test` (Inkling's experts against `ref::inkling` ops, its router): dropped; `eklow-moe-qwen4-test --gguf Qwen4...-00001-of-00002.gguf` is the
+  MoE gate on Qwen 4's file (the card's formats, and with `--hot` the CPU's int8 path and their sum). `moe::rebase` has no test of its own any more.
+- `eklow-cpu-expert-test` (one Inkling expert on the CPU against fp32, NVFP4/Q5_K/Q8_0, layers 0-23): dropped; `eklow-moe-qwen4-test --hot 0,...` runs the
+  CPU path on Qwen 4's real layers (Q4_K, IQ4_XS, Q5_K, Q6_K). The NVFP4 GEMV (`src/cpu/nvfp4.*`) now has no test.
+- `eklow-attn-test --inkling` and `eklow-inkling-fast-test`: dropped with the kernels they tested.
+- `eklow-qfmt-test --inkling` (Inkling's shapes, the fused quantize + GEMV): dropped; its `--check`, `--bench` and `--gemm` on Bolt's shapes stay.
+- `eklow-dflash-test`: untouched (it takes the draft and target the caller names; it never read Inkling's file).
+
+**Left in files three branches edit** (qwen4/opt-prefill, opt-qsa, opt-decode: `moe.*`, `src/cpu/*`, `dflash2*`), to go once they merge: NVFP4 (the card's
+GEMM/GEMV format and `cpu/nvfp4.*`, `QType::NVFP4`), SITU (`situ_beta > 0`) and `moe::rebase` in `kernels/moe.*` / `cpu/expert.*`, and the non-plain DFlash 2
+draft's Inkling forms (`tok_norm`, `softcap_post`, `target_ids`) in `model/dflash2*`. Comments that name Inkling as history stay.
+
+**Docs.** README.md, STATUS.md and DESIGN.md now say what eklow serves (Qwen 4 35B-A3B, Bolt's path, the side models); the numbers in the README are the
+sign-off's of 2026-12-04, before the optimization branches.
+
+**Checks** (fiona, the tree built there with a fresh build dir, every target; card jobs one at a time under `gpu.lock`, each at most 9 minutes):
+- `nix build path:.#default` builds (the package installs no Inkling binary and only `qwen4-35b-a3b-experts.json` under `share/eklow`), and a NixOS evaluation of
+  an instance with `qwen4-35b-a3b` (first shard, mmproj, profile, `kvPool = 300000`, `mtp = 1`) beside a Bolt instance gives the expected `eklow-server` command lines (Qwen 4: `--mtp --mtp-k 1 --mmproj ... --kv-pool 300000 --expert-profile ...`).
+- Kernels on the card: `eklow-moe-qwen4-test` on Qwen 4's file (layers 0 and 20 at 1-512 tokens, and layer 3 with `--hot 100,0` and CPU alone) all ok, CPU rel L2
+  median 1.1-1.2e-2 as before; `eklow-qsa-test` (random, and with the real file) and `eklow-qsa-mrope-test` all within tolerance; `eklow-hc-test`, `eklow-ple-test` within
+  tolerance; `eklow-qfmt-test --check` no failure. `eklow-attn-test` after dropping Bias, the sink and the head-128 segments: the Qwen 3.x / 26B kinds (sliding, global, int8,
+  with images) rel L2 1e-4 to 9e-3 as before, and Bolt's kinds with `--heads 8` (bolt-sliding, bolt-global, bolt-global8) pass; the default run ends with "no kernel for head_dim 256,
+  group 8" at its first Bolt kind, which needs `--heads 8` and did so before this change (the attn-test comment says it).
+- Host: `eklow-spec-test`, `eklow-keepalive-test`, `eklow-prefix-store-test`, `eklow-qwen4-image-pos-test` pass.
+- Servers from the build: `tools/server/serve_test_qwen4.py` against `eklow-server` on Qwen 4 (two slots, pool 300,000, `profile-real.json`, `--mtp --mtp-k 1`, port 18091): all ok
+  (including the efforts, tool calls, stop strings, two at once, cancel, prefill-only, end of turn under the grammar x8; speculation in the usage 71 of 95 drafts accepted). Bolt
+  with its DFlash draft: a whole chat plain and with the draft answers the same text, and a streamed tool-using request streams reasoning.
+- Not run: the Q0 dumps through `eklow-engine-run-qwen4` and the DFlash gates (neither's code changed beyond two `#include`/namespace lines and the 
+  attention's removed path), the replay, and the packaged server on the card.

@@ -21,7 +21,7 @@
 #include "core/json.hpp"
 #include "core/json_value.hpp"
 #include "model/gguf.hpp"
-#include "text/chat_inkling.hpp"  // parse_llama_json
+#include "text/llama_json.hpp"  // parse_llama_json
 #include "text/chat_qwen4.hpp"
 #include "text/tokenizer_qwen.hpp"
 

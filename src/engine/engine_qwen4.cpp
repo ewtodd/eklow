@@ -16,7 +16,7 @@
 #include "core/json_value.hpp"
 #include "kernels/dflash.hpp"
 #include "kernels/fast.hpp"
-#include "kernels/inkling_fast.hpp"
+#include "kernels/step_ops.hpp"
 #include "kernels/kcopy.hpp"
 #include "kernels/qwen4_fast.hpp"
 #include "kernels/qwen_fast.hpp"
@@ -25,7 +25,7 @@
 
 namespace eklow::engine::qwen4 {
 
-namespace ik = eklow::inkling;
+namespace ik = eklow::step;
 
 namespace {
 

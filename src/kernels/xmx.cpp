@@ -8,6 +8,8 @@
 
 namespace eklow::xmx {
 
+std::vector<sycl::event>* g_event_log = nullptr;
+
 namespace esimd = sycl::ext::intel::esimd;
 namespace xmxd = sycl::ext::intel::esimd::xmx;
 using xmxd::dpas_argument_type;

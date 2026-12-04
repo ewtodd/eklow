@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Check, code point by code point, that eklow's pre-tokenizer for Qwen 4 (the Qwen3.6 regex over classes from Python's
-unicodedata, tools/gen/gen_unicode_tables.py and gen_unicode_case.py) splits as Hugging Face's does, whose regex engine
+unicodedata, tools/gen/gen_unicode_tables.py) splits as Hugging Face's does, whose regex engine
 (Oniguruma) carries its own Unicode version.
 
   classes_check.py EKLOW_TOK GGUF TOKENIZER_JSON
