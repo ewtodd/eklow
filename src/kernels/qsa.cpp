@@ -42,7 +42,7 @@ inline void cos_sin(float pos, float theta_scale, int ic, float& c, float& s) {
 // A work-group (256 lanes, a lane a dim) a (token, head): 16 q heads, 2 K heads, 2 V heads.
 sycl::event prep_kernel(sycl::queue& q, const Weights& w, float theta_scale, const float* qfull, const float* k, const float* v, int64_t pos0,
                         int R, const int32_t* ptab, uint8_t* host, uint8_t* mdata, const int32_t* mmap, bool midentity, float* q_out,
-                        float* gate_out, const int32_t* rp, int64_t rs, sycl::half* qb_out) {
+                        float* gate_out, const int32_t* rp, int64_t rs, sycl::half* qb_out, int64_t qs, int64_t kvs) {
   constexpr int kWg = 256, kKinds = kHeads + 2 * kKvHeads;
   const float *qn = w.q_norm, *kn = w.k_norm;
   return q.submit([&](sycl::handler& h) {
@@ -57,12 +57,12 @@ sycl::event prep_kernel(sycl::queue& q, const Weights& w, float theta_scale, con
       const int64_t pos = pos0 + r;
       float x;
       if (kind < kHeads) {
-        x = qfull[(int64_t(r) * kHeads + kind) * 512 + i];
-        gate_out[(int64_t(r) * kHeads + kind) * kDim + i] = qfull[(int64_t(r) * kHeads + kind) * 512 + kDim + i];
+        x = qfull[int64_t(r) * qs + kind * 512 + i];
+        if (gate_out) gate_out[(int64_t(r) * kHeads + kind) * kDim + i] = qfull[int64_t(r) * qs + kind * 512 + kDim + i];
       } else if (kind < kHeads + kKvHeads) {
-        x = k[(int64_t(r) * kKvHeads + (kind - kHeads)) * kDim + i];
+        x = k[int64_t(r) * kvs + (kind - kHeads) * kDim + i];
       } else {
-        x = v[(int64_t(r) * kKvHeads + (kind - kHeads - kKvHeads)) * kDim + i];
+        x = v[int64_t(r) * kvs + (kind - kHeads - kKvHeads) * kDim + i];
       }
       if (kind < kHeads + kKvHeads) {
         const float ss = sycl::reduce_over_group(grp, x * x, sycl::plus<float>());
@@ -826,9 +826,9 @@ void free_indexer(sycl::queue& q, Indexer& i) {
 }
 
 void prep(sycl::queue& q, const Weights& w, const Rope& rope, const float* qfull, const float* k, const float* v, int64_t pos0, int R,
-          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out, RPos rpos, sycl::half* qb_out) {
+          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out, RPos rpos, sycl::half* qb_out, int64_t q_stride, int64_t kv_stride) {
   note(prep_kernel(q, w, rope.theta_scale, qfull, k, v, pos0, R, ptab, host.data, mirror.data, mirror.map, mirror.map == nullptr, q_out, gate_out,
-                   rpos.p, rpos.stride, qb_out));
+                   rpos.p, rpos.stride, qb_out, q_stride, kv_stride));
 }
 
 void idx_pool(sycl::queue& q, const Weights& w, const Rope& rope, const float* kraw, int64_t pos0, int R, const int32_t* ptab, Indexer& idx,
@@ -933,6 +933,7 @@ struct AttnX {
   const uint8_t* kv;
   const sycl::half* qb;
   const float* gate;
+  int64_t grs, ghs;  // the gate's row and head strides (floats)
   const int32_t *slots, *n_full, *tail_slot, *tail_cells;
   int64_t stride;
   float *pm, *pl, *po, *att;
@@ -1080,7 +1081,7 @@ struct AttnX {
 #pragma unroll
         for (int h = 0; h < 8; ++h) {
           const int64_t at = (int64_t(r) * kHeads + kvh * kGroup + h) * kDim + q4 * 64 + d * 8;
-          const simd<float, 8> gt = esimd::block_load<float, 8>(gate + at);
+          const simd<float, 8> gt = esimd::block_load<float, 8>(gate + int64_t(r) * grs + int64_t(kvh * kGroup + h) * ghs + q4 * 64 + d * 8);
           const simd<float, 8> sg = simd<float, 8>(1.0f) / (simd<float, 8>(1.0f) + esimd::exp(-gt));
           esimd::block_store<float, 8>(att + at, v.select<8, 1>(h * 8) * sg);
         }
@@ -1098,7 +1099,7 @@ struct AttnX {
   }
 };
 
-sycl::event merge_x(sycl::queue& q, const float* gate, const float* pm, const float* pl, const float* po, int R, int S, float* att) {
+sycl::event merge_x(sycl::queue& q, const float* gate, int64_t grs, int64_t ghs, const float* pm, const float* pl, const float* po, int R, int S, float* att) {
   return q.parallel_for(sycl::nd_range<1>(size_t(R) * kHeads * kDim, kDim), [=](sycl::nd_item<1> it) {
     const int64_t rh = int64_t(it.get_group(0));
     const int d = int(it.get_local_id(0));
@@ -1110,7 +1111,7 @@ sycl::event merge_x(sycl::queue& q, const float* gate, const float* pm, const fl
       L += w * pl[rh * S + s];
       o += w * po[(rh * S + s) * kDim + d];
     }
-    att[rh * kDim + d] = o / L * sigmoidf(gate[rh * kDim + d]);
+    att[rh * kDim + d] = o / L * sigmoidf(gate[(rh / kHeads) * grs + (rh % kHeads) * ghs + d]);
   });
 }
 }  // namespace
@@ -1131,7 +1132,7 @@ void free_attn_scratch(sycl::queue& q, AttnScratch& s) {
 }
 
 void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gate, const Picks& p, int R, AttnScratch& s, float* att, const sycl::half* qb,
-            int max_full) {
+            int max_full, int64_t gate_rs, int64_t gate_hs) {
   for (int r0 = 0; r0 < R; r0 += kAttnBatch) {
     const int rb = std::min(kAttnBatch, R - r0);
     Picks pb{p.slots + int64_t(r0) * p.stride, p.stride, p.n_full + r0, p.tail_slot + r0, p.tail_cells + r0};
@@ -1141,9 +1142,9 @@ void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gat
       const int S = std::max(1, std::min({kMaxSplitRows / rb, kMaxSplits, chunks}));
       const int cpt = (chunks + S - 1) / S;
       note(q.parallel_for(sycl::range<1>(size_t(rb) * 8 * S),
-                          AttnX{kv, qb + int64_t(r0) * kKvHeads * 16 * 128, gate + int64_t(r0) * kHeads * kDim, pb.slots, pb.n_full, pb.tail_slot, pb.tail_cells, pb.stride,
+                          AttnX{kv, qb + int64_t(r0) * kKvHeads * 16 * 128, gate + int64_t(r0) * gate_rs, gate_rs, gate_hs, pb.slots, pb.n_full, pb.tail_slot, pb.tail_cells, pb.stride,
                                 s.m, s.l, s.o, att + int64_t(r0) * kHeads * kDim, S, cpt}));
-      if (S > 1) note(merge_x(q, gate + int64_t(r0) * kHeads * kDim, s.m, s.l, s.o, rb, S, att + int64_t(r0) * kHeads * kDim));
+      if (S > 1) note(merge_x(q, gate + int64_t(r0) * gate_rs, gate_rs, gate_hs, s.m, s.l, s.o, rb, S, att + int64_t(r0) * kHeads * kDim));
     } else {
       note(attend_kernel(q, kv, qv + int64_t(r0) * kHeads * kDim, pb, rb, s.m, s.l, s.o));
       note(merge_kernel(q, gate + int64_t(r0) * kHeads * kDim, s.m, s.l, s.o, rb, att + int64_t(r0) * kHeads * kDim));

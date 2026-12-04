@@ -117,7 +117,7 @@ struct Mirror {
 // projections' outputs. Writes q [R][16][256] (normed, roped), gate [R][16][256] (as projected), and the quantized K/V of each token
 // into page ptab[pos / 4] of `host` at cell pos % 4 and into `mirror`.
 void prep(sycl::queue& q, const Weights& w, const Rope& rope, const float* qfull, const float* k, const float* v, int64_t pos0, int R,
-          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out, RPos rpos = {}, sycl::half* qb_out = nullptr);
+          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out, RPos rpos = {}, sycl::half* qb_out = nullptr, int64_t q_stride = 8192, int64_t kv_stride = 512);
 
 // The indexer's raw keys kraw [R][128] of the same tokens: into the ring, and for each block the call completes, its pooled key
 // into pooled[ptab[block]]. R == 1 is one launch, more are two.
@@ -174,7 +174,7 @@ void free_attn_scratch(sycl::queue& q, AttnScratch& s);
 // With the K int8 / V fp16 format (kKvMode 4) this is the matrix-unit kernel: it reads `qb`, prep's qb_out (q / 16 as fp16 B tiles of the
 // scores' dpas), and `qv` is not read; `max_full` bounds the picks' count of every row (the kernel's loop length). Other formats: the scalar kernel.
 void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gate, const Picks& p, int R, AttnScratch& s, float* att,
-            const sycl::half* qb = nullptr, int max_full = kTop);
+            const sycl::half* qb = nullptr, int max_full = kTop, int64_t gate_rs = kHeads * kDim, int64_t gate_hs = kDim);
 
 // A measuring hook as hc's.
 extern std::vector<sycl::event>* g_event_log;

@@ -107,9 +107,9 @@ class Qsa final : public Extras {
     mtp_layer_ = c.mtp ? mc.n_layer : -1;
     mtp_written_.assign(size_t(c.n_slots), 0);
     const int64_t R = c.max_rows;
-    qfull_ = dev(R * 8192), k_ = dev(R * 512), v_ = dev(R * 512), kraw_ = dev(R * 128), qraw_ = dev(R * 512);
+    kraw_ = dev(R * 128), qraw_ = dev(R * 512);
     qo_ = kKvMode == 4 && !c.on_stage ? nullptr : dev(R * 4096);  // fp32 q: the hook, or the scalar kernel
-    go_ = dev(R * 4096);
+    go_ = kKvMode == 4 ? nullptr : dev(R * 4096);  // the gate is read from the projections where it lies (the scalar kernel wants it packed)
     qb_ = static_cast<sycl::half*>(sycl::malloc_device(size_t(R) * 4096 * sizeof(sycl::half), q));
     if (!qb_) throw std::runtime_error("qwen4 qsa extras: out of device memory");
     owned_.push_back(qb_);
@@ -307,9 +307,6 @@ class Qsa final : public Extras {
     const int64_t T = rows.n, E = 2048;
     if (T > c_.max_rows) throw std::runtime_error("qwen4 qsa extras: more rows than max_rows");
     // the raw projections apart (prep wants [R][16][512], [R][2][256], [R][2][256] contiguous) and the indexer's
-    eklow::qwen4::copy_cols(q, qkv, 9216, T, 8192, qfull_);
-    eklow::qwen4::copy_cols(q, qkv + 8192, 9216, T, 512, k_);
-    eklow::qwen4::copy_cols(q, qkv + 8704, 9216, T, 512, v_);
     for (const auto& ch : rows.chunks) {
       // pages for the blocks the chunk reaches, the slot's page table
       ensure_pages(ch.slot, ch.start_pos + ch.n);
@@ -331,12 +328,12 @@ class Qsa final : public Extras {
           const int nr = int(std::min<int64_t>(kResolveRows, ch.n - i0));
           const int64_t r0 = ch.row0 + i0, pos0 = ch.start_pos + i0;
           const RPos rp{rows.rpos_dev + r0, rows.n};
-          const float* qf = qfull_ + r0 * 8192;
-          const float *kk = k_ + r0 * 512, *vv = v_ + r0 * 512;
+          const float* qf = qkv + r0 * 9216;
+          const float *kk = qf + 8192, *vv = qf + 8704;
           float* qo = qo_ ? qo_ + r0 * 4096 : nullptr;
-          float* go = go_ + r0 * 4096;
+          float* go = go_ ? go_ + r0 * 4096 : nullptr;
           float* out = att + r0 * 4096;
-          prep(q, L.w, rope_, qf, kk, vv, pos0, nr, ptab, L.host, Mirror{cache.data, cache.map}, qo, go, rp, qb_ + r0 * 4096);
+          prep(q, L.w, rope_, qf, kk, vv, pos0, nr, ptab, L.host, Mirror{cache.data, cache.map}, qo, go, rp, qb_ + r0 * 4096, 9216, 9216);
           idx_pool(q, L.w, rope_, kraw_ + r0 * 128, pos0, nr, ptab, idx, rp);
           idx_scores(q, L.w, rope_, qraw_ + r0 * 512, pos0, nr, ptab, idx, scores_, stride_, rp);
           select(q, scores_, stride_, pos0, nr, sel_, nsel_);
@@ -348,7 +345,8 @@ class Qsa final : public Extras {
             gather(q, cache, miss_, ptab, L.host, nr * kEntries);
           }
           Picks pk{slots_, kEntries, nsel_, nr == 1 ? slots_ + kTop : tslot_, tc_};
-          attend(q, cache.data, qo, go, pk, nr, asx_, out, qb_ + r0 * 4096, int(std::min<int64_t>(kTop, (pos0 + nr) / kBlock)));
+          attend(q, cache.data, qo, go ? go : qf + 256, pk, nr, asx_, out, qb_ + r0 * 4096, int(std::min<int64_t>(kTop, (pos0 + nr) / kBlock)), go ? kHeads * kDim : 9216,
+                 go ? kDim : 512);
           stage_hook(q, layer, ch.slot, pos0, nr, qo, out);
           if (c_.on_picks || c_.on_misses) {
             std::vector<int32_t> n(static_cast<size_t>(nr)), sel(static_cast<size_t>(nr) * kTop);
@@ -364,17 +362,17 @@ class Qsa final : public Extras {
         }
         keep_raw_keys(L, ch, rows);
       } else {
-        const float* qf = qfull_ + ch.row0 * 8192;
-        const float *kk = k_ + ch.row0 * 512, *vv = v_ + ch.row0 * 512;
+        const float* qf = qkv + ch.row0 * 9216;
+        const float *kk = qf + 8192, *vv = qf + 8704;
         float* qo = qo_ ? qo_ + ch.row0 * 4096 : nullptr;
-        float* go = go_ + ch.row0 * 4096;
+        float* go = go_ ? go_ + ch.row0 * 4096 : nullptr;
         float* out = att + ch.row0 * 4096;
         const int64_t pos0 = ch.start_pos;
         invalidate_blocks(L.cache[size_t(ch.slot)], ch.start_pos / kBlock, (ch.start_pos + ch.n + kBlock - 1) / kBlock + 1);
         const int64_t before = (pos0 + kBlock - 1) / kBlock;
         if (before > 0) stage_from_host(q, stage_, ptab, before, L.host);
         const RPos rp{rows.rpos_dev + ch.row0, rows.n};
-        prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{stage_, nullptr}, qo, go, rp, qb_ + ch.row0 * 4096);
+        prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{stage_, nullptr}, qo, go, rp, qb_ + ch.row0 * 4096, 9216, 9216);
         idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos0, int(ch.n), ptab, idx, rp);
         keep_raw_keys(L, ch, rows);
         for (int64_t b0 = 0; b0 < ch.n; b0 += kBatch) {
@@ -391,8 +389,8 @@ class Qsa final : public Extras {
           idx_scores(q, L.w, rope_, qraw_ + (ch.row0 + b0) * 512, pos0 + b0, nb, ptab, idx, scores_, stride_, RPos{rows.rpos_dev + ch.row0 + b0, rows.n});
           select(q, scores_, stride_, pos0 + b0, nb, sel_, nsel_);
           Picks pk{sel_, kTop, nsel_, ts_, tc_};
-          attend(q, stage_, qo ? qo + b0 * 4096 : nullptr, go + b0 * 4096, pk, nb, asx_, out + b0 * 4096, qb_ + (ch.row0 + b0) * 4096,
-                 int(std::min<int64_t>(kTop, (pos0 + b0 + nb) / kBlock)));
+          attend(q, stage_, qo ? qo + b0 * 4096 : nullptr, go ? go + b0 * 4096 : qf + b0 * 9216 + 256, pk, nb, asx_, out + b0 * 4096, qb_ + (ch.row0 + b0) * 4096,
+                 int(std::min<int64_t>(kTop, (pos0 + b0 + nb) / kBlock)), go ? kHeads * kDim : 9216, go ? kDim : 512);
           if (c_.on_picks) {
             std::vector<int32_t> sel(static_cast<size_t>(nb) * kTop), ns(static_cast<size_t>(nb));
             q.memcpy(sel.data(), sel_, sel.size() * 4);
@@ -481,7 +479,7 @@ class Qsa final : public Extras {
   std::vector<int64_t> mtp_written_;  // per slot: cells the MTP layer holds (its pairs: cell j is the pair of position j)
   int mtp_layer_ = -1, n_trunk_ = 0;
   std::vector<void*> owned_;
-  float *qfull_, *k_, *v_, *kraw_, *qraw_, *qo_, *go_, *scores_;
+  float *kraw_, *qraw_, *qo_, *go_, *scores_;
   sycl::half* qb_;
   int32_t *sel_, *nsel_, *ts_, *tc_, *slots_, *tslot_, *miss_;
   uint8_t* stage_;
