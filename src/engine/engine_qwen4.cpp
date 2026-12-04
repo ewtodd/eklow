@@ -851,16 +851,20 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   float* mixed = rows_ + R * HC * E;
   extras_->hc_head(q_, rows_, R, mixed);
   emit("result_norm", mixed, {E, R});
+  mark("head_mix");
   for (int64_t r0 = 0; r0 < R; r0 += xmx::kFp16Rows) {
     const int64_t rc = std::min<int64_t>(xmx::kFp16Rows, R - r0);
     act_head_.k = E;
     xmx::quantize(q_, mixed + r0 * E, rc, act_head_);
     xmx::matmul(q_, act_head_, head_w_, logits_ + r0 * V);
   }
+  mark("head_gemv");
   std::vector<float> out(size_t(R * V));
   q_.memcpy(out.data(), logits_, out.size() * sizeof(float)).wait();
+  mark("logits_copy");
   if (dump && dump->wants("result_output")) dump->put("result_output", out, {V, R});
   if (step_timing) {
+    std::fprintf(stderr, "step: %.2f ms from the step's start to the first layer (rows, uploads, plan, embeddings)\n", std::chrono::duration<double, std::milli>(t_work0 - t_step0).count());
     std::fprintf(stderr, "step: the layers were submitted after %.2f ms\n", std::chrono::duration<double, std::milli>(t_submitted - t_step0).count());
     std::fprintf(stderr, "step: cold rows: the host waited %.2f ms for the card's routing and spent %.2f ms on the CPU experts\n", cold_wait_ms_, cold_cpu_ms_);
     std::fprintf(stderr, "step: of %d layers with cold experts the CPU finished last in %d; the CPU's rows waited %.2f ms for the card\n", cold_layers_, cold_cpu_last_, cold_card_late_ms_);
