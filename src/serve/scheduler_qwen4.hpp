@@ -32,6 +32,7 @@
 #include "serve/image_qwen4.hpp"
 #include "serve/sampler.hpp"
 #include "serve/scheduler_gemma4.hpp"
+#include "serve/spec.hpp"
 #include "serve/tool_grammar_qwen4.hpp"
 #include "text/output_parser_qwen4.hpp"
 #include "text/qwen4_mode.hpp"
@@ -77,6 +78,7 @@ struct SchedulerConfig {
   std::function<void(const RequestLog&)> on_finish = {};
   int64_t prefill_only_chunk = 512;
   size_t max_prefill_only_waiting = 8;
+  int mtp_k = 0;  // drafted tokens a verify round from the model's own MTP head (0: plain decode; the engine's Config::mtp must be on)
   int max_snapshots = 8;          // kept snapshots (each ~68 MB of pinned host memory)
   int64_t snapshot_every = 16384;  // positions between a long prompt's snapshots
 };
@@ -119,6 +121,12 @@ class Scheduler {
     bool first_pushed = false;
     std::string held;             // content held back while it could start a stop string
     bool called = false;          // a tool call came out
+    // MTP: the draft for the next round (after the anchor), the q rows its picks were drawn from, the draft's generator and the counts
+    DraftBlock block;
+    bool has_block = false;
+    std::vector<float> dq;
+    std::mt19937_64 draft_rng;
+    int64_t verifies = 0, drafted = 0, accepted = 0;
   };
 
   struct Snap {

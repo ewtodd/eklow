@@ -532,6 +532,8 @@ int main(int argc, char** argv) {
   std::string expert_profile;
   int64_t card_margin_mib = 1024;
   int cpu_threads = 8, checkpoints = 2;
+  bool mtp = false;                   // Qwen 4: speculative decoding with the model's own MTP head (in the main GGUF)
+  int mtp_k = 1;                      // drafted tokens a verify round
   int snapshots = 8;                  // Qwen 4: kept snapshots (~68 MB of pinned host memory each)
   int64_t snapshot_positions = 16384;  // Qwen 4: positions between a long prompt's snapshots
   int64_t cpu_max_tokens = 128;
@@ -605,6 +607,8 @@ int main(int argc, char** argv) {
     else if (a == "--card-margin-mib") card_margin_mib = std::atoll(next().c_str());
     else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
     else if (a == "--cpu-max-tokens") cpu_max_tokens = std::atoll(next().c_str());
+    else if (a == "--mtp") mtp = true;
+    else if (a == "--mtp-k") mtp_k = std::atoi(next().c_str());
     else if (a == "--snapshots") snapshots = std::atoi(next().c_str());
     else if (a == "--snapshot-positions") snapshot_positions = std::atoll(next().c_str());
     else if (a == "--checkpoints") checkpoints = std::atoi(next().c_str());
@@ -623,7 +627,7 @@ int main(int argc, char** argv) {
                            "[--checker-reader GGUF --checker-vega DIR [--checker-policy DIR] --checker-port N [--checker-alias NAME] [--checker-max-tokens N]] "
                            "[--rerank-model GGUF --rerank-port N [--rerank-alias NAME] [--rerank-max-tokens N]] [--log-interval S] [--keepalive S] "
                            "[--prefix-cache DIR --prefix-cache-key FILE [--prefix-cache-gib N] [--prefix-cache-buffers N]] "
-                           "[--expert-profile JSON] [--card-margin-mib N] [--cpu-threads N] [--cpu-max-tokens N] [--checkpoints N] [--snapshots N] [--snapshot-positions N] [--step-tokens N] [--kv-pool N] [--loopcd W]\n");
+                           "[--expert-profile JSON] [--card-margin-mib N] [--cpu-threads N] [--cpu-max-tokens N] [--checkpoints N] [--snapshots N] [--mtp [--mtp-k K]] [--snapshot-positions N] [--step-tokens N] [--kv-pool N] [--loopcd W]\n");
       return 2;
     }
   }
@@ -688,6 +692,7 @@ int main(int argc, char** argv) {
     if (qwen4) {
       // Q4 of the port (DECISIONS 2026-12-03): text and tools through the ported template, parser and tool grammar. Its vision
       // tower and the MTP head / DFlash 2 draft are later milestones; its K/V lives in the QSA pool (--kv-pool), not on a disk cache.
+      if (mtp && (mtp_k < 1 || mtp_k > 7)) throw std::runtime_error("--mtp-k is 1 to 7");
       if (!prefix_dir.empty() || kv_int8 || preserve_thinking || !draft_path.empty())
         throw std::runtime_error("Qwen 4 35B-A3B is served without --prefix-cache, --kv-int8, --preserve-thinking (a request's own preserve_thinking works) and --draft (it comes later)");
       if (!mmproj_path.empty() && chunk < image_max_tokens + slots)
@@ -876,9 +881,11 @@ int main(int argc, char** argv) {
       qc.pool_positions = pool;
       qc.max_ctx = max_ctx;
       qc.max_rows = batch;
+      qc.mtp = mtp;
       auto qsa = engine::qwen4::make_qsa(q, *qmodel, qc);
-      auto extras = std::make_unique<engine::qwen4::KernelExtras>(q, *qmodel, slots, batch, shards_of(model_path).back(), 8, std::move(qsa));
+      auto extras = std::make_unique<engine::qwen4::KernelExtras>(q, *qmodel, slots, batch, shards_of(model_path).back(), 8, std::move(qsa), mtp);
       engine::qwen4::Config qcfg;
+      qcfg.mtp = mtp;
       qcfg.n_slots = slots;
       qcfg.max_ctx = max_ctx;
       qcfg.max_batch = batch;
@@ -894,6 +901,7 @@ int main(int argc, char** argv) {
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
       serve::qwen4::SchedulerConfig sc{batch, chunk, max_ctx, (pool + 3) / 4 - 2, [](const serve::gemma4::RequestLog& l) { log_line(request_line(l)); }};
       sc.max_snapshots = snapshots;
+      sc.mtp_k = mtp ? mtp_k : 0;
       sc.snapshot_every = snapshot_positions;
       if (qvision && qvision->n_embd() != qeng->model().n_embd)
         throw std::runtime_error(mmproj_path + ": projects to " + std::to_string(qvision->n_embd()) + " but the model's width is " + std::to_string(qeng->model().n_embd));

@@ -1,6 +1,7 @@
 #include "serve/scheduler_qwen4.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <span>
 #include <stdexcept>
@@ -241,6 +242,10 @@ void Scheduler::start(int s, std::shared_ptr<Request> r, int64_t keep, int snap)
   q.held.clear();
   q.called = false;
   q.first_pushed = false;
+  q.has_block = false;
+  q.dq.clear();
+  q.verifies = q.drafted = q.accepted = 0;
+  q.draft_rng.seed(r->sampling.seed * 0x9e3779b97f4a7c15ull + 1);
   q.parser = std::make_unique<text::Qwen4OutputParser>(tok_, r->mode, std::span<const int32_t>(r->prefill), r->continuation);
   q.sampler = std::make_unique<Sampler>(r->sampling);
   q.sampler->accept(std::span<const int32_t>(r->prompt));  // llama-server's sampler has seen the prompt
@@ -399,6 +404,8 @@ void Scheduler::step() {
     bool prefill;
     int slot;
     int64_t rows;
+    bool verify = false;  // an MTP verify round: rows = anchor + drafted tokens
+    DraftBlock block;
   };
   std::vector<engine::qwen4::Chunk> chunks;
   std::vector<Item> items;
@@ -447,7 +454,23 @@ void Scheduler::step() {
   for (size_t s = 0; s < seqs_.size(); ++s) {
     Seq& q = seqs_[s];
     if (!q.req || q.next_token < 0) continue;
-    chunks.push_back({int(s), int64_t(q.tokens.size()), {q.next_token}, 1});
+    const int64_t pos = int64_t(q.tokens.size());
+    const int64_t R = q.has_block ? int64_t(q.block.size()) + 1 : 0;
+    if (c_.mtp_k > 0 && q.has_block && eng_.mtp_active(int(s)) && pos + R < c_.max_ctx && budget >= R && take(int(s), pos + R)) {
+      // a verify round: the anchor (the last token committed, not yet run) and the drafted tokens
+      engine::qwen4::Chunk c{int(s), pos, {q.next_token}, R};
+      c.tokens.insert(c.tokens.end(), q.block.tokens.begin(), q.block.tokens.end());
+      c.verify = true;
+      chunks.push_back(std::move(c));
+      Item it{false, int(s), R};
+      it.verify = true, it.block = std::move(q.block);
+      items.push_back(std::move(it));
+      q.has_block = false;
+      budget -= R;
+      continue;
+    }
+    q.has_block = false;
+    chunks.push_back({int(s), pos, {q.next_token}, 1});
     items.push_back({false, int(s), 1});
     budget -= 1;
   }
@@ -542,20 +565,84 @@ void Scheduler::step() {
     eng_.release(slot);
     seqs_[size_t(slot)].tokens.clear();
   };
+  // The MTP head's feeds: after every step of a slot (before its next step, and before any snapshot) the rows it kept, with the token
+  // after them (-1: none yet, the last pair waits) and the drafted tokens wanted.
+  const bool mtp = c_.mtp_k > 0;
+  std::vector<engine::qwen4::Engine::MtpFeed> feeds;
+  std::vector<int> snap_slots;
+  auto feed = [&](int slot, int64_t n, int32_t next, int k) {
+    if (mtp) feeds.push_back({slot, n, next, k});
+  };
   for (size_t i = 0; i < chunks.size(); ++i) {
     const engine::qwen4::Chunk& c = chunks[i];
-    const Item& it = items[i];
+    Item& it = items[i];
     Seq& q = seqs_[size_t(it.slot)];
     const size_t row0 = row;
     row += size_t(it.rows);
+    if (it.verify) {
+      // Row r of the logits follows the anchor and the first r drafted tokens: the tool grammar there is the request's advanced by them
+      // (clones, made as rows are asked for), so a drafted token it forbids has probability zero.
+      const DraftBlock& block = it.block;
+      const int n = block.size();
+      std::vector<std::unique_ptr<Qwen4ToolGrammar>> states(size_t(n) + 1);
+      const ConstraintFn constraint = [&](int r, std::span<const int32_t> prefix) -> RowConstraint {
+        if (!q.grammar) return {};
+        Qwen4ToolGrammar* g = q.grammar.get();
+        if (r > 0) {
+          if (!states[size_t(r)]) {
+            int from = r - 1;
+            while (from > 0 && !states[size_t(from)]) --from;
+            auto st = std::make_unique<Qwen4ToolGrammar>(from > 0 ? *states[size_t(from)] : *q.grammar);
+            for (int k = from; k < r; ++k) st->accept(prefix[size_t(k)]);
+            states[size_t(r)] = std::move(st);
+          }
+          g = states[size_t(r)].get();
+        }
+        // past an accepted end-of-generation token the grammar allows nothing; nothing there is kept either (on_token ends the request
+        // at that token), so such a row is not constrained (an empty set failed the step, 2026-11-27)
+        if (g->ended()) return {};
+        const std::vector<int32_t>& a = g->allowed();
+        if (a.empty()) return {};
+        return {&a, nullptr};
+      };
+      VerifyResult res;
+      try {
+        Timer timer(mu_, stats_.sample_s);
+        res = verify(*q.sampler, block, [&](int r) { return std::span<const float>(logits.data() + (row0 + size_t(r)) * V, V); }, constraint);
+      } catch (const std::exception& e) {
+        drop(it.slot, e.what());
+        continue;
+      }
+      {
+        std::lock_guard lk(mu_);
+        ++stats_.verifies, stats_.drafted += n, stats_.accepted += res.accepted;
+      }
+      ++q.verifies, q.drafted += n, q.accepted += res.accepted;
+      // The kept tokens are the anchor and d_0 .. d_{a-1}; what comes out is d_0 .. d_{a-1} and the next one (a stop ends the request at
+      // its token, the rest of the block dropped). The engine keeps the rows of what was committed.
+      std::string why;
+      int rows_kept = 0;
+      for (int j = 0; j <= res.accepted; ++j) {
+        q.tokens.push_back(c.tokens[size_t(j)]);
+        rows_kept = j + 1;
+        why = on_token(it.slot, j < res.accepted ? block.tokens[size_t(j)] : res.next);
+        if (!why.empty()) break;
+      }
+      eng_.accept(it.slot, rows_kept);
+      if (why.empty()) feed(it.slot, rows_kept, res.next, c_.mtp_k);
+      else feed(it.slot, rows_kept, -1, 0);
+      if (!why.empty()) finish(it.slot, why);
+      continue;
+    }
     if (it.prefill) {
       q.tokens.insert(q.tokens.end(), q.req->prompt.begin() + std::ptrdiff_t(q.fed), q.req->prompt.begin() + std::ptrdiff_t(q.fed + c.tokens.size()));
       q.fed += c.tokens.size();
       {
         const int64_t Pn = int64_t(q.req->prompt.size()), fa = q.req->prefill_only ? Pn : Pn - 1, at = int64_t(q.fed);
-        if ((at == fa && fa >= 512) || (c_.snapshot_every > 0 && at % c_.snapshot_every == 0 && at < fa)) take_snapshot(it.slot);
+        if ((at == fa && fa >= 512) || (c_.snapshot_every > 0 && at % c_.snapshot_every == 0 && at < fa)) snap_slots.push_back(it.slot);
       }
       if (it.rows == 0) {
+        feed(it.slot, int64_t(c.tokens.size()), -1, 0);
         if (q.req->prefill_only && q.fed == q.req->prompt.size()) finish(it.slot, "length");
         continue;
       }
@@ -570,8 +657,55 @@ void Scheduler::step() {
       continue;
     }
     const std::string why = on_token(it.slot, t);
+    if (why.empty()) feed(it.slot, int64_t(c.tokens.size()), t, c_.mtp_k);
+    else feed(it.slot, int64_t(c.tokens.size()), -1, 0);
     if (!why.empty()) finish(it.slot, why);
   }
+  if (!feeds.empty()) {
+    // The draft: one call for every slot of the step. A pick takes the argmax (greedy) or draws from softmax(logit / T) over the step's
+    // 16 candidates, keeping that distribution as the draft's q.
+    for (const auto& f : feeds)
+      if (f.k > 0) seqs_[size_t(f.slot)].dq.clear();
+    const auto pick = [&](int slot, int, const int32_t*, const float* logit) -> int {
+      Seq& q = seqs_[size_t(slot)];
+      if (q.sampler->greedy()) return 0;
+      const double T = std::max(1e-4, double(q.req->sampling.temperature));
+      double p[16], sum = 0;
+      for (int j = 0; j < 16; ++j) sum += (p[j] = std::exp((double(logit[j]) - double(logit[0])) / T));
+      const double u = std::uniform_real_distribution<double>(0, sum)(q.draft_rng);
+      int idx = 15;
+      double acc = 0;
+      for (int j = 0; j < 16; ++j)
+        if (u < (acc += p[j])) {
+          idx = j;
+          break;
+        }
+      for (int j = 0; j < 16; ++j) q.dq.push_back(float(p[j] / sum));
+      return idx;
+    };
+    std::vector<engine::qwen4::Engine::MtpDraft> out;
+    try {
+      Timer timer(mu_, stats_.draft_s);
+      out = eng_.mtp_draft(feeds, pick);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "eklow-server: the MTP draft failed (%s): requests go on without drafts\n", e.what());
+      out.assign(feeds.size(), {});
+    }
+    for (size_t k = 0; k < feeds.size(); ++k) {
+      Seq& q = seqs_[size_t(feeds[k].slot)];
+      q.has_block = false;
+      if (feeds[k].k <= 0 || !q.req || q.next_token < 0 || k >= out.size() || out[k].tokens.empty()) continue;
+      q.block = DraftBlock{};
+      q.block.top_k = 16;
+      q.block.tokens = out[k].tokens;
+      q.block.cand = out[k].cand;
+      if (!q.sampler->greedy()) q.block.q = q.dq;
+      q.has_block = true;
+    }
+  }
+  // Snapshots go between a feed and the slot's next step.
+  for (int s : snap_slots)
+    if (int64_t(seqs_[size_t(s)].tokens.size()) == eng_.length(s) && eng_.length(s) > 0) take_snapshot(s);
 }
 
 std::string Scheduler::on_token(int slot, int32_t token) {
@@ -645,12 +779,14 @@ void Scheduler::finish(int slot, const std::string& reason, const std::string& e
   e.completion_tokens = q.generated;
   e.prefill_only = q.req->prefill_only;
   e.held = int64_t(q.fed);
+  e.verifies = q.verifies, e.drafted = q.drafted, e.accepted = q.accepted;
   if (c_.on_finish) {
     const auto now = std::chrono::steady_clock::now();
     RequestLog l;
     l.tag = q.req->tag, l.reason = q.req->cancelled() ? "cancelled" : e.finish_reason, l.error = error;
     l.prompt_tokens = e.prompt_tokens, l.cached_tokens = e.cached_tokens, l.completion_tokens = e.completion_tokens;
     l.prefill_only = q.req->prefill_only, l.held = e.held;
+    l.verifies = q.verifies, l.drafted = q.drafted, l.accepted = q.accepted;
     if (q.req->prefill_only) l.prefill_s = seconds(now - q.admitted);
     l.queue_s = seconds(q.admitted - q.req->submitted);
     if (q.generated > 0) {
