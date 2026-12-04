@@ -5270,3 +5270,63 @@ template and parser from 9548266^, Qwen 4's template with its efforts xhigh/high
 slots and pool; Q4 the server, whose replay must reproduce the 4090's 109/126; Q5 vision; Q6 speed (the MTP head against
 RadixArk's DFlash 2 draft); then Nix and /etc/nixos (maitred's efforts mapped to Qwen 4's four), the owner deploys,
 Inkling's code leaves.
+
+## 2026-12-04 — Qwen 4 35B-A3B's draft: the MTP head, measured against RadixArk's DFlash 2; the DFlash 2 forward
+
+**Measured** (llama.cpp 59b71652 CUDA on the 4090, UD-Q4_K_M target, `tools/bench/spec-accept-qwen4.sh`, `spec_accept.py`; 16 requests a
+set, thinking on, **1,024 new tokens at most** (the draft card's numbers are untruncated, so they are higher), 8 at a time; temperature 1 =
+top-p 0.95, top-k 20; house = the 16 first single-moment prompts of `~/Software/eklow-data/qwen4/prompts`, 10-30k tokens, raw `/completion`,
+one at a time; tokens per verify step, pooled over the requests, k = drafted tokens a verify, so k + 1 rows):
+
+| draft | verify rows | GSM8K greedy / T1 | HumanEval | MT-Bench | house greedy / T1 |
+|---|---|---|---|---|---|
+| MTP (in-file Q5_K layer), k=3 | 4 | 2.82 / 2.71 | 2.68 / 2.58 | 2.38 / 2.25 | 2.46 / 2.27 |
+| MTP (unsloth's Q8_0 file), k=1 | 2 | 1.96 / 1.92 | 1.93 / 1.88 | 1.85 / 1.79 | 1.91 / 1.80 |
+| MTP Q8_0, k=2 | 3 | 2.57 / 2.52 | 2.48 / 2.35 | 2.27 / 2.21 | 2.38 / 2.11 |
+| MTP Q8_0, k=3 | 4 | 2.81 / 2.72 | 2.68 / 2.54 | 2.38 / 2.27 | 2.51 / 2.33 |
+| DFlash 2, k=3 | 4 | 3.18 / 3.08 | 2.78 / 2.68 | 2.29 / 2.14 | 1.89 / 1.83 |
+| DFlash 2, k=5 | 6 | 3.81 / 3.59 | 3.31 / 3.01 | 2.53 / 2.42 | 2.00 / 1.86 |
+| DFlash 2, k=7 (its block of 8) | 8 | 4.24 / 4.08 | 3.42 / 3.20 | 2.58 / 2.42 | 1.98 / 1.85 |
+
+(The draft card, SGLang, untruncated: DFlash 2 GSM8K 5.8 / 5.5, HumanEval 4.9 / 4.5, MT-Bench 3.0 / 2.8; ours are 70-85% of those.) The in-file
+Q5_K MTP layer scores the same as the Q8_0 file (house 2.46 vs 2.51). Runs of MTP k=5 and DFlash 2 k=1, 2 were queued and not run.
+
+**Reading.** At equal verify rows DFlash 2 is ahead on reasoning and code (+13% GSM8K, +4% HumanEval at 4 rows), equal on MT-Bench, and **25-30%
+behind on the house prompts (1.89 against 2.46 greedy)**: short thinking and tool-call JSON, ~160 tokens a turn, which is fiona's traffic. More rows
+buy DFlash 2 nothing there (1.89 / 2.00 / 1.98 at 4 / 6 / 8 rows). On house prompts only the MTP head can pay for a verify of 3-4 rows.
+
+**Cost on fiona.** DFlash 2: 487 MiB on the card (Q8_0 weights 401 MiB, two slots' rings 10 MiB each, scratch), block of 8: 4.5 ms (layers 2.3, head 1.65,
+selector 0.5), inject 0.3 ms a step. The MTP layer is `blk.40` of the main GGUF (already in the 34.9 GB file: 566 MiB at Q5_K, of which experts 528 MiB,
+which can be cold like any layer's); the 2 GB of unsloth's MTP file is 1,030 MiB of duplicate `token_embd` and `output` plus 873 MiB of layer. So the
+card cost is a wash (~0.5 GiB either way); MTP adds one more QSA layer's K/V (+10% of the host pool and of the block cache) and drafts sequentially
+(k passes of a layer + the 540 MiB head GEMV, my estimate ~2.5 ms each, 7-8 ms for k=3, against 3-4.5 ms for DFlash 2).
+
+**Recommendation: the MTP head, k=1 to 3 by the engine's measured verify cost.** Estimate with Inkling's verify curve (1.27 / 1.74 / 2.41 x a
+single step for 2 / 4 / 8 rows; Qwen 4's is not measured, its cold-expert path grows with the rows' union and may be steeper), a 36 ms step: MTP k=1
+~1.4x, k=3 ~1.3x on house prompts; DFlash 2 k=3 ~1.0x, k=7 below 1.0x. DFlash 2 wins only if the traffic turns to long reasoning/code and an 8-row
+verify costs under ~2x a step (GSM8K k=7 ~1.7x). Caveats: the engine's rows curve decides k; DFlash 2's taps are llama.cpp's reading of the draft
+(below), not SGLang's, and the 15-30% gap to the card could be that or truncation.
+
+**The DFlash 2 forward (done, `src/model/dflash2*`, generalised from Inkling's).** The converter of 59b71652 fails on this target (a `super()` in
+Qwen4Exp's `set_vocab`, fixed in a copy; the tokenizer dir had to be the compat one); GGUFs in `~/Software/eklow-data/qwen4/draft/gguf/` (BF16 sha256
+67b67f50..., Q8_0 8f614984..., llama-quantize). Config from the GGUF: 5 layers, 16 query heads over 2 (group 8: a new `attend` kernel instance,
+head 128, fp16 ring), rope 1e7, window 2048, **causal inside the block** (`dflash.attention.causal` true, model.py's `is_causal`: `block_causal` now
+set from the key for DFlash 2 too), `logit_scale` 1 accepted, selector rank 256 top 16, vocabulary 248,320 (the target's table and head: Q5_K rows,
+Q8_0 head, both usable as they are). Checks on fiona's card (`eklow-dflash-test`, `ref_torch_qwen4.py` = z-lab's model.py in fp32 on real target
+features from Q0's dumps, 75 / 128 / 256 rows, blocks of 8 and 5, window 2048 and 48): reference vs model.py hidden rel 2.5-5e-6, lattice 0.6-1.4e-6,
+12 of 12 greedy paths equal, no candidate differs; serving (Q8_0, int8 activations) vs exact is chaotic as in October (logits 3-4%), so judged by
+teacher-forced agreement with the text (`accept`): exact 0.324 / 0.354 / 0.217 tokens, serving 0.315 / 0.354 / 0.217 (those texts are prompts,
+hard to predict; this checks the arithmetic, not acceptance). The tap kernel (`dflash::mean_streams`) equals numpy's mean exactly.
+
+**What the draft needs of the engine (DFlash 2).**
+- Features: for every row the target runs, **the mean over the 4 hyper-connection streams of the residual after layers 19, 23, 27, 31, 35 (0-based,
+  after the layer's FFN combine: Q0's `l_last-L`, not `hc_combine-L`, which is mid-layer)**, fp32, `[row][5 x 2048]` in that order
+  (`dflash::mean_streams(src [rows][4][2048], ..., out, ld = 10240, col = tap * 2048)`). This is llama.cpp's `hc_stream_mean` of `t_layer_inp`
+  (ids 20..36 stored); the teacher-forced test on my texts could not tell it from single streams, the llama.cpp acceptance is the evidence.
+- Rows: prefill rows only for the last `reach()` = 2,048 positions of a prompt (earlier ones are never read); every decode and verify row. After a
+  verify with a accepted, `inject_rows` the first a + 1 rows (anchor and accepted drafts) at their positions; nothing to roll back in the draft
+  (its context never holds a rejected token). After a prefix-cache restore the ring is empty: either restart it there (a run may start past the
+  context end; acceptance dips for 2k tokens) or snapshot the ring (10 MiB a slot).
+- A verify of anchor + k drafts (k <= 7; the block is causal, so a shorter block gives the same earlier positions); the anchor's id and position per
+  slot; `Dflash2Target` = the target's `token_embd` (host table option) and its Q8_0 head on the card; mask token 248077 (from the GGUF).
+- Output: a `serve::Lattice` per block, walked with the engine's sampler (`serve::walk`), as for Inkling.
