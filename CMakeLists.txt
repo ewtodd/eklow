@@ -328,6 +328,8 @@ target_link_libraries(eklow-cpu-expert-test PRIVATE eklow_cpu eklow_host)
 # qwen4.cpp is the host reference (its GGUF set and ggml dequantization); the tests read the real file's tensors through it.
 add_library(eklow_qwen4 STATIC
   src/kernels/hc.cpp
+  src/kernels/ple.cpp
+  src/model/ple.cpp
   src/model/qwen4.cpp
 )
 target_link_libraries(eklow_qwen4 PUBLIC eklow_model)
@@ -336,3 +338,7 @@ eklow_sycl(eklow_qwen4)
 add_executable(eklow-hc-test tools/qwen4_test/hc_test.cpp)
 target_link_libraries(eklow-hc-test PRIVATE eklow_qwen4)
 eklow_sycl(eklow-hc-test)
+
+add_executable(eklow-ple-test tools/qwen4_test/ple_test.cpp)
+target_link_libraries(eklow-ple-test PRIVATE eklow_qwen4)
+eklow_sycl(eklow-ple-test)
