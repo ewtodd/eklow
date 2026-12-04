@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Tests of eklow-server serving Qwen 4 35B-A3B through its HTTP API (stdlib only). Start the server first, then:
 
-  serve_test_qwen4.py --url http://127.0.0.1:18081 [--tools-rounds N]
+  serve_test_qwen4.py --url http://127.0.0.1:18081 [--tools-rounds N] [--snap-out F | --snap-cold F]
 
 Checks (each prints ok / FAIL, exit 1 if any failed): /health, /v1/models, /metrics; a whole and a streamed chat with
 reasoning_content apart from content and usage; the reasoning efforts (xhigh, high, low, off accepted; minimal, medium, max
 and others a 400), enable_thinking, chat_template_kwargs; a tool call whole and streamed, tool_choice required and none,
 the call's arguments typed as the schema says; a turn after the tool's result served from the slot (cached tokens); stop
-strings; a seed's repeat; two requests at once; a cancelled request that leaves the server answering; prefill-only; and the
+strings; a seed's repeat; two requests at once; a cancelled request that leaves the server answering; a shared 4k+ system prompt reused by a request with another last message (cached tokens; --snap-cold compares its answer with a cold server's); prefill-only; and the
 end of a turn under the tool grammar, repeated (tools on, an answer that needs no call, seeds 1..N: no failed request).
 """
 import argparse
@@ -185,6 +185,31 @@ def run(a):
     j = chat(url, msgs, max_tokens=600, temperature=0, reasoning_effort="off")
     check("after a cancelled stream the server answers", j["choices"][0]["finish_reason"] == "stop")
 
+    # a shared system prompt: the second request, with another last message, reuses it (a snapshot at the final message's start)
+    sysmsg = "You are a careful assistant for a house. House rules follow.\n" + "".join(
+        f"Rule {i}: the {['red', 'green', 'blue', 'amber', 'grey'][i % 5]} lamp in room {i * 7 % 97} is switched {['on', 'off'][i % 2]} at {i % 24:02d}:{i * 13 % 60:02d}.\n" for i in range(400))
+    sys_tools = [WEATHER, TIME]
+    q1 = [{"role": "system", "content": sysmsg}, {"role": "user", "content": "What is the capital of France? One word."}]
+    q2 = [{"role": "system", "content": sysmsg}, {"role": "user", "content": "What is the capital of Italy? One word."}]
+    kw = dict(tools=sys_tools, max_tokens=40, temperature=0, reasoning_effort="off")
+    if a.snap_cold:
+        j = chat(url, q2, **kw)
+        txt = j["choices"][0]["message"].get("content") or ""
+        want = open(a.snap_cold).read()
+        check("cold server's answer to the second shared-system request equals the cached one", txt == want, f"{txt!r} vs {want!r}")
+    else:
+        j1 = chat(url, q1, **kw)
+        j2 = chat(url, q2, **kw)
+        u1, u2 = j1["usage"], j2["usage"]
+        c2 = u2.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+        txt = j2["choices"][0]["message"].get("content") or ""
+        print(f"info: shared system prompt: first prompt {u1['prompt_tokens']}, second {u2['prompt_tokens']} cached {c2}")
+        check("shared system prompt >= 4k tokens", u1["prompt_tokens"] >= 4096, str(u1["prompt_tokens"]))
+        check("second request reuses the system part", c2 >= u2["prompt_tokens"] - 64 and c2 > 4000, f"cached {c2} of {u2['prompt_tokens']}")
+        check("second answer sensible", "rome" in txt.lower(), repr(txt))
+        if a.snap_out:
+            open(a.snap_out, "w").write(txt)
+
     # prefill-only
     j = chat(url, [{"role": "user", "content": "A prompt to keep in a slot. " * 40}], max_tokens=0)
     check("prefill-only", j["usage"]["completion_tokens"] == 0 and j["choices"][0]["finish_reason"] == "length", str(j)[:300])
@@ -212,4 +237,6 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:18081")
     ap.add_argument("--tools-rounds", type=int, default=8)
+    ap.add_argument("--snap-out", help="write the shared-system case's second answer here")
+    ap.add_argument("--snap-cold", help="a file from --snap-out: on a fresh server, send only that request and compare")
     sys.exit(run(ap.parse_args()))
