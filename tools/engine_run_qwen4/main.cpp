@@ -30,6 +30,9 @@
 
 #include "core/json.hpp"
 #include "core/json_value.hpp"
+#include <level_zero/ze_api.h>
+#include <level_zero/layers/zel_tracing_api.h>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 #include "engine/engine_qwen4.hpp"
 #include "engine/extras_qwen4.hpp"
 #include "engine/qsa_extras.hpp"
@@ -40,6 +43,92 @@ using namespace eklow;
 
 namespace {
 
+// EKLOW_TRACE=1: a step's kernels on the card, by the Level Zero loader's tracing layer: each kernel (and copy) appended
+// to a command list gets a global timestamp written after it, so that the time from one to the next is that kernel and
+// the gap before it. Printed per kernel name for the 10th decode step (speed work).
+struct Tracer {
+  zel_tracer_handle_t h = nullptr;
+  uint64_t* ts = nullptr;  // host memory the card writes
+  static constexpr size_t kMax = 16384;
+  std::vector<std::string> names;
+  bool on = false;
+  double ns_per_tick = 1;
+  void stamp(ze_command_list_handle_t cl, std::string name) {
+    if (!on || names.size() >= kMax) return;
+    on = false;  // our own append below is not traced
+    zeCommandListAppendWriteGlobalTimestamp(cl, ts + names.size(), nullptr, 0, nullptr);
+    on = true;
+    names.push_back(std::move(name));
+  }
+};
+Tracer g_tr;
+
+void tracer_start(sycl::queue& q) {
+  ze_context_handle_t zc = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
+  ze_device_handle_t zd = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_device());
+  ze_host_mem_alloc_desc_t hd{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC};
+  void* p = nullptr;
+  if (zeMemAllocHost(zc, &hd, Tracer::kMax * 8, 64, &p) != ZE_RESULT_SUCCESS) throw std::runtime_error("trace: host memory");
+  g_tr.ts = static_cast<uint64_t*>(p);
+  ze_device_properties_t dp{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES};
+  zeDeviceGetProperties(zd, &dp);
+  g_tr.ns_per_tick = double(dp.timerResolution);  // with ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES: nanoseconds a tick
+  zel_tracer_desc_t td{ZEL_STRUCTURE_TYPE_TRACER_EXP_DESC, nullptr, &g_tr};
+  if (zelTracerCreate(&td, &g_tr.h) != ZE_RESULT_SUCCESS) throw std::runtime_error("trace: zelTracerCreate (ZE_ENABLE_TRACING_LAYER=1?)");
+  zel_core_callbacks_t ep{};
+  ep.CommandList.pfnAppendLaunchKernelCb = [](ze_command_list_append_launch_kernel_params_t* pr, ze_result_t, void* ud, void**) {
+    auto* t = static_cast<Tracer*>(ud);
+    if (!t->on) return;
+    size_t n = 0;
+    zeKernelGetName(*pr->phKernel, &n, nullptr);
+    std::string name(n, '\0');
+    zeKernelGetName(*pr->phKernel, &n, name.data());
+    t->stamp(*pr->phCommandList, name.c_str());
+  };
+  ep.CommandList.pfnAppendMemoryCopyCb = [](ze_command_list_append_memory_copy_params_t* pr, ze_result_t, void* ud, void**) {
+    static_cast<Tracer*>(ud)->stamp(*pr->phCommandList, "(copy)");
+  };
+  ep.CommandList.pfnAppendBarrierCb = [](ze_command_list_append_barrier_params_t* pr, ze_result_t, void* ud, void**) {
+    static_cast<Tracer*>(ud)->stamp(*pr->phCommandList, "(barrier)");
+  };
+  zelTracerSetEpilogues(g_tr.h, &ep);
+  zelTracerSetEnabled(g_tr.h, true);
+}
+
+void tracer_print() {
+  // a kernel's time: from the previous stamp to its own (its run and the gap before it); the first has none
+  struct Agg {
+    int n = 0;
+    double us = 0;
+  };
+  std::map<std::string, Agg> agg;
+  double total = 0;
+  for (size_t i = 1; i < g_tr.names.size(); ++i) {
+    std::string nm = g_tr.names[i];
+    // shorten the mangled names: drop the template arguments past the first 60 characters
+    if (nm.size() > 70) nm = nm.substr(0, 70);
+    const double us = double(g_tr.ts[i] - g_tr.ts[i - 1]) * g_tr.ns_per_tick * 1e-3;
+    agg[nm].n++, agg[nm].us += us, total += us;
+  }
+  if (const char* full = std::getenv("EKLOW_TRACE_FULL")) {  // every command in order: the time since the previous one (us), the kernel
+    if (FILE* fp = std::fopen(full, "w")) {
+      for (size_t i = 1; i < g_tr.names.size(); ++i) std::fprintf(fp, "%8.1f  %s\n", double(g_tr.ts[i] - g_tr.ts[i - 1]) * g_tr.ns_per_tick * 1e-3, g_tr.names[i].substr(0, 90).c_str());
+      std::fclose(fp);
+    }
+  }
+  std::vector<std::pair<std::string, Agg>> v(agg.begin(), agg.end());
+  std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.us > b.second.us; });
+  std::printf("trace: %zu commands, %.1f us from the first to the last\n", g_tr.names.size(), total);
+  for (const auto& [nm, a] : v) std::printf("  %8.1f us %5d x %6.1f us  %s\n", a.us, a.n, a.us / a.n, nm.c_str());
+}
+
+std::vector<std::string> shards_of(const std::string& first) {
+  const size_t of = first.rfind("-of-");
+  if (of == std::string::npos || of < 6) return {first};
+  const int n = std::atoi(first.c_str() + of + 4);
+  std::vector<std::string> out;
+  for (int i = 1; i <= n; ++i) {
+    char buf[32];
 std::vector<std::string> shards_of(const std::string& first) {
   const size_t of = first.rfind("-of-");
   if (of == std::string::npos || of < 6) return {first};
@@ -165,6 +254,7 @@ void compare_logits(const std::vector<float>& ref, const std::vector<float>& got
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (std::getenv("EKLOW_TRACE")) setenv("ZE_ENABLE_TRACING_LAYER", "1", 1);
   std::string model_path, q0_dir, profile, out_dir, band_dir, profile_from, profile_out;
   bool teacher_noattn = false, want_picks = false, use_qsa = false, profile_on = false, teacher_on = false, teacher_attn = false, use_extras = false, verbose = false;
   int64_t gen_steps = 0, gen_chunk = 1, gen_both = 0, kv_pool = 70000, prefill_bench = 0, chunk = 512, decode_bench = 0, logits = 0, epl = -1;
@@ -297,6 +387,7 @@ int main(int argc, char** argv) {
       extras = std::make_unique<engine::qwen4::KernelExtras>(q, model, cfg.n_slots, cfg.max_batch, shards_of(model_path).back(), 8, std::move(qsa));
     }
     engine::qwen4::Engine eng(q, model, cfg, std::move(extras));
+    if (std::getenv("EKLOW_TRACE")) tracer_start(q);
     std::printf("engine up in %.1f s: %lld experts on the card, %lld on the CPU (%.1f GiB of host memory), %.2f GiB of weights on the card, %.0f MB free at placement\n",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), (long long)eng.hot_experts(), (long long)eng.cold_experts(),
                 double(eng.host_expert_bytes()) / 1073741824.0, double(eng.weight_bytes()) / 1073741824.0, double(eng.free_at_placement()) / 1e6);
@@ -475,7 +566,10 @@ int main(int argc, char** argv) {
       c.logits_rows = std::max<int64_t>(0, std::min<int64_t>(cur_n, s + cur_n - (N - logits)));
 
       const auto ts = std::chrono::steady_clock::now();
+      const bool trace_now = std::getenv("EKLOW_TRACE") && s == 4096;  // the second chunk (EKLOW_TRACE=1, SYCL_UR_USE_LEVEL_ZERO_V2=0): every kernel and copy of the step with its card timestamp
+      if (trace_now) q.wait(), g_tr.names.clear(), g_tr.on = true;
       const std::vector<float> lg = eng.step({c}, predump ? nullptr : &sink, teacher_on || teacher_attn ? &teacher : nullptr);
+      if (trace_now) q.wait(), g_tr.on = false, tracer_print();
       if (!lg.empty() && q0.has("result_output")) {
         const int64_t V = mc.n_vocab, R = c.logits_rows;
         const std::vector<float> ref = q0.rows("result_output", s + cur_n - R, R);
