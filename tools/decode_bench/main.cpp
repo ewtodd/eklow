@@ -140,6 +140,65 @@ void bench_hc(sycl::queue& q) {
   }
 }
 
+// The hyper-connection mix and combine at prefill rows (4,096 a chunk): each kernel's device time from the events (profiling queue), as hc::mix logs them
+// and xmx::matmul does (the two GEMMs).
+void bench_hc_prefill() {
+  sycl::queue q(rt::pick_device(), sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{});
+  std::mt19937 rng(5);
+  const uint64_t rb_down = uint64_t(hc::kDim / 32) * 34, rb_up = uint64_t(hc::kRank / 32) * 34;
+  std::vector<uint8_t> down(rb_down * hc::kDownRows), up(rb_up * hc::kDim);
+  for (auto& b : down) b = uint8_t(rng());
+  for (auto& b : up) b = uint8_t(rng());
+  for (size_t o = 0; o < down.size(); o += 34) down[o] = 0x00, down[o + 1] = 0x10;
+  for (size_t o = 0; o < up.size(); o += 34) up[o] = 0x00, up[o + 1] = 0x10;
+  std::vector<float> gamma(hc::kDim, 1.0f);
+  hc::Mixer m = hc::make_mixer(q, down.data(), up.data(), gamma.data(), false);
+  const int64_t rows = 4096;
+  hc::Scratch s = hc::alloc_scratch(q, rows, true);
+  auto* x = sycl::malloc_device<float>(size_t(rows) * hc::kDim, q);
+  auto* xo = sycl::malloc_device<float>(size_t(rows) * hc::kDim, q);
+  auto* blk = sycl::malloc_device<float>(size_t(rows) * hc::kEmbd, q);
+  auto* inj = sycl::malloc_device<float>(size_t(rows) * hc::kStreams, q);
+  auto* mixed = sycl::malloc_device<float>(size_t(rows) * hc::kEmbd, q);
+  std::vector<float> xh(size_t(rows) * hc::kDim);
+  for (auto& v : xh) v = float(rng() % 2000) / 1000.0f - 1.0f;
+  q.memcpy(x, xh.data(), xh.size() * 4).wait();
+  q.memcpy(blk, xh.data(), size_t(rows) * hc::kEmbd * 4).wait();
+  q.memset(inj, 0, size_t(rows) * 16).wait();
+  auto dt = [](const sycl::event& e) {
+    return double(e.get_profiling_info<sycl::info::event_profiling::command_end>() - e.get_profiling_info<sycl::info::event_profiling::command_start>()) / 1000.0;
+  };
+  auto run = [&](const char* what, auto&& f) {
+    f();
+    q.wait();
+    std::vector<sycl::event> ev;
+    hc::g_event_log = &ev;
+    xmx::g_event_log = &ev;
+    const auto t0 = std::chrono::steady_clock::now();
+    f();
+    q.wait();
+    const double wall = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    hc::g_event_log = nullptr;
+    xmx::g_event_log = nullptr;
+    std::printf("%-34s %7.0f us wall; kernels (us):", what, wall);
+    double sum = 0;
+    for (auto& e : ev) std::printf(" %.0f", dt(e)), sum += dt(e);
+    std::printf("  (sum %.0f)\n", sum);
+  };
+  run("mix, no combine folded", [&] { hc::mix(q, m, x, nullptr, rows, s, mixed, inj); });
+  hc::Pre pre{blk, inj, xo};
+  run("mix with the combine folded in", [&] { hc::mix(q, m, x, &pre, rows, s, mixed, inj); });
+  std::vector<sycl::event> evc;
+  hc::g_event_log = &evc;
+  hc::combine(q, x, blk, inj, rows, x);
+  q.wait();
+  evc.clear();
+  hc::combine(q, x, blk, inj, rows, x);
+  q.wait();
+  hc::g_event_log = nullptr;
+  std::printf("%-34s kernel %.0f us (traffic %.0f MB)\n", "combine alone", evc.empty() ? -1.0 : dt(evc[0]), double(rows) * (hc::kDim * 8 + hc::kEmbd * 4) / 1e6);
+}
+
 // The sampler on a verify row: production's chain (top_k 20, top_p 0.95, temperature 1, penalties over the last 64) over 248,320 logits, with no grammar,
 // with a grammar that allows nearly the whole vocabulary (a free-text value) and with one that allows 50 tokens. No card.
 void bench_sample() {
@@ -241,6 +300,7 @@ int main(int argc, char** argv) {
   if (what == "sample") return bench_sample(), 0;
   if (what == "grammar") return bench_grammar(argc > 2 ? argv[2] : ""), 0;
   if (what == "logits") { sycl::queue q2(rt::pick_device(), sycl::property::queue::in_order()); return bench_logits(q2), 0; }
+  if (what == "hc-prefill") return bench_hc_prefill(), 0;
   if (what == "grammar-eq") return bench_grammar_eq(argc > 2 ? argv[2] : ""), 0;
   sycl::queue q(rt::pick_device(), sycl::property::queue::in_order());
   if (what == "gemv") bench_gemv(q);

@@ -512,15 +512,20 @@ void mix(sycl::queue& q, const Mixer& m, const float* x_in, const Pre* pre, int6
 }
 
 void combine(sycl::queue& q, const float* x, const float* block, const float* inject, int64_t rows, float* x_out) {
-  q.parallel_for(sycl::range<2>(size_t(rows) * kStreams, size_t(kEmbd / 4)), [=](sycl::id<2> id) {
-    const int64_t rs = int64_t(id[0]);
+  // a flat range with work-groups of 256 (the 2-D range left the group size to the runtime: 3.4 ms a call at 4,096 rows against 0.9 ms of traffic)
+  constexpr int kPerRow = kEmbd / 4, kWg = 256;
+  const size_t items = size_t(rows) * kStreams * kPerRow;
+  note(q.parallel_for(sycl::nd_range<1>((items + kWg - 1) / kWg * kWg, kWg), [=](sycl::nd_item<1> it) {
+    const size_t g = it.get_global_id(0);
+    if (g >= items) return;
+    const int64_t rs = int64_t(g / kPerRow);
     const int64_t r = rs / kStreams;
-    const int i = int(id[1]) * 4;
+    const int i = int(g % kPerRow) * 4;
     const float w = 2.0f * sigmoidf(inject[rs]);
     const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(x + rs * kEmbd + i);
     const sycl::float4 b = *reinterpret_cast<const sycl::float4*>(block + r * kEmbd + i);
     *reinterpret_cast<sycl::float4*>(x_out + rs * kEmbd + i) = xv + b * w;
-  });
+  }));
 }
 
 void expand(sycl::queue& q, const float* e, int64_t rows, float* x) {
