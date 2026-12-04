@@ -68,7 +68,7 @@ struct Q0 {
   std::filesystem::path dir;
   std::map<std::string, Entry> idx;
   std::vector<int32_t> tokens;
-  int64_t n_tokens = 0;
+  int64_t n_tokens = 0, first_position = 0;  // the dumps hold positions first_position .. n_tokens - 1 (llama.cpp's --dump-last)
 
   explicit Q0(const std::string& d) : dir(d) {
     auto read = [&](const char* name) {
@@ -78,6 +78,7 @@ struct Q0 {
     };
     const json::Value ix = read("index.json");
     n_tokens = std::atoll(ix.find("n_tokens")->int_digits().c_str());
+    if (const json::Value* fp = ix.find("first_position")) first_position = std::atoll(fp->int_digits().c_str());
     for (const auto& t : ix.find("tensors")->items()) {
       Entry e;
       e.file = t.find("file")->as_string();
@@ -100,6 +101,7 @@ struct Q0 {
   }
   std::vector<float> rows(const std::string& n, int64_t first, int64_t count) const {
     const int64_t w = row_width(n);
+    first -= first_position;
     std::vector<float> v(size_t(w * count));
     std::ifstream in(dir / idx.at(n).file, std::ios::binary);
     in.seekg(std::streamoff(first * w * 4));
@@ -108,6 +110,7 @@ struct Q0 {
     return v;
   }
   std::vector<int32_t> rows_i32(const std::string& n, int64_t first, int64_t count, int64_t w) const {
+    first -= first_position;
     std::vector<int32_t> v(size_t(w * count));
     std::ifstream in(dir / idx.at(n).file, std::ios::binary);
     in.seekg(std::streamoff(first * w * 4));
@@ -202,7 +205,7 @@ int main(int argc, char** argv) {
       std::map<std::string, std::vector<std::pair<double, int>>> bk;
       for (const auto& n : want) {
         if (!cpu.has(n)) continue;
-        const std::vector<float> a = q0.rows(n, 0, q0.n_tokens), b = cpu.rows(n, 0, q0.n_tokens);
+        const std::vector<float> a = q0.rows(n, q0.first_position, q0.n_tokens - q0.first_position), b = cpu.rows(n, q0.first_position, q0.n_tokens - q0.first_position);
         double num = 0, den = 0;
         for (size_t i = 0; i < a.size(); ++i) num += (double(a[i]) - double(b[i])) * (double(a[i]) - double(b[i])), den += double(a[i]) * double(a[i]);
         bk[kind_of(n)].push_back({den > 0 ? std::sqrt(num / den) : std::sqrt(num), std::atoi(n.c_str() + n.rfind('-') + 1)});
@@ -261,13 +264,17 @@ int main(int argc, char** argv) {
         const int il = std::atoi(name.c_str() + name.rfind('-') + 1);
         if (mc.recurrent[size_t(il)]) return false;
       }
-      out = bench ? q0.rows(name, bench_row % N, 1) : q0.rows(name, cur_start, cur_n);
+      out = bench ? q0.rows(name, q0.first_position + bench_row % (N - q0.first_position), 1) : q0.rows(name, cur_start, cur_n);
       return true;
     };
 
     // prefill in chunks
     const auto tp0 = std::chrono::steady_clock::now();
-    for (int64_t s = 0; s < N; s += chunk) {
+    if (q0.first_position > 0) {
+      std::printf("Q0's dumps start at position %lld: the earlier positions are not run (the DeltaNet state of the rest starts from zero, so the DeltaNet layers' numbers below are not meaningful; everything else is per position)\n", (long long)q0.first_position);
+      eng.skip(0, q0.first_position);
+    }
+    for (int64_t s = q0.first_position; s < N; s += chunk) {
       cur_start = s;
       cur_n = std::min<int64_t>(chunk, N - s);
       engine::qwen4::Chunk c;

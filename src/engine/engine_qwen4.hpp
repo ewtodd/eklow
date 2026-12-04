@@ -121,6 +121,8 @@ class Engine {
   // over the step's rows (a step of one chunk); `teacher` replaces stage results (see above).
   std::vector<float> step(const std::vector<Chunk>& chunks, const model::DumpSink* dump = nullptr, const Teacher* teacher = nullptr);
 
+  // Test only: a fresh slot continues at `pos` as if that many positions were present (the DeltaNet state stays zero, the Extras' K/V empty).
+  void skip(int slot, int64_t pos) { length_[size_t(slot)] = pos; }
   // Forgets a slot's sequence.
   void release(int slot);
   int64_t length(int slot) const { return length_[size_t(slot)]; }
