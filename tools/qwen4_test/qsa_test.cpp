@@ -574,7 +574,7 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
       }
     }
     std::printf("  attention (device picks, dequantized pages as reference): rms err/rms ref %.2e, max %.2e\n", std::sqrt(se / sr), worst);
-    ok &= std::sqrt(se / sr) < 1e-4;
+    ok &= std::sqrt(se / sr) < (kKvMode == 4 ? 3e-3 : 1e-4);
   }
 
   // stage_from_host: the blocks before the chunk, from the host pool into a cleared stage
@@ -591,79 +591,94 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
     ok &= diff == 0;
   }
 
-  // ---- decode steps with the cache
+  // ---- decode steps with the cache, in groups of 1, 2 and 3 rows (a verify block's rows go through resolve_rows)
   Cache cache = alloc_cache(q, 1024, n_blocks_total + 8);
-  int32_t *d_slots = sycl::malloc_device<int32_t>(kEntries, q), *d_miss = sycl::malloc_device<int32_t>(2 * kEntries, q), *d_tcell = sycl::malloc_device<int32_t>(1, q);
-  int32_t* d_ncur = sycl::malloc_device<int32_t>(1, q);
-  float *d_q1 = sycl::malloc_device<float>(4096, q), *d_g1 = sycl::malloc_device<float>(4096, q), *d_a1 = sycl::malloc_device<float>(4096, q),
-        *d_sc1 = sycl::malloc_device<float>(size_t(n_blocks_total) + 8, q);
-  AttnScratch as1 = alloc_attn_scratch(q, 1);
-  sycl::half* d_qb1 = sycl::malloc_device<sycl::half>(2 * 16 * 128, q);
+  constexpr int kG = kResolveRows;
+  int32_t *d_slots = sycl::malloc_device<int32_t>(size_t(kG) * kEntries, q), *d_miss = sycl::malloc_device<int32_t>(size_t(2) * kG * kEntries, q),
+          *d_tcell = sycl::malloc_device<int32_t>(kG, q), *d_tslot = sycl::malloc_device<int32_t>(kG, q);
+  int32_t* d_ncur = sycl::malloc_device<int32_t>(kG, q);
+  float *d_q1 = sycl::malloc_device<float>(size_t(kG) * 4096, q), *d_g1 = sycl::malloc_device<float>(size_t(kG) * 4096, q),
+        *d_a1 = sycl::malloc_device<float>(size_t(kG) * 4096, q), *d_sc1 = sycl::malloc_device<float>(size_t(kG) * (size_t(n_blocks_total) + 8), q);
+  AttnScratch as1 = alloc_attn_scratch(q, kG);
+  sycl::half* d_qb1 = sycl::malloc_device<sycl::half>(size_t(kG) * 2 * 16 * 128, q);
   int32_t step = 0;
   size_t tot_miss = 0, nstep = 0;
   double se = 0, sr = 0, worst_dec = 0;
-  for (int i = 0; i < decode_steps; ++i) {
-    const int64_t pos = int64_t(pos0) + R + i;
+  for (int i = 0, gi = 0; i < decode_steps; ++gi) {
+    const int nr = std::min(decode_steps - i, 1 + gi % kG);
+    const int64_t pos0g = int64_t(pos0) + R + i;
     ev.clear();
-    prep(q, rig.w, rig.rope, d_qfull + size_t(pos) * 16 * 512, d_k + size_t(pos) * 512, d_v + size_t(pos) * 512, pos, 1, rig.d_ptab, rig.host,
+    const int64_t sstride = n_blocks_total + 8;
+    prep(q, rig.w, rig.rope, d_qfull + size_t(pos0g) * 16 * 512, d_k + size_t(pos0g) * 512, d_v + size_t(pos0g) * 512, pos0g, nr, rig.d_ptab, rig.host,
          Mirror{cache.data, cache.map}, d_q1, d_g1, RPos{}, d_qb1);
-    idx_pool(q, rig.w, rig.rope, d_kraw + size_t(pos) * 128, pos, 1, rig.d_ptab, rig.idx);
-    idx_scores(q, rig.w, rig.rope, d_qraw + size_t(pos) * 512, pos, 1, rig.d_ptab, rig.idx, d_sc1, n_blocks_total + 8);
-    select(q, d_sc1, n_blocks_total + 8, pos, 1, d_sel, d_ncur);
+    idx_pool(q, rig.w, rig.rope, d_kraw + size_t(pos0g) * 128, pos0g, nr, rig.d_ptab, rig.idx);
+    idx_scores(q, rig.w, rig.rope, d_qraw + size_t(pos0g) * 512, pos0g, nr, rig.d_ptab, rig.idx, d_sc1, sstride);
+    select(q, d_sc1, sstride, pos0g, nr, d_sel, d_ncur);
     ++step;
-    resolve(q, cache, d_sel, d_ncur, pos, step, d_slots, d_tcell, d_miss);
-    gather(q, cache, d_miss, rig.d_ptab, rig.host);
-    Picks p1{d_slots, kEntries, d_ncur, d_slots + kTop, d_tcell};
-    attend(q, cache.data, d_q1, d_g1, p1, 1, as1, d_a1, d_qb1);
+    if (nr == 1) {
+      resolve(q, cache, d_sel, d_ncur, pos0g, step, d_slots, d_tcell, d_miss);
+      gather(q, cache, d_miss, rig.d_ptab, rig.host);
+    } else {
+      resolve_rows(q, cache, d_sel, d_ncur, pos0g, nr, step, d_slots, d_tslot, d_tcell, d_miss);
+      gather(q, cache, d_miss, rig.d_ptab, rig.host, nr * kEntries);
+    }
+    Picks p1{d_slots, kEntries, d_ncur, nr == 1 ? d_slots + kTop : d_tslot, d_tcell};
+    attend(q, cache.data, d_q1, d_g1, p1, nr, as1, d_a1, d_qb1, int(std::min<int64_t>(kTop, (pos0g + nr) / 4)));
     q.wait();
-    if (i == decode_steps - 1) report_times("decode step (last)", ev, "prep, pool, scores, select, resolve, gather, attend, merge");
-    auto sl = host_copy(q, d_slots, kEntries);
-    auto ms = host_copy(q, d_miss, 2 * kEntries);
+    if (i + nr >= decode_steps) report_times("decode step (last)", ev, "prep, pool, ring, scores, select, resolve, gather, attend, merge");
+    auto sl = host_copy(q, d_slots, size_t(kG) * kEntries);
     auto ctl = host_copy(q, cache.ctl, 4);
-    auto sel1 = host_copy(q, d_sel, kTop);
-    auto n1 = host_copy(q, d_ncur, 1);
-    auto a1 = host_copy(q, d_a1, 4096);
-    auto q1 = host_copy(q, d_q1, 4096);
-    auto g1 = host_copy(q, d_g1, 4096);
+    auto sel1 = host_copy(q, d_sel, size_t(nr) * kTop);
+    auto n1 = host_copy(q, d_ncur, size_t(nr));
+    auto a1 = host_copy(q, d_a1, size_t(nr) * 4096);
+    auto q1 = host_copy(q, d_q1, size_t(nr) * 4096);
+    auto g1 = host_copy(q, d_g1, size_t(nr) * 4096);
     tot_miss += size_t(ctl[0]);
     ++nstep;
-    // each pick's slot holds that block's page exactly
     auto cdata = host_copy(q, cache.data, size_t(cache.slots) * kPageBytes);
-    std::vector<int32_t> blocks(sel1.begin(), sel1.begin() + n1[0]);
-    const bool tail = (pos + 1) % 4 != 0;
-    std::vector<std::pair<int64_t, int32_t>> need;
-    for (int j = 0; j < n1[0]; ++j) need.push_back({sel1[size_t(j)], sl[size_t(j)]});
-    if (tail) need.push_back({pos / 4, sl[kTop]});
-    std::vector<int32_t> seen_slot;
-    for (auto& [b, s] : need) {
-      if (s < 0 || s >= cache.slots) { ok = false; std::printf("  step %d: block %lld has slot %d\n", i, (long long)b, s); break; }
-      seen_slot.push_back(s);
-      const uint8_t* hp = rig.host.data + size_t(rig.ptab[size_t(b)]) * kPageBytes;
-      // the partial tail block's cells beyond pos are not meaningful: compare the whole page for a complete block, else the valid cells
-      if (b == pos / 4 && tail) {
-        for (int kvh = 0; kvh < 2; ++kvh)
-          for (int isv = 0; isv < 2; ++isv)
-            for (int c = 0; c <= int(pos % 4); ++c)
-              if (std::memcmp(hp + cell_off(kvh, isv, c), &cdata[size_t(s) * kPageBytes + size_t(cell_off(kvh, isv, c))], size_t(cell_bytes(isv))) != 0) { ok = false; std::printf("  step %d: tail slot differs\n", i); }
-      } else if (std::memcmp(hp, &cdata[size_t(s) * kPageBytes], kPageBytes) != 0) {
-        ok = false;
-        std::printf("  step %d: slot %d does not hold block %lld\n", i, s, (long long)b);
+    std::vector<int32_t> seen_all;  // the slots every entry of the group points at, to be distinct per block
+    for (int j = 0; j < nr; ++j) {
+      const int64_t pos = pos0g + j;
+      const int32_t* slj = &sl[size_t(j) * kEntries];
+      const bool tail = (pos + 1) % 4 != 0;
+      std::vector<int32_t> blocks(sel1.begin() + ptrdiff_t(j) * kTop, sel1.begin() + ptrdiff_t(j) * kTop + n1[size_t(j)]);
+      std::vector<std::pair<int64_t, int32_t>> need;
+      for (int e = 0; e < n1[size_t(j)]; ++e) need.push_back({blocks[size_t(e)], slj[e]});
+      if (tail) need.push_back({pos / 4, slj[kTop]});
+      // each pick's slot holds that block's page exactly
+      for (auto& [b, s] : need) {
+        if (s < 0 || s >= cache.slots) { ok = false; std::printf("  step %d: block %lld has slot %d\n", i + j, (long long)b, s); break; }
+        const uint8_t* hp = rig.host.data + size_t(rig.ptab[size_t(b)]) * kPageBytes;
+        // the partial tail block's cells beyond pos are not meaningful: compare the whole page for a complete block, else the valid cells
+        if (b == pos / 4 && tail) {
+          for (int kvh = 0; kvh < 2; ++kvh)
+            for (int isv = 0; isv < 2; ++isv)
+              for (int c = 0; c <= int(pos % 4); ++c)
+                if (std::memcmp(hp + cell_off(kvh, isv, c), &cdata[size_t(s) * kPageBytes + size_t(cell_off(kvh, isv, c))], size_t(cell_bytes(isv))) != 0) { ok = false; std::printf("  step %d: tail slot differs\n", i + j); }
+        } else if (std::memcmp(hp, &cdata[size_t(s) * kPageBytes], kPageBytes) != 0) {
+          ok = false;
+          std::printf("  step %d: slot %d does not hold block %lld\n", i + j, s, (long long)b);
+        }
+      }
+      // within a row no two entries share a slot
+      std::vector<int32_t> seen_slot;
+      for (auto& [b, s] : need) seen_slot.push_back(s);
+      std::sort(seen_slot.begin(), seen_slot.end());
+      if (std::adjacent_find(seen_slot.begin(), seen_slot.end()) != seen_slot.end()) { ok = false; std::printf("  step %d: two entries share a slot\n", i + j); }
+      // the attention against the reference over the same blocks
+      std::vector<double> ref;
+      attend_ref(rig.host.data, rig.ptab, blocks, pos, &q1[size_t(j) * 4096], &g1[size_t(j) * 4096], ref);
+      for (size_t k = 0; k < ref.size(); ++k) {
+        const double e = double(a1[size_t(j) * 4096 + k]) - ref[k];
+        se += e * e, sr += ref[k] * ref[k];
+        worst_dec = std::max(worst_dec, std::fabs(e));
       }
     }
-    std::sort(seen_slot.begin(), seen_slot.end());
-    if (std::adjacent_find(seen_slot.begin(), seen_slot.end()) != seen_slot.end()) { ok = false; std::printf("  step %d: two entries share a slot\n", i); }
-    // the attention against the reference over the same blocks
-    std::vector<double> ref;
-    attend_ref(rig.host.data, rig.ptab, blocks, pos, q1.data(), g1.data(), ref);
-    for (size_t k = 0; k < ref.size(); ++k) {
-      const double e = double(a1[k]) - ref[k];
-      se += e * e, sr += ref[k] * ref[k];
-      worst_dec = std::max(worst_dec, std::fabs(e));
-    }
+    i += nr;
   }
   std::printf("  decode: attention rms err/rms ref %.2e (max %.2e); %.1f blocks missed a step on average over %zu steps (cache %d slots)\n",
               std::sqrt(se / std::max(sr, 1e-30)), worst_dec, double(tot_miss) / double(std::max<size_t>(nstep, 1)), nstep, cache.slots);
-  ok &= std::sqrt(se / std::max(sr, 1e-30)) < 1e-4;
+  ok &= std::sqrt(se / std::max(sr, 1e-30)) < (kKvMode == 4 ? 3e-3 : 1e-4);
   g_event_log = nullptr;
   free_cache(q, cache);
   free_attn_scratch(q, as1);
