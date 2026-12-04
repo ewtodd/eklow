@@ -514,6 +514,7 @@ int main(int argc, char** argv) {
   int64_t draft_full_context = 0;  // a plain draft's full-attention layer: positions per slot it keeps (0: the draft code's 32,768)
   int draft_sliding_causal = -1;   // -1 the draft's own, 0 or 1: to measure the difference (Dflash2::Options::sliding_causal)
   int port = 8081, slots = 2, embed_port = 8082;
+  int64_t group = 0;  // --group N: a lone Qwen 4 prefill runs layer-major chunks of up to N tokens (default 16,384; <= batch: off)
   int64_t ctx = 0, batch = 0, chunk = 0;  // 0: the model's default (Bolt 2,048 and 65,536, Qwen 4 2,048 and 262,144)
   // Qwen 4's experts: the routing profile that ranks them for the card, the card memory left free after them, and the CPU
   // pool that runs the cold ones.
@@ -547,6 +548,7 @@ int main(int argc, char** argv) {
     else if (a == "--ctx") ctx = std::atoll(next().c_str());
     else if (a == "--batch") batch = std::atoll(next().c_str());
     else if (a == "--chunk") chunk = std::atoll(next().c_str());
+    else if (a == "--group") group = std::atoll(next().c_str());
     else if (a == "--embed-model") embed_path = next();
     else if (a == "--embed-port") embed_port = std::atoi(next().c_str());
     else if (a == "--embed-alias") embed_alias = next();
@@ -848,6 +850,7 @@ int main(int argc, char** argv) {
       qcfg.max_ctx = max_ctx;
       qcfg.max_batch = batch;
       qcfg.max_chunk = chunk;
+      qcfg.max_group = group > 0 ? group : (qwen4 ? 16384 : 0);
       qcfg.max_logits = std::max<int64_t>(slots, 4);
       qcfg.expert_profile = expert_profile;
       qcfg.card_margin_bytes = uint64_t(card_margin_mib >= 0 ? card_margin_mib : 384) << 20;
@@ -861,6 +864,7 @@ int main(int argc, char** argv) {
       sc.max_snapshots = snapshots;
       sc.mtp_k = mtp ? mtp_k : 0;
       sc.snapshot_every = snapshot_positions;
+      sc.max_group = qcfg.max_group;
       if (qvision && qvision->n_embd() != qeng->model().n_embd)
         throw std::runtime_error(mmproj_path + ": projects to " + std::to_string(qvision->n_embd()) + " but the model's width is " + std::to_string(qeng->model().n_embd));
       qsched = std::make_unique<serve::qwen4::Scheduler>(*qeng, *qtok, sc);

@@ -96,6 +96,7 @@ std::vector<float> as_f32(const gguf::Tensor& t) {
 Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, std::unique_ptr<Extras> extras)
     : q_(q), c_(cfg), cfg_(m.config()), m_(m), extras_(extras ? std::move(extras) : missing_extras()) {
   if (c_.max_chunk > c_.max_batch) throw std::runtime_error("qwen4 engine: max_chunk above max_batch");
+  if (c_.max_group < c_.max_batch) c_.max_group = c_.max_batch;
   if (c_.n_slots < 1 || c_.n_slots > 8) throw std::runtime_error("qwen4 engine: 1 to 8 slots");
   const int64_t NLt = cfg_.n_layer + (c_.mtp ? 1 : 0);  // the trunk and, with Config::mtp, the MTP block as layer n_layer
   const int64_t E = cfg_.n_embd, H = cfg_.n_head, HK = cfg_.n_head_kv, D = cfg_.head_dim, NL = cfg_.n_layer, B = c_.max_batch;
@@ -241,7 +242,8 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   q_.wait();
 
   // Workspace.
-  x_ = dev(B * HCD);
+  const int64_t G = c_.max_group;  // rows of a layer-major group: the streams and the step's index arrays hold all of them
+  x_ = dev(G * HCD);
   xalt_ = dev(kFuseRows * HCD);
   if (const char* v = std::getenv("EKLOW_MTP_VOCAB")) c_.mtp_vocab = std::atoll(v);  // experiments: the draft's head over the first N ids
   if (const char* o = std::getenv("EKLOW_Q4_OPT")) {
@@ -287,12 +289,12 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   rows_ = dev(c_.max_logits * (HCD + E));
   logits_ = dev(c_.max_logits * cfg_.n_vocab);
   sh_gu_ = dev(xmx::kFp16Rows * 2 * cfg_.n_ff_shexp);
-  for (auto [p, n] : {std::pair{&ids_, B * cfg_.n_expert_used}, {&tok_, B}, {&slot_, B}, {&pos_, B}, {&pos3_, 3 * B}, {&lrows_, c_.max_logits}}) {
+  for (auto [p, n] : {std::pair{&ids_, B * cfg_.n_expert_used}, {&tok_, G}, {&slot_, G}, {&pos_, G}, {&pos3_, 3 * G}, {&lrows_, c_.max_logits}}) {
     *p = sycl::malloc_device<int32_t>(size_t(n), q_);
     if (!*p) throw std::runtime_error("qwen4 engine: out of device memory");
     owned_.push_back(*p);
   }
-  up_host_ = sycl::malloc_host<int32_t>(size_t(5 * B + c_.max_logits), q_);
+  up_host_ = sycl::malloc_host<int32_t>(size_t(5 * G + c_.max_logits), q_);
   if (!up_host_) throw std::runtime_error("qwen4 engine: out of pinned host memory");
   owned_.push_back(up_host_);
   act_ = xmx::alloc_activations(q_, B, std::max<int64_t>({E, HD, INNER}));
@@ -644,7 +646,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     if (c.slot < 0 || c.slot >= c_.n_slots) throw std::runtime_error("qwen4 engine: bad slot");
     if (c.start_pos != length_[size_t(c.slot)] + in_step[size_t(c.slot)]) throw std::runtime_error("qwen4 engine: chunk does not continue its slot");
     const int64_t n = int64_t(c.tokens.size());
-    if (n > c_.max_chunk) throw std::runtime_error("qwen4 engine: chunk longer than max_chunk");
+    if (n > std::max(c_.max_chunk, c_.max_group)) throw std::runtime_error("qwen4 engine: chunk longer than max_chunk");
     if (n == 0) continue;
     try {
       model::check_image_spans(c.images, n);
@@ -675,9 +677,15 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     rows.n += n;
     in_step[size_t(c.slot)] += n;
   }
-  const int64_t T = rows.n, R = int64_t(logit_rows.size());
+  int64_t T = rows.n;  // the rows the layers work on: the step's, or one sub-batch of a layer-major group
+  const int64_t T_all = T, R = int64_t(logit_rows.size());
+  // A group: one chunk (no images, verify rows, dumps or teacher) longer than max_batch runs layer-major in sub-batches of at most max_batch rows
+  const bool group = T_all > c_.max_batch;
+  if (group && (chunks.size() != 1 || chunks[0].verify || !chunks[0].images.empty() || dump || teacher || T_all > c_.max_group)) throw std::runtime_error("qwen4 engine: step larger than max_batch");
+  if (!group)
+    for (const auto& c : chunks)
+      if (int64_t(c.tokens.size()) > c_.max_chunk) throw std::runtime_error("qwen4 engine: chunk longer than max_chunk");
   if (T == 0) return {};
-  if (T > c_.max_batch) throw std::runtime_error("qwen4 engine: step larger than max_batch");
   if (R > c_.max_logits) throw std::runtime_error("qwen4 engine: too many logits rows");
   if ((dump || teacher) && chunks.size() > 1) throw std::runtime_error("qwen4 engine: dumps and teachers take steps of one chunk");
   // room in the pool for the rows, or PoolFull with nothing changed
@@ -689,15 +697,14 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       if (mtp_fresh_[size_t(sp.slot)]) mtp_ok_[size_t(sp.slot)] = 0;  // the previous step was never fed: the draft's cells have a gap
       mtp_fresh_[size_t(sp.slot)] = 1;
     }
-  for (const auto& sp : rows.chunks) {
-    // a slot with accepted rows replays them first (the step applies the previous verify block's accept); a verify block leaves its rows pending
-    gslots.push_back(gbook_[size_t(sp.slot)].next(sp.slot, int32_t(sp.row0), int32_t(sp.n), accepted_[size_t(sp.slot)] >= 0 ? int32_t(accepted_[size_t(sp.slot)]) : -1,
-                                                  sp.verify ? 0 : -1, c_.max_pending));
-    accepted_[size_t(sp.slot)] = -1;
-    pending_[size_t(sp.slot)] = sp.verify ? sp.n : 0;
-  }
-
-  // the step's arrays go up through pinned memory and a copying kernel
+  // The step's sub-batches: one (everything, as one step), or for a group the chunk's rows cut into pieces of at most max_batch, each its own Rows (a chunk of one
+  // slot at its own positions), arrays on the card (at its row offset in the group's) and DeltaNet plan; the layers run over each in turn.
+  struct Sub {
+    int64_t r0 = 0, n = 0;
+    Rows rows;
+    gdn::Plan plan;
+  };
+  std::vector<Sub> subs;
   {
     std::vector<kcopy::Seg> segs;
     size_t used = 0;
@@ -707,27 +714,56 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       segs.push_back({dst, up_host_ + used, uint32_t(words)});
       used += words;
     };
-    std::vector<int32_t>& p3 = rows.rpos;
-    p3.assign(size_t(3 * T), 0);
-    {
-      int64_t at = 0;
-      for (const auto& rc : rpos_chunks) {
-        const int64_t n = int64_t(rc.size() / 3);
-        for (int64_t k = 0; k < 3; ++k) std::copy(rc.begin() + k * n, rc.begin() + (k + 1) * n, p3.begin() + k * T + at);
-        at += n;
+    const int64_t nsub = group ? (T_all + c_.max_batch - 1) / c_.max_batch : 1;
+    const int slot0 = rows.chunks[0].slot;
+    for (int64_t k = 0; k < nsub; ++k) {
+      Sub sb;
+      sb.r0 = T_all * k / nsub;
+      sb.n = T_all * (k + 1) / nsub - sb.r0;
+      if (group) {
+        const int64_t r0 = sb.r0, n = sb.n;
+        sb.rows.n = n;
+        sb.rows.token.assign(rows.token.begin() + r0, rows.token.begin() + r0 + n);
+        sb.rows.slot.assign(rows.slot.begin() + r0, rows.slot.begin() + r0 + n);
+        sb.rows.pos.assign(rows.pos.begin() + r0, rows.pos.begin() + r0 + n);
+        sb.rows.chunks.push_back({slot0, 0, n, chunks[0].start_pos + r0, false});
+        sb.rows.rpos.resize(size_t(3 * n));
+        for (int64_t c3 = 0; c3 < 3; ++c3) std::copy(rpos_chunks[0].begin() + c3 * T_all + r0, rpos_chunks[0].begin() + c3 * T_all + r0 + n, sb.rows.rpos.begin() + c3 * n);
+      } else {
+        sb.rows = rows;
+        sb.rows.rpos.assign(size_t(3 * T_all), 0);
+        int64_t at = 0;
+        for (const auto& rc : rpos_chunks) {
+          const int64_t n = int64_t(rc.size() / 3);
+          for (int64_t c3 = 0; c3 < 3; ++c3) std::copy(rc.begin() + c3 * n, rc.begin() + (c3 + 1) * n, sb.rows.rpos.begin() + c3 * T_all + at);
+          at += n;
+        }
       }
+      // a slot with accepted rows replays them first (the step applies the previous verify block's accept); a verify block leaves its rows pending
+      std::vector<gdn::SlotStep> gs;
+      for (const auto& sp : sb.rows.chunks) {
+        gs.push_back(gbook_[size_t(sp.slot)].next(sp.slot, int32_t(sp.row0), int32_t(sp.n), accepted_[size_t(sp.slot)] >= 0 ? int32_t(accepted_[size_t(sp.slot)]) : -1,
+                                                  sp.verify ? 0 : -1, c_.max_pending));
+        accepted_[size_t(sp.slot)] = -1;
+        pending_[size_t(sp.slot)] = sp.verify ? sp.n : 0;
+      }
+      const int64_t r0 = sb.r0, n = sb.n;
+      put(tok_ + r0, sb.rows.token.data(), size_t(n));
+      put(slot_ + r0, sb.rows.slot.data(), size_t(n));
+      std::vector<int32_t> p32(size_t(n));
+      for (int64_t i = 0; i < n; ++i) p32[size_t(i)] = int32_t(sb.rows.pos[size_t(i)]);
+      put(pos_ + r0, p32.data(), size_t(n));
+      put(pos3_ + 3 * r0, sb.rows.rpos.data(), size_t(3 * n));
+      sb.rows.slot_dev = slot_ + r0;
+      sb.rows.pos_dev = pos_ + r0;
+      sb.rows.rpos_dev = pos3_ + 3 * r0;
+      sb.plan = gdn::make_plan(q_, gs);
+      subs.push_back(std::move(sb));
     }
-    put(tok_, rows.token.data(), size_t(T));
-    put(slot_, rows.slot.data(), size_t(T));
-    put(pos_, pos32.data(), size_t(T));
-    put(pos3_, p3.data(), size_t(3 * T));
     put(lrows_, logit_rows.data(), size_t(R));
     for (size_t i = 0; i < segs.size(); i += kcopy::kMaxSegs) kcopy::copy_segs(q_, segs.data() + i, int(std::min<size_t>(segs.size() - i, kcopy::kMaxSegs)));
   }
-  rows.slot_dev = slot_;
-  rows.pos_dev = pos_;
-  rows.rpos_dev = pos3_;
-  gdn::Plan plan = gdn::make_plan(q_, gslots);
+  gdn::Plan plan = subs[0].plan;
 
   auto emit = [&](const std::string& name, const float* p, std::vector<int64_t> ne) {
     if (!dump || !dump->wants(name)) return;
@@ -766,19 +802,23 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   // The embeddings: the rows' values (ggml's dequantization of the table's rows, on the host), then the hc streams.
   {
     const uint64_t rb = embd_->nbytes / embd_->ne[1];
-    for (int64_t t = 0; t < T; ++t) {
-      if (rows.token[size_t(t)] < 0 || rows.token[size_t(t)] >= V) throw std::runtime_error("qwen4 engine: token id out of range");
-      model::dequantize_row(embd_->type, embd_->data + uint64_t(rows.token[size_t(t)]) * rb, E, emb_host_ + t * E);
-    }
-    {  // an image's rows stand in for the lookups of its span (llama.cpp feeds them unscaled, as it does the token rows)
-      int64_t row = 0;
-      for (const auto& c : chunks) {
-        for (const model::ImageRows& im : c.images) std::memcpy(emb_host_ + (row + im.offset) * E, im.rows, size_t(im.n * E) * sizeof(float));
-        row += int64_t(c.tokens.size());
+    for (size_t ks = 0; ks < subs.size(); ++ks) {
+      const Sub& sb = subs[ks];
+      for (int64_t t = 0; t < sb.n; ++t) {
+        if (sb.rows.token[size_t(t)] < 0 || sb.rows.token[size_t(t)] >= V) throw std::runtime_error("qwen4 engine: token id out of range");
+        model::dequantize_row(embd_->type, embd_->data + uint64_t(sb.rows.token[size_t(t)]) * rb, E, emb_host_ + t * E);
       }
+      {  // an image's rows stand in for the lookups of its span (llama.cpp feeds them unscaled, as it does the token rows)
+        int64_t row = 0;
+        for (const auto& c : chunks) {
+          for (const model::ImageRows& im : c.images) std::memcpy(emb_host_ + (row + im.offset) * E, im.rows, size_t(im.n * E) * sizeof(float));
+          row += int64_t(c.tokens.size());
+        }
+      }
+      kcopy::copy(q_, e0_, emb_host_, size_t(sb.n * E) * sizeof(float));
+      eklow::qwen4::replicate_streams(q_, e0_, sb.n, E, HC, x_ + sb.r0 * HC * E);
+      if (subs.size() > 1) q_.wait();  // the next sub-batch's rows overwrite the pinned buffer the copying kernel reads
     }
-    kcopy::copy(q_, e0_, emb_host_, size_t(T * E) * sizeof(float));
-    eklow::qwen4::replicate_streams(q_, e0_, T, E, HC, x_);
     emit("model.input_embed", e0_, {E, T});
     emit("hc_init", x_, {E, HC, T});
   }
@@ -828,6 +868,11 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   };
   for (int il = 0; il < NL; ++il) {
     const Layer& L = layers_[size_t(il)];
+    for (size_t ks = 0; ks < subs.size(); ++ks) {
+      if (subs.size() > 1) {
+        const Sub& sub = subs[ks];
+        T = sub.n, rows = sub.rows, plan = sub.plan, xc = x_ + sub.r0 * HC * E;
+      }
     // ---- the token mixer
     const bool forced_mix = has_teacher(nm("hc_mixed", il));
     if (cfg_.is_ple[size_t(il)] && !forced_mix) {
@@ -884,8 +929,8 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     }
     mark("attn");
     if (fuse) pend = o_;
-    else if (!forced(nm("hc_combine", il), x_, T * HC * E)) extras_->hc_combine(q_, o_, inj_, T, x_);
-    emit(nm("hc_combine", il), x_, {E, HC, T});
+    else if (!forced(nm("hc_combine", il), xc, T * HC * E)) extras_->hc_combine(q_, o_, inj_, T, xc);
+    emit(nm("hc_combine", il), xc, {E, HC, T});
     mark("hc_combine");
 
     // ---- the FFN
@@ -914,18 +959,20 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     if (cold_cpu && !(opt_.route_pack && E % 256 == 0)) packed = ik::pack_host(q_, ids_, wts_, cur_, T, NU, E, hids_, hw_, hx_);
     const float* cold_rows = nullptr;
     if (cold_card) {
-      const auto tw0 = std::chrono::steady_clock::now();
-      const sycl::event staged = staged_.get();
-      stage_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
-      q_.ext_oneapi_submit_barrier({staged});
+      if (ks == 0) {  // the layer's cold set is staged once for every sub-batch
+        const auto tw0 = std::chrono::steady_clock::now();
+        const sycl::event staged = staged_.get();
+        stage_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+        q_.ext_oneapi_submit_barrier({staged});
+      }
       moe::Layer cs = L.cold_set;
       moe::rebase(q_, cs, staging_[cur_b]);
       moe::ffn(q_, cs, cur_, T, ids_, wts_, NU, 0.0f, 0.0f, *moe_scratch_, L.experts.base ? e0_ : fm_);
       used_[cur_b] = q_.ext_oneapi_submit_barrier();
       cold_rows = L.experts.base ? e0_ : nullptr;
-      // the next layer's cold set into the other region, while this one's experts run
-      start_stage(il + 1, 1 - cur_b);
-      cur_b = 1 - cur_b;
+      // the next layer's cold set into the other region, while this layer's sub-batches run
+      if (ks == 0) start_stage(il + 1, 1 - cur_b);
+      if (ks + 1 == subs.size()) cur_b = 1 - cur_b;
       mark("moe_cold");
     }
     if (L.experts.base) moe::ffn(q_, L.experts, cur_, T, ids_, wts_, NU, 0.0f, 0.0f, *moe_scratch_, fm_, cold_rows);
@@ -954,15 +1001,16 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     emit(nm("ffn_out", il), f_, {E, T});
     mark("shared");
     if (fuse) pend = f_;
-    else if (!forced(nm("l_last", il), x_, T * HC * E)) extras_->hc_combine(q_, f_, inj_, T, x_);
-    if (tap_) tap_(il, x_, rows);
-    emit(nm("l_last", il), x_, {E, HC, T});
+    else if (!forced(nm("l_last", il), xc, T * HC * E)) extras_->hc_combine(q_, f_, inj_, T, xc);
+    if (tap_) tap_(il, xc, rows);
+    emit(nm("l_last", il), xc, {E, HC, T});
     mark("hc_combine");
+    }  // the sub-batches
   }
   if (pend) extras_->hc_combine_to(q_, xc, pend, inj_, T, x_);  // the last layer's combine, into x_ whichever buffer the streams are in
   const auto t_submitted = std::chrono::steady_clock::now();
   q_.wait();
-  gdn::free_plan(q_, plan);
+  for (Sub& sb : subs) gdn::free_plan(q_, sb.plan);
   (void)t_work0;
   // EKLOW_PLACEMENT_LOG: the card's lowest free memory after a step (what the driver and the kernels took after the experts' placement)
   if (static const bool mem_track = std::getenv("EKLOW_PLACEMENT_LOG") != nullptr; mem_track) {
@@ -1001,7 +1049,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     cold_wait_ms_ = cold_cpu_ms_ = 0;
   }
   if (step_timing)
-    std::fprintf(stderr, "step: %lld tokens in %.2f ms (waiting for staged cold sets %.1f ms)\n", (long long)T, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count(), stage_wait_ms);
+    std::fprintf(stderr, "step: %lld tokens in %.2f ms (waiting for staged cold sets %.1f ms)\n", (long long)T_all, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count(), stage_wait_ms);
   return out;
 }
 

@@ -83,6 +83,7 @@ struct SchedulerConfig {
   int mtp_k = 0;  // drafted tokens a verify round from the model's own MTP head (0: plain decode; the engine's Config::mtp must be on)
   int max_snapshots = 8;          // kept snapshots (each ~68 MB of pinned host memory)
   int64_t snapshot_every = 16384;  // positions between a long prompt's snapshots
+  int64_t max_group = 0;  // a lone prefilling request with no images may take chunks of up to this many tokens in a step (the engine's Config::max_group; 0: off)
 };
 
 class Scheduler {

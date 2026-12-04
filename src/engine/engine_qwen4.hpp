@@ -51,6 +51,9 @@ struct Config {
   int64_t max_ctx = 262144;  // positions a slot may hold (the K/V pool is the Extras')
   int64_t max_batch = 2048;  // tokens per step
   int64_t max_chunk = 2048;  // tokens per chunk
+  // A step of one chunk of up to this many tokens (no images, no dumps) runs layer-major in sub-batches of max_batch rows: each layer over every sub-batch before the next,
+  // so that a layer's cold set is staged once for the whole chunk (DECISIONS 2026-12-04, qwen4/opt-prefill). 0: max_batch (off). The streams of all its rows live on the card.
+  int64_t max_group = 0;
   int64_t max_logits = 64;   // logits rows per step
   // The routing profile (JSON {"decode": [layer][expert] counts}); empty: every layer's first experts by id, evenly, as many as
   // fit. Experts_per_layer >= 0 (without a profile) puts that many of each layer on the card (-1: as many as fit).
