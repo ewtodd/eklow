@@ -1,5 +1,5 @@
 # tf_accept_qwen4.py: teacher-forced acceptance of RadixArk's Qwen 4 draft on the target's real hidden states (q0's dump of
-# the last rows of a prompt: hc_combine-N [rows][4][2048]), per way of taking the draft's features from the four hyper-connection
+# the last rows of a prompt: l_last-N [rows][4][2048] (the residual after layer N)), per way of taking the draft's features from the four hyper-connection
 # streams (mean, one stream) and per block mask (causal or not inside the block). At each anchor p the draft's greedy path
 # (model.py's CandidateSelector.select) is compared with the text that follows; the score is the mean accepted prefix + 1.
 #   python3 -I tf_accept_qwen4.py DRAFT_HF_DIR TARGET_GGUF FWD_DIR OUT_JSON [STRIDE]
@@ -25,7 +25,7 @@ def emb_rows(rs):
 head = torch.nn.Linear(2048, head_w.shape[0], bias=False); head.weight = torch.nn.Parameter(head_w, requires_grad=False)
 sd = {(k + ".weight" if k.startswith("candidate_selector.") and k.endswith("codebook") else k): v.float() for k, v in load_file(f"{draft_dir}/model.safetensors").items()}
 layers = cfg["dflash_config"]["target_layer_ids"]
-hc = {l: np.fromfile(f"{fwd}/hc_combine-{l}.f32", dtype=np.float32).reshape(rows, 4, 2048) for l in layers}
+hc = {l: np.fromfile(f"{fwd}/l_last-{l}.f32", dtype=np.float32).reshape(rows, 4, 2048) for l in layers}
 mask_id = cfg["dflash_config"]["mask_token_id"]
 B = 8
 res = {}

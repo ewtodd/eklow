@@ -530,7 +530,7 @@ int cmd_time(const Args& a) {
   return 0;
 }
 
-// taps: dflash::mean_streams on q0's hc_combine-N dumps ([rows][4][2048], --ref DIR is the dump's directory, --oracle DIR holds the
+// taps: dflash::mean_streams on q0's l_last-N dumps ([rows][4][2048], --ref DIR is the dump's directory, --oracle DIR holds the
 // l_out-N.f32 that tools/dflash_test/qwen4_features.py wrote from them with numpy) for the draft's five layers, into one feature
 // row block as the engine will build it: must equal numpy's mean.
 int cmd_taps(const Args& a) {
@@ -542,7 +542,7 @@ int cmd_taps(const Args& a) {
   float *src = sycl::malloc_device<float>(size_t(rows) * 4 * E, q), *out = sycl::malloc_device<float>(size_t(rows) * F, q);
   double worst = 0;
   for (size_t j = 0; j < cfg.target_layers.size(); ++j) {
-    const auto hc = read_f32(a.ref + "/hc_combine-" + std::to_string(cfg.target_layers[j]) + ".f32", size_t(rows) * 4 * E);
+    const auto hc = read_f32(a.ref + "/l_last-" + std::to_string(cfg.target_layers[j]) + ".f32", size_t(rows) * 4 * E);
     q.memcpy(src, hc.data(), hc.size() * 4).wait();
     dflash::mean_streams(q, src, rows, 4, E, out, F, int64_t(j) * E);
   }
