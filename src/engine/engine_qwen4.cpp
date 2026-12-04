@@ -750,7 +750,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       const int64_t r0 = sb.r0, n = sb.n;
       put(tok_ + r0, sb.rows.token.data(), size_t(n));
       put(slot_ + r0, sb.rows.slot.data(), size_t(n));
-      std::vector<int32_t> p32(size_t(n));
+      std::vector<int32_t> p32(static_cast<size_t>(n), 0);
       for (int64_t i = 0; i < n; ++i) p32[size_t(i)] = int32_t(sb.rows.pos[size_t(i)]);
       put(pos_ + r0, p32.data(), size_t(n));
       put(pos3_ + 3 * r0, sb.rows.rpos.data(), size_t(3 * n));
