@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The host reference on the real Qwen 4 35B-A3B against Q0 (llama.cpp 59b71652, CUDA) and the CPU backend's band.
 #
-#   tools/ref_host/check_real.sh NAME...        (short, tools; run under `nix develop`, nice 19, 8 threads)
+#   QWEN4_GGUF=FIRST_SHARD tools/ref_host/check_real.sh NAME...   (short, tools; run under `nix develop`, nice 19, 8 threads)
 #
 # For each prompt, with Q0 in ~/Software/eklow-data/qwen4/q0 (fwd/NAME = CUDA, cpu/NAME = llama.cpp's CPU backend, made
 # by q0.sh with Q0_NGL=0 Q0_FWD=cpu Q0_GEN=0) and the host's dumps in ~/Software/eklow-data/qwen4/host:
@@ -14,7 +14,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 data=$HOME/Software/eklow-data/qwen4
 q0=$data/q0 host=$data/host
-gguf=$HOME/Software/fiona-replay-test/4090/gguf/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+gguf=${QWEN4_GGUF:?set QWEN4_GGUF to the first shard of Qwen4-35B-A3B-UD-Q4_K_M, unsloth rev 85a51187}
 export OMP_NUM_THREADS=8
 tensors="model.input_embed,hc_init,ple_embd,ple_gate-,ple_gated_value-,ple_conv_out-,hc_combine-,l_last-,hc_mixed-,hc_gate-,hc_inject-"
 tensors+=",linear_attn_out-,attn_output-,indexer_top_k-,ffn_moe_topk-,ffn_moe_weights_norm-,ffn_moe_logits-,ffn_moe_out-"

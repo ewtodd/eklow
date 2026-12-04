@@ -4,12 +4,12 @@
 # Q0's long run is --fast (flash attention, f16 K/V, and llama.cpp's matmuls offloaded to the card even with --ngl 0, so
 # there is no CPU band for it). Run under `nix develop`; about 4 minutes a run on 8 threads at nice 19.
 #
-#   tools/ref_host/check_long.sh
+#   QWEN4_GGUF=FIRST_SHARD tools/ref_host/check_long.sh
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 data=$HOME/Software/eklow-data/qwen4
 q0=$data/q0 host=$data/host
-gguf=$HOME/Software/fiona-replay-test/4090/gguf/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+gguf=${QWEN4_GGUF:?set QWEN4_GGUF to the first shard of Qwen4-35B-A3B-UD-Q4_K_M, unsloth rev 85a51187}
 export OMP_NUM_THREADS=8
 tensors="hc_init,ple_embd,hc_combine-,l_last-,hc_mixed-,linear_attn_out-,attn_output-,indexer_top_k-,ffn_moe_topk-,ffn_moe_out-,ffn_out-"
 for mode in "long-4" "long-4-emu --emulate-cpu-quant"; do
