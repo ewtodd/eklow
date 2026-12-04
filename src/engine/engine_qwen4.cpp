@@ -714,6 +714,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   // Prefill's cold sets on the card: the first cold layer's set is staged now, each one's successor while it runs (start_stage)
   const bool card_cold = stage_cold_ && T > cold_card_min_;
   int cur_b = 0;
+  double stage_wait_ms = 0;
   auto start_stage = [&](int from, int b) {
     for (int l2 = from; l2 < NL; ++l2) {
       const Layer& S = layers_[size_t(l2)];
@@ -806,7 +807,9 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     if (cold_cpu) packed = ik::pack_host(q_, ids_, wts_, cur_, T, NU, E, hids_, hw_, hx_);
     const float* cold_rows = nullptr;
     if (cold_card) {
+      const auto tw0 = std::chrono::steady_clock::now();
       const sycl::event staged = staged_.get();
+      stage_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
       q_.ext_oneapi_submit_barrier({staged});
       moe::Layer cs = L.cold_set;
       moe::rebase(q_, cs, staging_[cur_b]);
@@ -864,7 +867,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   q_.memcpy(out.data(), logits_, out.size() * sizeof(float)).wait();
   if (dump && dump->wants("result_output")) dump->put("result_output", out, {V, R});
   if (step_timing)
-    std::fprintf(stderr, "step: %lld tokens in %.2f ms\n", (long long)T, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count());
+    std::fprintf(stderr, "step: %lld tokens in %.2f ms (waiting for staged cold sets %.1f ms)\n", (long long)T, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count(), stage_wait_ms);
   return out;
 }
 
