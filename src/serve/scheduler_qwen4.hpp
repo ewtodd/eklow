@@ -7,9 +7,11 @@
 // step's tokens before the step (idle slots' cached sequences given up least recently used first) and ends a request alone when the
 // pool cannot hold it.
 //
-// Prefix reuse: a new request takes the free slot whose sequence shares the longest prefix with its prompt. When the prompt continues
-// the slot's sequence the slot goes on from its end. The DeltaNet state cannot be cut back, so a prompt that parts from the slot's
-// sequence earlier is prefilled again from the start (the engine's snapshots and rewind, milestone Q3, are not in this tree yet).
+// Prefix reuse: the DeltaNet state cannot be cut back, so a slot goes on only from its end, or from a snapshot (engine Q3: 67.7 MB of host
+// memory each, the K/V pages shared). Every prompt's end is snapshotted (one token before it, so that the same prompt again resumes there
+// and feeds that token for its logits), and every 16k positions of a long prompt. A new request takes the longest of: a free slot whose whole
+// sequence prefixes the prompt, or a snapshot that does (restored into a free slot, the least recently used). Snapshots are kept least
+// recently used first up to --snapshots; the pool's pages they hold are given up (oldest first) when a step needs room.
 //
 // The request and event types, the request log and the Hold that side models take are the Gemma scheduler's
 // (serve/scheduler_gemma4.hpp), so that the server and its response builder serve any of the models.
@@ -69,10 +71,12 @@ struct SchedulerConfig {
   int64_t max_batch;  // tokens per step (the engine's max_batch)
   int64_t max_chunk;  // tokens per prefill chunk (one chunk a sequence in a step)
   int64_t max_ctx;    // positions per slot
-  int64_t pool_blocks = 0;  // blocks of 4 positions the slots share (0: every slot's room)
+  int64_t pool_blocks = 0;  // blocks of 4 positions the slots share (for the stats; the engine counts the free ones)
   std::function<void(const RequestLog&)> on_finish = {};
   int64_t prefill_only_chunk = 512;
   size_t max_prefill_only_waiting = 8;
+  int max_snapshots = 8;          // kept snapshots (each ~68 MB of pinned host memory)
+  int64_t snapshot_every = 16384;  // positions between a long prompt's snapshots
 };
 
 class Scheduler {
@@ -115,8 +119,17 @@ class Scheduler {
     bool called = false;          // a tool call came out
   };
 
+  struct Snap {
+    engine::qwen4::Engine::SnapshotId id;
+    std::shared_ptr<const std::vector<int32_t>> tokens;  // the sequence it holds
+    uint64_t used = 0;
+  };
   bool admit();
-  void start(int s, std::shared_ptr<Request> r, int64_t lcp);
+  void start(int s, std::shared_ptr<Request> r, int64_t keep, int snap);
+  void take_snapshot(int slot);
+  bool drop_oldest_snapshot();
+  void drop_all_snapshots();
+  bool make_room();
   bool release_idle();   // drops the least recently used idle slot's cached sequence; false if there is none
   void requeue(int s);   // puts a request still reading its prompt back at the head of the queue, its slot emptied
   void step();
@@ -134,6 +147,8 @@ class Scheduler {
   SchedulerConfig c_;
   int64_t pool_blocks_;
   std::vector<Seq> seqs_;
+  std::vector<Snap> snaps_;
+  int64_t snap_taken_ = 0, snap_restored_ = 0;
   mutable std::mutex mu_;
   std::condition_variable cv_;
   std::deque<std::shared_ptr<Request>> waiting_, prefill_only_;

@@ -471,6 +471,8 @@ int main(int argc, char** argv) {
   std::string expert_profile;
   int64_t card_margin_mib = 1024;
   int cpu_threads = 8, checkpoints = 2;
+  int snapshots = 8;                  // Qwen 4: kept snapshots (~68 MB of pinned host memory each)
+  int64_t snapshot_positions = 16384;  // Qwen 4: positions between a long prompt's snapshots
   int64_t cpu_max_tokens = 128;
   // Inkling: tokens a step may carry, run layer by layer over sub-batches of --batch. 8,192: each layer application's
   // cold set is copied to the card once a step, and the copies cost the card ~61 ms a GB, so longer steps copy less a
@@ -542,6 +544,8 @@ int main(int argc, char** argv) {
     else if (a == "--card-margin-mib") card_margin_mib = std::atoll(next().c_str());
     else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
     else if (a == "--cpu-max-tokens") cpu_max_tokens = std::atoll(next().c_str());
+    else if (a == "--snapshots") snapshots = std::atoi(next().c_str());
+    else if (a == "--snapshot-positions") snapshot_positions = std::atoll(next().c_str());
     else if (a == "--checkpoints") checkpoints = std::atoi(next().c_str());
     else if (a == "--step-tokens") step_tokens = std::atoll(next().c_str());
     else if (a == "--kv-pool") kv_pool = std::atoll(next().c_str());
@@ -558,7 +562,7 @@ int main(int argc, char** argv) {
                            "[--checker-reader GGUF --checker-vega DIR [--checker-policy DIR] --checker-port N [--checker-alias NAME] [--checker-max-tokens N]] "
                            "[--rerank-model GGUF --rerank-port N [--rerank-alias NAME] [--rerank-max-tokens N]] [--log-interval S] [--keepalive S] "
                            "[--prefix-cache DIR --prefix-cache-key FILE [--prefix-cache-gib N] [--prefix-cache-buffers N]] "
-                           "[--expert-profile JSON] [--card-margin-mib N] [--cpu-threads N] [--cpu-max-tokens N] [--checkpoints N] [--step-tokens N] [--kv-pool N] [--loopcd W]\n");
+                           "[--expert-profile JSON] [--card-margin-mib N] [--cpu-threads N] [--cpu-max-tokens N] [--checkpoints N] [--snapshots N] [--snapshot-positions N] [--step-tokens N] [--kv-pool N] [--loopcd W]\n");
       return 2;
     }
   }
@@ -813,6 +817,8 @@ int main(int argc, char** argv) {
                    qeng->host_expert_bytes() / GiB, cpu_threads, slots, (long long)max_ctx, (long long)pool,
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
       serve::qwen4::SchedulerConfig sc{batch, chunk, max_ctx, (pool + 3) / 4 - 2, [](const serve::gemma4::RequestLog& l) { log_line(request_line(l)); }};
+      sc.max_snapshots = snapshots;
+      sc.snapshot_every = snapshot_positions;
       qsched = std::make_unique<serve::qwen4::Scheduler>(*qeng, *qtok, sc);
       chat_stats = [&] { return qsched->stats(); };
       hold = [&] { return std::static_pointer_cast<void>(std::make_shared<serve::qwen4::Scheduler::Hold>(*qsched)); };

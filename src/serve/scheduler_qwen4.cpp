@@ -63,13 +63,13 @@ Scheduler::Scheduler(engine::qwen4::Engine& eng, const text::QwenTokenizer& tok,
   stats_.kv_pool_positions = stats_.kv_free_positions = pool_blocks_ * kBlock;
 }
 
-int64_t Scheduler::blocks_held() const {
-  int64_t b = 0;
-  for (size_t s = 0; s < seqs_.size(); ++s) b += blocks_of(eng_.length(int(s)));
-  return b;
-}
+int64_t Scheduler::blocks_held() const { return std::max<int64_t>(0, pool_blocks_ - free_blocks()); }
 
-int64_t Scheduler::free_blocks() const { return pool_blocks_ - blocks_held(); }
+// The pool's free blocks as the engine counts them (the slots' and the snapshots' pages), less a block of slack a slot.
+int64_t Scheduler::free_blocks() const {
+  const int64_t f = eng_.free_positions();
+  return f >= INT64_MAX / 2 ? pool_blocks_ : f / kBlock - int64_t(seqs_.size());
+}
 
 void Scheduler::submit(std::shared_ptr<Request> r) {
   if (r->prompt.empty()) throw std::invalid_argument("empty prompt");
@@ -148,15 +148,38 @@ bool Scheduler::admit() {
     std::deque<std::shared_ptr<Request>>* from = !waiting_.empty() ? &waiting_ : (!others && !prefill_only_.empty() ? &prefill_only_ : nullptr);
     if (!from) break;
     const std::shared_ptr<Request> r = from->front();
-    int best = -1;
-    size_t best_lcp = 0;
+    const int64_t P = int64_t(r->prompt.size());
+    // The longest reuse: a free slot whose whole sequence prefixes the prompt (it goes on from its end), or a snapshot that does.
+    // At least the prompt's last token is fed again, for its logits.
+    int free_slot = -1, live = -1;
+    int64_t live_keep = 0;
     for (size_t s = 0; s < seqs_.size(); ++s) {
       if (seqs_[s].req) continue;
       const auto& t = seqs_[s].tokens;
-      size_t lcp = 0;
-      while (lcp < t.size() && lcp < r->prompt.size() && t[lcp] == r->prompt[lcp]) ++lcp;
-      // the longest shared prefix; among equals the slot used longest ago
-      if (best < 0 || lcp > best_lcp || (lcp == best_lcp && seqs_[s].used < seqs_[size_t(best)].used)) best = int(s), best_lcp = lcp;
+      const int64_t len = eng_.length(int(s));
+      // the least recently used free slot (an empty one first) takes a snapshot or a cold start
+      if (free_slot < 0 || (len == 0) > (eng_.length(free_slot) == 0) ||
+          ((len == 0) == (eng_.length(free_slot) == 0) && seqs_[s].used < seqs_[size_t(free_slot)].used))
+        free_slot = int(s);
+      if (len > 0 && int64_t(t.size()) == len && len <= P - 1 && std::equal(t.begin(), t.end(), r->prompt.begin()) &&
+          (live < 0 || len > live_keep || (len == live_keep && seqs_[s].used < seqs_[size_t(live)].used)))
+        live = int(s), live_keep = len;
+    }
+    int snap = -1;
+    int64_t snap_keep = 0;
+    for (size_t k = 0; k < snaps_.size(); ++k) {
+      const auto& t = *snaps_[k].tokens;
+      if (int64_t(t.size()) <= P - 1 && int64_t(t.size()) > snap_keep && std::equal(t.begin(), t.end(), r->prompt.begin()))
+        snap = int(k), snap_keep = int64_t(t.size());
+    }
+    int best = free_slot;
+    int64_t keep = 0;
+    if (live >= 0 && live_keep >= snap_keep) {
+      best = live, keep = live_keep, snap = -1;
+    } else if (snap >= 0 && best >= 0) {
+      keep = snap_keep;
+    } else {
+      snap = -1;
     }
     if (best < 0) {
       int w = -1;
@@ -174,24 +197,33 @@ bool Scheduler::admit() {
     stats_.prefill_only_waiting = int64_t(prefill_only_.size());
     seqs_[size_t(best)].used = ++admissions_;
     lk.unlock();
-    start(best, r, int64_t(best_lcp));
+    start(best, r, keep, snap);
     lk.lock();
   }
   return stats_.active > 0;
 }
 
-void Scheduler::start(int s, std::shared_ptr<Request> r, int64_t lcp) {
+void Scheduler::start(int s, std::shared_ptr<Request> r, int64_t keep, int snap) {
   Seq& q = seqs_[size_t(s)];
   const int64_t P = int64_t(r->prompt.size());
-  // At least the prompt's last token is fed again, for its logits. The slot goes on from its end when the prompt continues its
-  // sequence; its DeltaNet state cannot be cut back, so a prompt that parts from it (or ends inside it) starts the slot over.
-  int64_t keep = std::min(lcp, P - 1);
   const int64_t len = eng_.length(s);
-  if (keep < len) {
-    if (keep >= 256 && lcp < int64_t(q.tokens.size()) && lcp < P)
-      std::fprintf(stderr, "eklow-server: prefix: the slot's sequence (%zu tokens) and the prompt (%lld) part at token %lld: sampled %s, prompt %s; prefilling again from 0\n",
-                   q.tokens.size(), (long long)P, (long long)lcp, tok_.bytes(q.tokens[size_t(lcp)]).c_str(), tok_.bytes(r->prompt[size_t(lcp)]).c_str());
-    eng_.release(s);
+  if (snap >= 0) {
+    // from a snapshot: its state replaces what the slot held
+    try {
+      eng_.restore(s, snaps_[size_t(snap)].id);
+      snaps_[size_t(snap)].used = ++admissions_;
+      q.tokens = *snaps_[size_t(snap)].tokens;
+      ++snap_restored_;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "eklow-server: restoring a snapshot failed (%s); prefilling from 0\n", e.what());
+      eng_.release(s);
+      q.tokens.clear();
+      keep = 0;
+    }
+  } else if (keep != len) {
+    // nothing to go on from (a free slot whose sequence is not a prefix): it starts over
+    if (len > 0) eng_.release(s);
+    q.tokens.clear();
     keep = 0;
   }
   q.tokens.resize(size_t(keep));
@@ -233,6 +265,43 @@ void Scheduler::start(int s, std::shared_ptr<Request> r, int64_t lcp) {
     }
   }
 }
+
+// Snapshots of the slot's sequence as it is (its tokens are the whole sequence). One of the same sequence is not taken twice.
+void Scheduler::take_snapshot(int slot) {
+  Seq& q = seqs_[size_t(slot)];
+  for (auto& sn : snaps_)
+    if (*sn.tokens == q.tokens) {
+      sn.used = ++admissions_;
+      return;
+    }
+  while (int(snaps_.size()) >= std::max(1, c_.max_snapshots) && drop_oldest_snapshot()) {
+  }
+  try {
+    const auto id = eng_.snapshot(slot);
+    snaps_.push_back({id, std::make_shared<const std::vector<int32_t>>(q.tokens), ++admissions_});
+    ++snap_taken_;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "eklow-server: a snapshot failed: %s\n", e.what());
+  }
+}
+
+bool Scheduler::drop_oldest_snapshot() {
+  if (snaps_.empty()) return false;
+  size_t k = 0;
+  for (size_t i = 1; i < snaps_.size(); ++i)
+    if (snaps_[i].used < snaps_[k].used) k = i;
+  eng_.drop(snaps_[k].id);
+  snaps_.erase(snaps_.begin() + std::ptrdiff_t(k));
+  return true;
+}
+
+void Scheduler::drop_all_snapshots() {
+  while (drop_oldest_snapshot()) {
+  }
+}
+
+// Room for the pool: the oldest snapshot goes first, then the least recently used idle slot's sequence.
+bool Scheduler::make_room() { return drop_oldest_snapshot() || release_idle(); }
 
 bool Scheduler::release_idle() {
   int pick = -1;
@@ -341,7 +410,7 @@ void Scheduler::step() {
   auto take = [&](int s, int64_t positions) {
     const int64_t more = needed(s, positions) - counted[size_t(s)];
     if (more <= 0) return true;
-    while (more > avail() && release_idle()) {
+    while (more > avail() && make_room()) {
     }
     if (more > avail()) return false;
     counted[size_t(s)] += more;
@@ -389,11 +458,20 @@ void Scheduler::step() {
     int64_t reserve = 0;
     for (size_t t = 0; t < seqs_.size(); ++t)
       if (t != s && seqs_[t].req && seqs_[t].next_token >= 0) reserve += 256;
-    while (needed(int(s), P) - counted[s] > avail() - reserve && release_idle()) {
+    while (needed(int(s), P) - counted[s] > avail() - reserve && make_room()) {
     }
     if (needed(int(s), P) - counted[s] > avail() - reserve) continue;
     const int64_t fed = int64_t(q.fed), at = int64_t(q.tokens.size());
-    const int64_t n = std::min<int64_t>({q.req->prefill_only ? c_.prefill_only_chunk : c_.max_chunk, budget, P - fed});
+    int64_t n = std::min<int64_t>({q.req->prefill_only ? c_.prefill_only_chunk : c_.max_chunk, budget, P - fed});
+    // A chunk ends at the next snapshot's position: every snapshot_every positions, and the prompt's end less its last token (a
+    // retry, or a next turn, resumes there; the token goes in a step of its own for its logits), at the prompt's end for a
+    // prefill-only request. Short prompts take none.
+    const int64_t final_at = q.req->prefill_only ? P : P - 1;
+    if (c_.snapshot_every > 0) {
+      const int64_t m = (fed / c_.snapshot_every + 1) * c_.snapshot_every;
+      if (m < final_at) n = std::min(n, m - fed);
+    }
+    if (final_at > fed && final_at >= 512) n = std::min(n, final_at - fed);
     if (n <= 0) continue;
     take(int(s), at + n);
     const bool last = fed + n == P && !q.req->prefill_only;
@@ -408,7 +486,16 @@ void Scheduler::step() {
 
   const std::vector<float> logits = [&] {
     Timer timer(mu_, stats_.engine_s);
-    return eng_.step(chunks);
+    try {
+      return eng_.step(chunks);
+    } catch (const engine::qwen4::PoolFull&) {
+      // the step changed nothing: what only waits for reuse gives its pages up, and it goes again
+      std::fprintf(stderr, "eklow-server: the K/V pool is full, snapshots and idle slots give their pages up\n");
+      drop_all_snapshots();
+      while (release_idle()) {
+      }
+      return eng_.step(chunks);
+    }
   }();
   {
     std::lock_guard lk(mu_);
@@ -444,6 +531,10 @@ void Scheduler::step() {
     if (it.prefill) {
       q.tokens.insert(q.tokens.end(), c.tokens.begin(), c.tokens.end());
       q.fed += c.tokens.size();
+      {
+        const int64_t Pn = int64_t(q.req->prompt.size()), fa = q.req->prefill_only ? Pn : Pn - 1, at = int64_t(q.fed);
+        if ((at == fa && fa >= 512) || (c_.snapshot_every > 0 && at % c_.snapshot_every == 0 && at < fa)) take_snapshot(it.slot);
+      }
       if (it.rows == 0) {
         if (q.req->prefill_only && q.fed == q.req->prompt.size()) finish(it.slot, "length");
         continue;
