@@ -458,7 +458,13 @@ void Engine::cold(const Layer& L, int64_t T, sycl::event packed) {
   static const bool skip_cold = std::getenv("EKLOW_SKIP_COLD") != nullptr;  // timing only: the cold experts are not run (the output is wrong)
   if (skip_cold) return;
   const auto tc0 = std::chrono::steady_clock::now();
-  packed.wait();
+  // EKLOW_COLD_SPIN=1: poll the routing kernel's event instead of sleeping on it (a blocking wait costs a wake-up; the host has nothing else to do here)
+  static const bool spin_wait = std::getenv("EKLOW_COLD_SPIN") != nullptr;
+  if (spin_wait) {
+    while (packed.get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete) _mm_pause();
+  } else {
+    packed.wait();
+  }
   const auto tc1 = std::chrono::steady_clock::now();
   // the step's cold pairs by expert, so that each cold expert's weights are read once for all its tokens
   std::vector<std::vector<std::pair<int32_t, int32_t>>> by(L.cold_ref.size());
