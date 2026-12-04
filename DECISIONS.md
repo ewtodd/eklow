@@ -5232,3 +5232,21 @@ eklow against 12 of 12 through llama.cpp" on the time-zone moment was the second
 corrected itself to 18:00 Central in five of those episodes. The engine-against-llama.cpp gap on Swift's tool prompt
 (~1.3x llama.cpp's own CPU-against-CUDA mean KL) stands but does not show in the replay. Swift stays dropped (the owner's
 choice, made on the wrong numbers; Qwen 4 is the next model).
+
+## 2026-12-03 — Qwen 4 35B-A3B in the sandboxed replay
+
+The private replay on the 4090 (llama.cpp 59b71652, unsloth UD-Q4_K_M, Qwen's thinking-mode sampling, one slot of 64k;
+the fixed grader above; 21 moments x 6, the excluded membership moment aside):
+
+| model | pass | output tokens |
+|---|---|---|
+| Qwen3.8-27B (UD-IQ3_S) | 122/126 | 302k |
+| Inkling 2 Mini (production) | 110/126 | 257k |
+| Qwen 4 35B-A3B, effort high (its default) | 109/126 | 102k |
+| Qwen 4 35B-A3B, effort xhigh | 102/126 | 167k |
+| Qwen3.6-35B-A3B | 88/126 | 107k |
+
+At high Qwen 4 ties Inkling with 60% fewer tokens; xhigh thinks more and does worse (more tool calls, more polling).
+Read by hand, its failures are real and differ from Inkling's: a 7pm-Eastern reminder set at 7pm Central, a workout
+logged anywhere but the shared workout log, a PDF not handed to a worker, a worker polled after it had reported. It does
+not reach the owner's bar (Qwen3.8-27B's quality). No request failed in either run.
