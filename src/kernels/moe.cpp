@@ -853,7 +853,7 @@ template <Format F>
 inline void build_record(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8);
 
 template <>
-inline void build_record<Format::NVFP4>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8) {
+inline void build_record<Format::NVFP4>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
   for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(s) * 36;
     for (int h = 0; h < 4; ++h) {
@@ -878,7 +878,7 @@ inline void build_record<Format::NVFP4>(const uint8_t* raw, uint64_t row_bytes, 
 }
 
 template <>
-inline void build_record<Format::Q8_0>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8) {
+inline void build_record<Format::Q8_0>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
   for (int n = n0; n < n1; ++n)
     for (int bb = 0; bb < 2; ++bb) {
       const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(2 * s + bb) * 34;
@@ -891,7 +891,7 @@ inline void build_record<Format::Q8_0>(const uint8_t* raw, uint64_t row_bytes, i
 }
 
 template <>
-inline void build_record<Format::Q5_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8) {
+inline void build_record<Format::Q5_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
   const int sbk = s / 4, j64 = s % 4;
   for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 176;
@@ -936,7 +936,7 @@ inline void scale_min_k4(int j, const uint8_t* sc, int& scv, int& mv) {
 }
 
 template <>
-inline void build_record<Format::Q4_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8) {
+inline void build_record<Format::Q4_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
   const int sbk = s / 4, j64 = s % 4;
   for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 144;
@@ -969,7 +969,7 @@ inline int q6_code(const uint8_t* blk, int v) {
 }
 
 template <>
-inline void build_record<Format::Q6_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8) {
+inline void build_record<Format::Q6_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
   const int sbk = s / 4, j64 = s % 4;
   for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 210;
@@ -994,7 +994,7 @@ inline void build_record<Format::Q6_K>(const uint8_t* raw, uint64_t row_bytes, i
 }
 
 template <>
-inline void build_record<Format::IQ4_XS>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8) {
+inline void build_record<Format::IQ4_XS>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
   const int sbk = s / 4, j64 = s % 4;
   for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 136;
