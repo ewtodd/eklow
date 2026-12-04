@@ -43,7 +43,7 @@ xmx::Weight bf16_matrix(sycl::queue& q, const gguf::Tensor& t) {
   return w;
 }
 
-constexpr int kBatch = 256;
+constexpr int kBatch = 1024;
 constexpr int64_t kDecodePathRows = 8;  // chunks of up to this many rows take the decode path (cache, resolve_rows, the same split count as one row)
 constexpr int kHist = 32;  // raw indexer keys kept per (layer, slot) for rollbacks  // prefill queries a batch (its scores: [kBatch][stride] floats)
 

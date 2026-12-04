@@ -1061,7 +1061,7 @@ void stage_from_host(sycl::queue& q, uint8_t* stage, const int32_t* ptab, int64_
 }
 
 namespace {
-constexpr int kAttnBatch = 256;
+constexpr int kAttnBatch = 1024;
 
 [[maybe_unused]] sycl::event merge_kernel(sycl::queue& q, const float* gate, const float* pm, const float* pl, const float* po, int R, float* att) {
   return q.submit([&](sycl::handler& h) {
