@@ -296,11 +296,11 @@ int main(int argc, char** argv) {
     int64_t cur_start = 0, cur_n = 0;
     model::DumpSink sink;
     sink.wants = [&](const std::string& n) {
-      if (n.compare(0, 14, "ffn_moe_topk-") == 0) return layer_ok(std::atoi(n.c_str() + 13));
+      if (n.compare(0, 13, "ffn_moe_topk-") == 0) return layer_ok(std::atoi(n.c_str() + 13));
       return want.count(n) != 0;
     };
     sink.put = [&](const std::string& n, const std::vector<float>& data, const std::vector<int64_t>&) {
-      if (n.compare(0, 14, "ffn_moe_topk-") == 0) {
+      if (n.compare(0, 13, "ffn_moe_topk-") == 0) {
         const int il = std::atoi(n.c_str() + 13);
         const std::string an = "ffn_moe_argsort-" + std::to_string(il);
         if (!q0.has(an)) return;
