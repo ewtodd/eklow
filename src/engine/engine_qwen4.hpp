@@ -36,6 +36,7 @@
 
 #include "cpu/expert.hpp"
 #include "kernels/gdn.hpp"
+#include "kernels/hc.hpp"
 #include "kernels/moe.hpp"
 #include "kernels/xmx.hpp"
 #include "model/dump.hpp"
@@ -60,6 +61,7 @@ struct Config {
   int cpu_threads = 8;                             // the cold experts' pool, the calling thread included
   int max_pending = 16;                            // DeltaNet tokens a slot may leave pending (verify blocks)
   bool mtp = false;                                // the MTP block (blk.<n_layer>, llama.cpp's nextn layer) as a draft: needs Extras built with it (DECISIONS 2026-12-04)
+  int64_t mtp_vocab = 0;                           // the MTP draft's head over the first this many token ids (0: all)
 };
 
 // Thrown by step() before it changes anything, and by restore(), when the K/V pool (or a slot's context) cannot hold the rows: the request
@@ -118,6 +120,19 @@ class Extras {
   virtual void hc_mix(sycl::queue& q, int layer, bool ffn, const float* x, int64_t n, float* cur, float* inject) = 0;
   // x[t][s][:] += block[t][:] * 2 sigmoid(inject[t][s]).
   virtual void hc_combine(sycl::queue& q, const float* block, const float* inject, int64_t n, float* x) = 0;
+  // Decode-sized steps (qwen4/opt-decode): the previous block's combine folded into the next mix. hc_mix_fused writes
+  // x_out = x_in + block * 2 sigmoid(inject_prev) (x_out another buffer than x_in) and mixes it, in two launches in place of three;
+  // hc_combine_to is the combine alone into another buffer. Off (hc_fused false) for Extras without them.
+  virtual bool hc_fused() const { return false; }
+  virtual void hc_mix_fused(sycl::queue& q, int layer, bool ffn, const float* x_in, float* x_out, const float* block, const float* inject_prev, int64_t n, float* cur,
+                            float* inject) {
+    (void)q, (void)layer, (void)ffn, (void)x_in, (void)x_out, (void)block, (void)inject_prev, (void)n, (void)cur, (void)inject;
+    throw std::runtime_error("qwen4 extras: no fused mix");
+  }
+  virtual void hc_combine_to(sycl::queue& q, const float* x_in, const float* block, const float* inject, int64_t n, float* x_out) {
+    (void)q, (void)x_in, (void)block, (void)inject, (void)n, (void)x_out;
+    throw std::runtime_error("qwen4 extras: no combine into another buffer");
+  }
   // The output's mix (llama.cpp's result_norm): cur [n][n_embd] from the streams of the n rows given.
   virtual void hc_head(sycl::queue& q, const float* x, int64_t n, float* cur) = 0;
   // A QSA attention layer's whole attention from the raw projections (QSA owns the heads: its prep norms and rotates q and k): qkv [n][9216] =
@@ -246,6 +261,20 @@ class Engine {
   int64_t hot_experts() const { return n_hot_; }
   uint64_t free_at_placement() const { return free_at_placement_; }
   void set_profile(std::map<std::string, double>* p) { profile_ = p; }
+  // Decode optimizations (qwen4/opt-decode), each switchable for interleaved A/B runs (EKLOW_Q4_OPT="-name,+name" at construction, or set_opt).
+  struct Opt {
+    bool hc_fuse = true;       // the combine folded into the next hyper-connection mix (steps of up to 16 rows)
+    bool shared_early = true;  // the shared expert queued before the host waits for the cold experts' rows
+    bool q8_threads = true;    // one-row Q8_0 GEMVs with 16,384 threads, not 4,096 (xmx::g_q8_threads1; process-wide)
+    bool route_pack = true;    // the routing and the cold path's host copies in one launch
+    bool up4 = true;           // the hyper-connection mix's second kernel with a sub-group a stream (hc::g_up4; process-wide)
+  };
+  const Opt& opt() const { return opt_; }
+  void set_opt(const Opt& o) {
+    opt_ = o;
+    xmx::g_q8_threads1 = o.q8_threads ? 16384 : 4096;
+    hc::g_up4 = o.up4;
+  }
   void drain() { q_.wait(); }
   Extras& extras() { return *extras_; }
 
@@ -353,6 +382,10 @@ class Engine {
   std::unique_ptr<cpu::Pool> pool_;
 
   // Workspace, sized for max_batch tokens.
+  Opt opt_;
+  double cold_wait_ms_ = 0, cold_cpu_ms_ = 0;  // EKLOW_STEP_TIMING: a step's host time waiting for the routing, and in the CPU experts
+  float* xalt_ = nullptr;  // the second residual buffer of the fused mixes (kFuseRows rows)
+  static constexpr int64_t kFuseRows = 16;
   float *x_ = nullptr, *cur_ = nullptr, *inj_ = nullptr, *o_ = nullptr, *f_ = nullptr, *fm_ = nullptr, *sh_ = nullptr, *sg_ = nullptr;
   float *qkvz_ = nullptr, *ba_ = nullptr, *qkv_ = nullptr, *Q_ = nullptr, *K_ = nullptr, *V_ = nullptr, *G_ = nullptr, *att_ = nullptr;
   float *lg_ = nullptr, *wts_ = nullptr, *rows_ = nullptr, *logits_ = nullptr, *e0_ = nullptr, *zbuf_ = nullptr;

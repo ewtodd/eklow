@@ -434,3 +434,8 @@ target_include_directories(eklow-qwen4-image-pos-test PRIVATE src)
 add_executable(eklow-engine-mtp-qwen4 tools/engine_mtp_qwen4/main.cpp)
 target_link_libraries(eklow-engine-mtp-qwen4 PRIVATE eklow_qwen4_engine)
 eklow_sycl(eklow-engine-mtp-qwen4)
+
+# eklow-decode-bench: Qwen 4's one-row decode kernels alone (the Q8_0 GEMVs by thread target, the hyper-connection mix).
+add_executable(eklow-decode-bench tools/decode_bench/main.cpp)
+target_link_libraries(eklow-decode-bench PRIVATE eklow_qwen4_engine eklow_spec eklow_grammar_qwen4)
+eklow_sycl(eklow-decode-bench)

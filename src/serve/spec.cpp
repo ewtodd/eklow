@@ -62,7 +62,7 @@ VerifyResult verify(Sampler& sampler, const DraftBlock& block, const std::functi
     const RowConstraint& c = cons.back();
     if (c.allowed && c.allowed->empty()) break;  // nothing can follow here: no row past it is ever needed
     const int32_t d = block.tokens[size_t(i)];
-    const bool refused = (c.allowed && std::find(c.allowed->begin(), c.allowed->end(), d) == c.allowed->end()) ||
+    const bool refused = (c.allowed && !std::binary_search(c.allowed->begin(), c.allowed->end(), d)) ||
                          (c.banned && std::binary_search(c.banned->begin(), c.banned->end(), d));
     if (refused) break;
   }

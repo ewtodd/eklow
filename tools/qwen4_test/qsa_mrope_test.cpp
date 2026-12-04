@@ -93,8 +93,8 @@ int main() {
   auto run = [&](const std::vector<int32_t>* rp, Out& out) {
     HostPool host = alloc_host_pool(q, pages);
     std::memset(host.data, 0, size_t(pages) * kPageBytes);
-    float* pooled = sycl::malloc_device<float>(size_t(pages) * 128, q);
-    q.memset(pooled, 0, size_t(pages) * 128 * 4).wait();
+    sycl::half* pooled = sycl::malloc_device<sycl::half>(size_t(pages) * 128, q);
+    q.memset(pooled, 0, size_t(pages) * 128 * 2).wait();
     Indexer idx = alloc_indexer(q, pooled);
     int32_t* d_rp = rp ? dev_copy(q, *rp) : nullptr;
     out.q.assign(size_t(kT) * 4096, 0.f);
@@ -112,7 +112,11 @@ int main() {
     std::vector<float> sc(size_t(kT) * kStride);
     q.memcpy(sc.data(), d_sc, sc.size() * 4).wait();
     out.pooled.resize(size_t(pages) * 128);
-    q.memcpy(out.pooled.data(), pooled, out.pooled.size() * 4).wait();
+    {
+      std::vector<sycl::half> ph(out.pooled.size());
+      q.memcpy(ph.data(), pooled, ph.size() * 2).wait();
+      for (size_t i = 0; i < ph.size(); ++i) out.pooled[i] = float(ph[i]);
+    }
     // scores per chunk were written chunk-relative: row r of chunk (s, n) is at (s + r) * kStride
     out.scores = sc;
     if (d_rp) sycl::free(d_rp, q);
@@ -181,7 +185,7 @@ int main() {
   std::printf("M-RoPE q (norm, rope)        rms err/rms ref %.2e\n", std::sqrt(qe / qr));
   std::printf("M-RoPE pooled keys           rms err/rms ref %.2e\n", std::sqrt(pe / pr));
   std::printf("M-RoPE indexer scores (%zu)  rms err/rms ref %.2e\n", n_sc, std::sqrt(se / sr));
-  ok &= std::sqrt(qe / qr) < 1e-5 && std::sqrt(pe / pr) < 1e-5 && std::sqrt(se / sr) < 1e-4;
+  ok &= std::sqrt(qe / qr) < 1e-5 && std::sqrt(pe / pr) < 1e-3 && std::sqrt(se / sr) < 2e-3;
 
   // 2. the text path: RPos all equal to the sequence position against no RPos, bit for bit
   const auto T0 = prompt_positions(true);
