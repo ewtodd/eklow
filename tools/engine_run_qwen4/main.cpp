@@ -386,7 +386,8 @@ int main(int argc, char** argv) {
           st.exact += mine == ref;
           st.n += 1;
         };
-        qc.on_stage = [&](const std::string& nm, int layer, int, int64_t pos0, int n, const std::vector<float>& d) {
+        // the stage hook reads q and the attention back synchronously a layer: only for the per-stage table (--verbose / EKLOW_STAGE_CHECK=1), never in a timing run
+        if (verbose || std::getenv("EKLOW_STAGE_CHECK")) qc.on_stage = [&](const std::string& nm, int layer, int, int64_t pos0, int n, const std::vector<float>& d) {
           if (stage_cb) stage_cb(nm, layer, pos0, n, d);
         };
         if (want_picks) qc.on_misses = [&](int, int, int64_t, int m) { miss_total += m; ++miss_steps; };
