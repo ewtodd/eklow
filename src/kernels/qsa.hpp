@@ -187,6 +187,6 @@ void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gat
 
 // A measuring hook as hc's.
 extern std::vector<sycl::event>* g_event_log;
-extern int g_attx_dbg, g_attx_var;  // bench only: ablations and code variants of the matrix-unit attend
+extern int g_attx_dbg, g_attx_var, g_attx_splits;  // bench only: ablations, code variants and a fixed split count of the matrix-unit attend
 
 }  // namespace eklow::qsa

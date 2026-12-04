@@ -441,9 +441,10 @@ void bench_attend(sycl::queue& q, int64_t depth, int R) {
   AttnScratch as = alloc_attn_scratch(q, R);
   Picks pk{d_sel, kTop, d_n, d_ts, d_tc};
   std::printf("attend alone, %d queries, 512 picks each, a stage of %lld positions (%d blocks):\n", R, (long long)depth, n_blocks);
-  for (int var : {0})
-  for (int dbg : {0, 1, 2, 4}) {
-    g_attx_var = var;
+  for (int var : {0, 8, 16, 33, 65})  // (the split count; 0: the most the rows allow)
+  for (int dbg : {0}) {
+    g_attx_var = 0;
+    g_attx_splits = var;
     g_attx_dbg = dbg;
     std::vector<double> t;
     for (int rep = 0; rep < 6; ++rep) {
@@ -457,9 +458,9 @@ void bench_attend(sycl::queue& q, int64_t depth, int R) {
       if (rep) t.push_back(us);
     }
     std::sort(t.begin(), t.end());
-    std::printf("  variant %d ablation %d (1 no K, 2 no V, 4 no transposition): median %.0f us for %d queries (%.1f us a query)\n", var, dbg, t[t.size() / 2], R, t[t.size() / 2] / R);
+    std::printf("  splits %d: median %.0f us for %d queries (%.1f us a query)\n", var, t[t.size() / 2], R, t[t.size() / 2] / R);
   }
-  g_attx_dbg = 0;
+  g_attx_dbg = 0, g_attx_splits = 0;
   sycl::free(stage, q);
 }
  bool run_prefill_decode(sycl::queue& q, const Layer& L, const char* name, int pos0, int R, int decode_steps) {
@@ -836,7 +837,7 @@ int main(int argc, char** argv) {
   std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
   bool ok = true;
   if (bench_attend_depth > 0) {
-    for (int R : {256, 1}) bench_attend(q, bench_attend_depth, R);
+    for (int R : {256, 3, 1}) bench_attend(q, bench_attend_depth, R);
     return 0;
   }
   if (!depths.empty()) {
