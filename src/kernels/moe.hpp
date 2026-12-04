@@ -51,6 +51,11 @@ struct Layer {
   int64_t n_hot = 0;
   uint8_t* base = nullptr;  // the one device allocation holding everything above
   uint64_t bytes = 0;       // its size
+  // A dynamic cache (qwen4/opt-prefill, set_cache): n_cache more slots, numbered from n_hot, in an allocation of the engine's (the staging regions, idle in
+  // decode): gate_up's records from cache_gu_off, down's from cache_dn_off. slot_of may map an expert to any slot below n_hot + n_cache.
+  uint8_t* cache_base = nullptr;
+  uint64_t cache_gu_off = 0, cache_dn_off = 0;
+  int64_t n_cache = 0;
 };
 
 // The layer's experts from the GGUF's tensors as stored (in host memory; raw.data points at expert 0, expert e at
@@ -83,6 +88,10 @@ class ColdStager {
   uint64_t ring_bytes() const;  // on the card
   // gate_stride: bytes of one expert's gate (= up) matrix, down_stride its down matrix. slot_of_pinned: L.n_expert int32 in pinned host memory
   // (copied to L.slot_of_offset). region_free: when the region's earlier use has finished (waited for on the host).
+  // One expert (qwen4/opt-prefill's dynamic cache): its gate_up and down records repacked into gu_dst and dn_dst; the ring's next slot. One call at a time (not with stage()).
+  // Returns the event of the repack on the stager's in-order queue (earlier calls' repacks are done when it is).
+  sycl::event stage_one(const Layer& L, uint8_t* gu_dst, uint8_t* dn_dst, const ref::Weight& gate_raw, const ref::Weight& down_raw, uint64_t gate_stride,
+                        uint64_t down_stride, const ExpertSrc& src);
   sycl::event stage(const Layer& L, uint8_t* dst, const ref::Weight& gate_raw, const ref::Weight& down_raw, uint64_t gate_stride, uint64_t down_stride,
                     const std::vector<ExpertSrc>& src, const int32_t* slot_of_pinned, sycl::event region_free);
 
@@ -98,6 +107,12 @@ void free_layer(sycl::queue& q, Layer& L);
 // Points L at a copy of its bytes at new_base (the engine has copied base..base + bytes there): the tables' addresses and the
 // scale pointers follow. Host-side only; L.base is not freed.
 void rebase(sycl::queue& q, Layer& L, uint8_t* new_base);
+// The bytes n slots of the cache take (gate_up's then down's records), and L pointed at a cache of n slots at base (host-side only).
+uint64_t cache_bytes(const Layer& L, int64_t n);
+void set_cache(Layer& L, uint8_t* base, int64_t n);
+// Where slot s of the layer is: its gate_up and down records.
+uint8_t* slot_gate_up(const Layer& L, int64_t s);
+uint8_t* slot_down(const Layer& L, int64_t s);
 
 // Device workspace for steps of up to max_tokens tokens with n_used experts each (ffn runs longer steps in slabs of
 // scratch_slab() tokens; max_tokens above it costs nothing).

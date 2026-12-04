@@ -592,12 +592,14 @@ struct Gemv {
   int32_t kst, n_out;  // K / 64; down's N
   int32_t n_ff;        // GU: the output width
   float beta, lb;
+  const uint8_t* cdata = nullptr;  // slots from ncut on live here (Layer::cache_base), at e - ncut records of expert_bytes
+  int32_t ncut = 0x7fffffff;
 
   template <int RC>
   SYCL_ESIMD_FUNCTION void run(int u, int sl, int e, int row0, int valid) const {
     const int ns = kst / S, s0 = sl * ns;
     constexpr uint32_t tab = S * CG * 256;  // the format's table in shared local memory, after the reduction's buffers
-    const uint8_t* eb = data + uint64_t(e) * expert_bytes;
+    const uint8_t* eb = e < ncut ? data + uint64_t(e) * expert_bytes : cdata + uint64_t(e - ncut) * expert_bytes;
     const sycl::half* ap = a + int64_t(row0 / 8) * (4 * int64_t(kst)) * 128 + (row0 % 8) * 16;
     esimd::simd<uint8_t, REC> bufA[CG], bufB[CG];
     esimd::simd<float, 8 * RC> acc[CG][4];
@@ -737,6 +739,8 @@ struct Gemm {
   sycl::half* out_y;
   int32_t kst, n_out, n_ff;
   float beta, lb;
+  const uint8_t* cdata = nullptr;
+  int32_t ncut = 0x7fffffff;
 
   void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
     esimd::slm_init<2 * kBuf + table_bytes<F>()>();
@@ -745,7 +749,7 @@ struct Gemm {
     const int last = tl[0] - 1, t = tm > last ? (last > 0 ? last : 0) : tm;  // past the list: the last tile again
     const int e = tl[4 + 4 * t], row0 = tl[5 + 4 * t], valid = tl[6 + 4 * t];
     const int nst = int(kst) * SPR, kh = 4 * int(kst);
-    const uint8_t* eb = data + uint64_t(e) * expert_bytes;
+    const uint8_t* eb = e < ncut ? data + uint64_t(e) * expert_bytes : cdata + uint64_t(e - ncut) * expert_bytes;
     constexpr uint32_t tab = 2 * kBuf;
     typename Dec<F>::Pc R[BP];
     esimd::simd<sycl::half, 128> Araw[AP];
@@ -1087,6 +1091,23 @@ void rebase(sycl::queue&, Layer& L, uint8_t* new_base) {
   L.slot_of = L.slot_of_offset ? reinterpret_cast<const int32_t*>(new_base + L.slot_of_offset) : nullptr;
 }
 
+uint64_t cache_bytes(const Layer& L, int64_t n) { return align(uint64_t(n) * L.gate_up.expert_bytes) + uint64_t(n) * L.down.expert_bytes; }
+
+void set_cache(Layer& L, uint8_t* base, int64_t n) {
+  L.cache_base = n > 0 ? base : nullptr;
+  L.n_cache = n > 0 ? n : 0;
+  L.cache_gu_off = 0;
+  L.cache_dn_off = align(uint64_t(n) * L.gate_up.expert_bytes);
+}
+
+uint8_t* slot_gate_up(const Layer& L, int64_t s) {
+  return s < L.n_hot ? L.base + L.gate_up.offset + uint64_t(s) * L.gate_up.expert_bytes : L.cache_base + L.cache_gu_off + uint64_t(s - L.n_hot) * L.gate_up.expert_bytes;
+}
+
+uint8_t* slot_down(const Layer& L, int64_t s) {
+  return s < L.n_hot ? L.base + L.down.offset + uint64_t(s) * L.down.expert_bytes : L.cache_base + L.cache_dn_off + uint64_t(s - L.n_hot) * L.down.expert_bytes;
+}
+
 namespace {
 // `up_raw`, when given, makes gate_up_raw the gate matrix alone (n_ff rows) and up_raw the up matrix (the same shape and format).
 Layer upload_impl(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_up_stride, const ref::Weight* up_raw, uint64_t up_stride,
@@ -1199,6 +1220,7 @@ struct ColdStager::Impl {
   std::vector<uint8_t*> host, dev;
   std::vector<sycl::event> rep;
   std::vector<int> fence;
+  int next = 0;
   Impl(sycl::queue& main_q, rt::CopyEngine& c, int g, int r, size_t gu, size_t dn)
       : q(main_q.get_context(), main_q.get_device(), sycl::property_list{sycl::property::queue::in_order{}}),
         ce(c),
@@ -1281,6 +1303,29 @@ sycl::event ColdStager::stage(const Layer& L, uint8_t* dst, const ref::Weight& g
   return last;
 }
 
+sycl::event ColdStager::stage_one(const Layer& L, uint8_t* gu_dst, uint8_t* dn_dst, const ref::Weight& gate_raw, const ref::Weight& down_raw, uint64_t gate_stride,
+                                  uint64_t down_stride, const ExpertSrc& x) {
+  Impl& m = *p_;
+  static const bool byn = env_int("EKLOW_STAGER_BYN", 1) != 0;
+  const int s = m.next++ % m.R;
+  m.rep[size_t(s)].wait();
+  if (m.fence[size_t(s)] >= 0) m.ce.wait(m.fence[size_t(s)]);
+  uint8_t* h = m.host[size_t(s)];
+  uint8_t* d = m.dev[size_t(s)];
+  const uint64_t gu_stride = 2 * gate_stride;
+  std::memcpy(h, x.gate, gate_stride);
+  std::memcpy(h + gate_stride, x.up, gate_stride);
+  std::memcpy(h + m.gu_bytes, x.down, down_stride);
+  m.ce.copy(d, h, size_t(gu_stride));
+  m.ce.copy(d + m.gu_bytes, h + m.gu_bytes, size_t(down_stride));
+  const int f = m.ce.fence();
+  m.fence[size_t(s)] = f;
+  m.q.ext_oneapi_submit_barrier({m.ce.event(f)});
+  repack_dispatch(m.q, L.gate_up.format, d, gu_stride, gate_raw.row_bytes, L.gate_up.k, L.gate_up.n, L.gate_up.cg, true, gu_dst, L.gate_up.expert_bytes, 1, byn);
+  repack_dispatch(m.q, L.down.format, d + m.gu_bytes, down_stride, down_raw.row_bytes, L.down.k, L.down.n, L.down.cg, false, dn_dst, L.down.expert_bytes, 1, byn);
+  return m.rep[size_t(s)] = m.q.ext_oneapi_submit_barrier();
+}
+
 uint64_t expert_card_bytes(gguf::Type gate_up, gguf::Type down, int64_t n_embd, int64_t n_ff) {
   auto bytes = [](Format f, int64_t k, int64_t n) { return uint64_t(n / 8) * uint64_t(k / kStepK) * uint64_t(record_bytes(f)); };
   return bytes(format_for(gate_up, true), n_embd, 2 * n_ff) + bytes(format_for(down, false), n_ff, n_embd);
@@ -1337,7 +1382,7 @@ template <Format F, int CG, int S, bool SA>
 void gemv_gu_s(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles, float beta, float lb) {
   const Table& t = L.gate_up;
   const int64_t units = t.n / 8 / CG;
-  Gemv<F, true, S, CG, SA> k{s.a, L.base + t.offset, t.expert_bytes, s.tl, L.gate_up_scale, s.h, nullptr, int32_t(t.k / kStepK), int32_t(t.n), int32_t(L.n_ff), beta, lb};
+  Gemv<F, true, S, CG, SA> k{s.a, L.base + t.offset, t.expert_bytes, s.tl, L.gate_up_scale, s.h, nullptr, int32_t(t.k / kStepK), int32_t(t.n), int32_t(L.n_ff), beta, lb, L.n_cache ? L.cache_base + L.cache_gu_off : nullptr, L.n_cache ? int32_t(L.n_hot) : 0x7fffffff};
   q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(max_tiles) * S, size_t(units)), sycl::range<2>(S, 1)), k);
 }
 
@@ -1345,7 +1390,7 @@ template <Format F, int CG, int S, bool SA>
 void gemv_down_s(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles) {
   const Table& t = L.down;
   const int64_t units = t.n / 8 / CG;
-  Gemv<F, false, S, CG, SA> k{s.h, L.base + t.offset, t.expert_bytes, s.tl, L.down_scale, nullptr, s.y, int32_t(t.k / kStepK), int32_t(t.n), 0, 0, 0};
+  Gemv<F, false, S, CG, SA> k{s.h, L.base + t.offset, t.expert_bytes, s.tl, L.down_scale, nullptr, s.y, int32_t(t.k / kStepK), int32_t(t.n), 0, 0, 0, L.n_cache ? L.cache_base + L.cache_dn_off : nullptr, L.n_cache ? int32_t(L.n_hot) : 0x7fffffff};
   q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(max_tiles) * S, size_t(units)), sycl::range<2>(S, 1)), k);
 }
 
@@ -1387,7 +1432,7 @@ template <Format F, int CG, int WM, int KS, bool PF>
 void gemm_gu(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles, float beta, float lb) {
   const Table& t = L.gate_up;
   constexpr int WN = 4;
-  Gemm<F, true, WM, WN, CG, KS, PF> k{s.a, L.base + t.offset, t.expert_bytes, s.tl, L.gate_up_scale, s.h, nullptr, int32_t(t.k / kStepK), int32_t(t.n), int32_t(L.n_ff), beta, lb};
+  Gemm<F, true, WM, WN, CG, KS, PF> k{s.a, L.base + t.offset, t.expert_bytes, s.tl, L.gate_up_scale, s.h, nullptr, int32_t(t.k / kStepK), int32_t(t.n), int32_t(L.n_ff), beta, lb, L.n_cache ? L.cache_base + L.cache_gu_off : nullptr, L.n_cache ? int32_t(L.n_hot) : 0x7fffffff};
   q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(max_tiles) * WM, size_t(t.n / 8 / 4 / WN) * WN), sycl::range<2>(WM, WN)), k);
 }
 
@@ -1395,7 +1440,7 @@ template <Format F, int CG, int WM, int KS, bool PF>
 void gemm_down(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles) {
   const Table& t = L.down;
   constexpr int WN = 4;
-  Gemm<F, false, WM, WN, CG, KS, PF> k{s.h, L.base + t.offset, t.expert_bytes, s.tl, L.down_scale, nullptr, s.y, int32_t(t.k / kStepK), int32_t(t.n), 0, 0, 0};
+  Gemm<F, false, WM, WN, CG, KS, PF> k{s.h, L.base + t.offset, t.expert_bytes, s.tl, L.down_scale, nullptr, s.y, int32_t(t.k / kStepK), int32_t(t.n), 0, 0, 0, L.n_cache ? L.cache_base + L.cache_dn_off : nullptr, L.n_cache ? int32_t(L.n_hot) : 0x7fffffff};
   q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(max_tiles) * WM, size_t(t.n / 8 / 4 / WN) * WN), sycl::range<2>(WM, WN)), k);
 }
 
@@ -1464,10 +1509,10 @@ void ffn(sycl::queue& q, const Layer& L, const float* x, int64_t n_tok, const in
     const bool use_gemm = tc > gemm_min;
     const int T = use_gemm ? 16 * wm : kGemvRows;
     // at most one partial tile an expert on the card; the work-groups past the list repeat its last tile
-    int64_t tiles = std::max<int64_t>(1, std::min<int64_t>(P, (P + T - 1) / T + L.n_hot));
+    int64_t tiles = std::max<int64_t>(1, std::min<int64_t>(P, (P + T - 1) / T + L.n_hot + L.n_cache));
     stage(0, [&] {
       if (P <= kExperts) group_few(q, ids + t0 * n_used, L.slot_of, P, T, s.tl, s.rop);
-      else group(q, ids + t0 * n_used, L.slot_of, P, L.n_hot, T, s.tl, s.rop);
+      else group(q, ids + t0 * n_used, L.slot_of, P, L.n_hot + L.n_cache, T, s.tl, s.rop);
     });
     // The GEMM's grid is the exact tile count, read back (a wait on the queue a call): work-groups past the list would
     // repeat a tile (Gemm), 20% of the hot experts' work at 4,096 tokens and more of the cold set's, whose bound counts

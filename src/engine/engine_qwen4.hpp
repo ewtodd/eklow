@@ -54,6 +54,12 @@ struct Config {
   // A step of one chunk of up to this many tokens (no images, no dumps) runs layer-major in sub-batches of max_batch rows: each layer over every sub-batch before the next,
   // so that a layer's cold set is staged once for the whole chunk (DECISIONS 2026-12-04, qwen4/opt-prefill). 0: max_batch (off). The streams of all its rows live on the card.
   int64_t max_group = 0;
+  // The staging regions as a dynamic expert cache while decoding (DECISIONS 2026-12-04, qwen4/opt-prefill): extra card slots per layer, filled by swaps (every cache_every counted
+  // decode steps, up to cache_swaps experts a layer: the likeliest non-resident in place of the least likely resident, by pick counts decayed by cache_decay a step plus the
+  // profile as a prior); a long prefill empties the cache first. EKLOW_EXPERT_CACHE=0/1 overrides.
+  bool expert_cache = false;
+  int cache_every = 4, cache_swaps = 2;
+  double cache_decay = 0.999;
   int64_t max_logits = 64;   // logits rows per step
   // The routing profile (JSON {"decode": [layer][expert] counts}); empty: every layer's first experts by id, evenly, as many as
   // fit. Experts_per_layer >= 0 (without a profile) puts that many of each layer on the card (-1: as many as fit).
@@ -310,6 +316,13 @@ class Engine {
     int32_t* cold_slot_host = nullptr;  // pinned: the cold set's slot_of
     ref::Weight gate_w{}, down_w{};
     uint64_t gate_stride = 0, down_stride = 0;
+    // dynamic cache (Config::expert_cache): n_cache extra slots after the n_hot of `experts`; cold_ref then holds every expert (cold_slot[e] = e when e is not on the card, else -1)
+    int64_t n_cache = 0;
+    std::vector<int32_t> slot_host;  // per expert: its slot on the card (the mirror of experts.slot_of), or -1
+    std::vector<int32_t> owner;      // per slot, n_hot + n_cache of them: the expert in it, or -1
+    std::vector<double> prior;       // per expert: the profile's rate, scaled
+    const uint8_t* up_data = nullptr;
+    bool cold_dirty = false;         // the cold set must be laid out again from slot_host before the next prefill
   };
 
   float* dev(int64_t n);
@@ -386,6 +399,35 @@ class Engine {
   sycl::event used_[2];
   std::future<sycl::event> staged_;  // the layer being staged, joined when its step reaches it
   std::unique_ptr<cpu::Pool> pool_;
+
+  // The dynamic expert cache. Swaps: planned at a step's start (the victims unmapped at once), copied by a worker thread, published (mapped) at a later step's start once the repacks are done.
+  struct Swap {
+    int layer, expert, slot;
+  };
+  struct SlotUpd {
+    int32_t* dst;
+    int32_t val;
+  };
+  bool cache_on_ = false;
+  std::vector<std::vector<double>> cache_score_;  // per layer and expert: pick counts, each weighted by cache_inc_ of its step (so that the decay costs nothing)
+  double cache_inc_ = 1.0;
+  int64_t cache_steps_ = 0;
+  std::vector<Swap> swaps_;
+  std::future<sycl::event> swap_fut_;
+  sycl::event swap_last_;
+  bool swap_issued_ = false;
+  SlotUpd* upd_host_ = nullptr;  // pinned
+  std::vector<SlotUpd> upd_;
+  void cache_begin(bool card_cold, int64_t T);
+  bool cache_harvest(bool force);
+  void cache_flush();
+  void cache_unmap(int l, int e);
+  void cache_map(int l, int e, int slot);
+  void cache_apply();
+  void cache_rebuild_cold_set(int l);
+  int32_t* slot_of_dev(const Layer& L) { return reinterpret_cast<int32_t*>(L.experts.base + L.experts.slot_of_offset); }
+  int64_t cache_slots_ = 0;
+  uint64_t region_bytes_ = 0;
 
   // Workspace, sized for max_batch tokens.
   Opt opt_;
