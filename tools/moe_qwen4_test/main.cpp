@@ -354,6 +354,7 @@ int main(int argc, char** argv) {
       sycl::free(d_out, q);
     }
     moe::free_scratch(q, scratch);
+    moe::profile_print();  // (EKLOW_MOE_PROFILE=1: the stages of every call summed)
     std::printf("\n%s\n", all_ok ? "all ok" : "FAILED");
     return all_ok ? 0 : 1;
   } catch (const std::exception& e) {
