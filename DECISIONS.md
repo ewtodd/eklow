@@ -5215,3 +5215,20 @@ Not measured yet: the indexer itself on the card (its pooled keys stay there, 1/
 picks cover most of the context, so a layer's K/V would be staged whole: ~64 MiB a layer at 64k, ~2% of a 4,096-token
 chunk), and two slots at once. Tools: `nix/oracle-qwen4.nix`; eklow-oracle `--fast` (flash attention, f16 K/V, as a
 server runs) and `--gen-tensors` / `--gen-sample` (per decode step dumps); `tools/kvgather_test`.
+
+## 2026-12-03 — Correction: two of the sandboxed replay's checks failed correct episodes
+
+The private replay's grader had two bugs, both fixed in the harness (its self-test now covers them) and every recorded
+run regraded:
+- A model that checked a notes file with a search over the whole notes folder, whose result showed the file's lines,
+  was graded "answered without looking": the check read only the call's arguments.
+- A reminder set at the wrong time and then corrected (changed, or cancelled and set again) was graded by its first time:
+  the check read only the "set" calls. It now reads the reminders the calls leave behind.
+
+Changes: Qwen3.8-27B 119 -> 122 of 126 on the 4090 (2026-11-24, the excluded group-membership moment aside), Qwen3.6-35B
+87 -> 88, Inkling through eklow 40 -> 41 of 41 (M4) and 47 -> 48 of 48 (2026-11-27). **Swift Inkling 2 Mini through
+eklow (entries above): high 45 -> 47 of 48, max 43 -> 46 of 48**, over the bar of 45 it was held to. Its "7 of 12 through
+eklow against 12 of 12 through llama.cpp" on the time-zone moment was the second bug: through eklow it set 19:00 and then
+corrected itself to 18:00 Central in five of those episodes. The engine-against-llama.cpp gap on Swift's tool prompt
+(~1.3x llama.cpp's own CPU-against-CUDA mean KL) stands but does not show in the replay. Swift stays dropped (the owner's
+choice, made on the wrong numbers; Qwen 4 is the next model).

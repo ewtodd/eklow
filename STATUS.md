@@ -89,9 +89,9 @@ with its measurements); what eklow is and its numbers: `README.md`.
 
 ## Open, in order
 
-0. **Swift Inkling 2 Mini: not switched, dropped** (DECISIONS 2026-12-03): through eklow 43/48 at max against the base's
-   47/48; the owner judged the remaining gap to llama.cpp not worth chasing. `tools/ref/inkling/swift_splice.py` remakes
-   the GGUF if wanted. Next candidate: Qwen 4 35B-A3B (with Engram) once released.
+0. **Swift Inkling 2 Mini: dropped** (DECISIONS 2026-12-03, and its correction the same day: regraded, Swift through eklow
+   is 46/48 at max and 47/48 at high against the base's 48/48; it was dropped on the earlier, wrong 43/48).
+   `tools/ref/inkling/swift_splice.py` remakes the GGUF if wanted. Next: Qwen 4 35B-A3B (released 2026-12-03).
    **The draft's end-of-turn failures** (DECISIONS 2026-11-27) are fixed in bb5b174, deployed (production runs f82a9ec
    since 2026-11-29).
    **Inkling's speed**: the owner deploys the v2 adapter (/etc/nixos 3241a67f, `colmena apply --on fiona`). Fusing
