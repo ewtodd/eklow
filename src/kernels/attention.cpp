@@ -874,7 +874,6 @@ void run_segments(sycl::queue& q, const sycl::half* qt, const Tokens& tok, const
   const int32_t H2 = int32_t(c.n_head_kv), tph = (rows + 7) / 8, R = (rows + 255) / 256 * 256, H = int32_t(n_head);
   const int32_t* last = tok.hi ? tok.hi : tok.pos;
   const size_t p_halves = size_t(R) * kSeg, st_floats = SegStats::floats(R, D);
-  const size_t head_bytes = p_halves * sizeof(sycl::half) + st_floats * sizeof(float);
   sycl::half* P = grow(q, scratch.p, scratch.p_halves, p_halves, "attention segment probabilities");
   float* stat = grow(q, scratch.stat, scratch.stat_floats, st_floats, "attention segment statistics");
   const SegStats st(stat, R);
