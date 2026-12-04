@@ -401,6 +401,9 @@ eklow_sycl(eklow-engine-run-qwen4)
 # Qwen 4 35B-A3B's routing profile from real traffic (--expert-profile) and its text tools.
 install(FILES data/qwen4-35b-a3b-experts.json DESTINATION share/eklow)
 install(TARGETS eklow-chat-qwen4 eklow-parse-qwen4 eklow-grammar-test-qwen4 eklow-engine-run-qwen4 RUNTIME DESTINATION bin)
+add_executable(eklow-engine-q3-qwen4 tools/engine_q3_qwen4/main.cpp)
+target_link_libraries(eklow-engine-q3-qwen4 PRIVATE eklow_qwen4_engine)
+eklow_sycl(eklow-engine-q3-qwen4)
 
 # The 4090's decode picks through an LRU cache of QSA's pages: misses a step.
 add_executable(eklow-qsa-replay tools/qsa_replay/main.cpp)

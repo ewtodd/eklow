@@ -102,6 +102,8 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
     throw std::runtime_error("qwen4 engine: the DeltaNet layers' shape is not the gdn kernels'");
   if (cfg_.n_expert > 256 || cfg_.n_expert % 32) throw std::runtime_error("qwen4 engine: unsupported expert count");
   length_.assign(size_t(c_.n_slots), 0);
+  pending_.assign(size_t(c_.n_slots), 0);
+  accepted_.assign(size_t(c_.n_slots), -1);
   auto need = [&](const std::string& name) -> const gguf::Tensor& {
     const gguf::Tensor* t = m.tensor(name);
     if (!t) throw std::runtime_error(m.gguf().path() + ": missing tensor " + name);
@@ -253,6 +255,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
 
 Engine::~Engine() {
   q_.wait();
+  snaps_.clear();  // their pages go back to the Extras
   for (auto& L : layers_)
     if (L.experts.base) moe::free_layer(q_, L.experts);
   moe::free_scratch(q_, moe_scratch_);
@@ -372,6 +375,8 @@ void Engine::place_experts(const model::Qwen4Model& m) {
 
 void Engine::release(int slot) {
   length_[size_t(slot)] = 0;
+  pending_[size_t(slot)] = 0;
+  accepted_[size_t(slot)] = -1;
   gbook_[size_t(slot)] = gdn::SlotBook{};
   gdn::reset_slot(q_, gcache_, slot);
   extras_->release(slot);
@@ -451,8 +456,9 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     if (n > c_.max_chunk) throw std::runtime_error("qwen4 engine: chunk longer than max_chunk");
     if (n == 0) continue;
     if (in_step[size_t(c.slot)] > 0) throw std::runtime_error("qwen4 engine: a slot twice in a step");
-    rows.chunks.push_back({c.slot, rows.n, n, c.start_pos});
-    gslots.push_back(gbook_[size_t(c.slot)].next(c.slot, int32_t(rows.n), int32_t(n), -1, -1, c_.max_pending));
+    if (pending_[size_t(c.slot)] > 0) throw std::runtime_error("qwen4 engine: a slot with an unresolved verify block steps: accept() first");
+    if (c.verify && n > c_.max_pending) throw std::runtime_error("qwen4 engine: a verify block longer than max_pending");
+    rows.chunks.push_back({c.slot, rows.n, n, c.start_pos, c.verify});
     for (int64_t i = 0; i < n; ++i) {
       rows.token.push_back(c.tokens[size_t(i)]);
       rows.slot.push_back(c.slot);
@@ -468,6 +474,15 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   if (T > c_.max_batch) throw std::runtime_error("qwen4 engine: step larger than max_batch");
   if (R > c_.max_logits) throw std::runtime_error("qwen4 engine: too many logits rows");
   if ((dump || teacher) && chunks.size() > 1) throw std::runtime_error("qwen4 engine: dumps and teachers take steps of one chunk");
+  // room in the pool for the rows, or PoolFull with nothing changed
+  extras_->reserve(rows.chunks);
+  for (const auto& sp : rows.chunks) {
+    // a slot with accepted rows replays them first (the step applies the previous verify block's accept); a verify block leaves its rows pending
+    gslots.push_back(gbook_[size_t(sp.slot)].next(sp.slot, int32_t(sp.row0), int32_t(sp.n), accepted_[size_t(sp.slot)] >= 0 ? int32_t(accepted_[size_t(sp.slot)]) : -1,
+                                                  sp.verify ? 0 : -1, c_.max_pending));
+    accepted_[size_t(sp.slot)] = -1;
+    pending_[size_t(sp.slot)] = sp.verify ? sp.n : 0;
+  }
 
   // the step's arrays go up through pinned memory and a copying kernel
   {
@@ -644,6 +659,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     emit(nm("ffn_out", il), f_, {E, T});
     mark("shared");
     if (!forced(nm("l_last", il), x_, T * HC * E)) extras_->hc_combine(q_, f_, inj_, T, x_);
+    if (tap_) tap_(il, x_, rows);
     emit(nm("l_last", il), x_, {E, HC, T});
     mark("hc_combine");
   }
@@ -673,6 +689,91 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   if (step_timing)
     std::fprintf(stderr, "step: %lld tokens in %.2f ms\n", (long long)T, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count());
   return out;
+}
+
+
+// ---- Q3: verify blocks and snapshots ---------------------------------------------------------------------------------------------
+
+struct Engine::Snap {
+  int64_t pos = 0;
+  uint8_t* gdn = nullptr;  // pinned: the DeltaNet state and conv of every layer (gdn::Cache::snapshot_bytes)
+  sycl::queue* q = nullptr;
+  std::unique_ptr<Extras::State> extras;
+  ~Snap() {
+    if (gdn) sycl::free(gdn, *q);
+  }
+};
+
+void Engine::accept(int slot, int64_t a) {
+  if (slot < 0 || slot >= c_.n_slots) throw std::runtime_error("qwen4 engine: bad slot");
+  const int64_t n = pending_[size_t(slot)];
+  if (n == 0) throw std::runtime_error("qwen4 engine: accept without a verify block");
+  if (a < 0 || a > n) throw std::runtime_error("qwen4 engine: accept " + std::to_string(a) + " of " + std::to_string(n) + " rows");
+  const int64_t start = length_[size_t(slot)] - n;
+  pending_[size_t(slot)] = 0;
+  accepted_[size_t(slot)] = a;
+  length_[size_t(slot)] = start + a;
+  if (a < n) extras_->truncate(slot, start + a);
+}
+
+void Engine::flush_accepted(int slot) {
+  const int64_t a = accepted_[size_t(slot)];
+  if (a < 0) return;
+  // gdn's replay of the accepted rows, as a step of no new tokens (the fused kernel reads no inputs for them)
+  std::vector<gdn::SlotStep> st{gbook_[size_t(slot)].next(slot, 0, 0, int32_t(a), 0, c_.max_pending)};
+  gdn::Plan plan = gdn::make_plan(q_, st);
+  gdn::Inputs in{};
+  in.x = in.z = in.a = in.b = qkvz_;
+  for (const Layer& L : layers_)
+    if (L.recurrent) gdn::step_fused(q_, L.gdn_w, gcache_, L.gdn_index, plan, in, act_ssm_);
+  q_.wait();
+  gdn::free_plan(q_, plan);
+  accepted_[size_t(slot)] = -1;
+}
+
+Engine::SnapshotId Engine::snapshot(int slot) {
+  if (slot < 0 || slot >= c_.n_slots) throw std::runtime_error("qwen4 engine: bad slot");
+  if (pending_[size_t(slot)] > 0) throw std::runtime_error("qwen4 engine: snapshot of a slot with an unresolved verify block");
+  flush_accepted(slot);
+  auto s = std::make_unique<Snap>();
+  s->q = &q_;
+  s->pos = length_[size_t(slot)];
+  s->gdn = static_cast<uint8_t*>(sycl::malloc_host(size_t(gcache_.snapshot_bytes()), q_));
+  if (!s->gdn) throw std::runtime_error("qwen4 engine: out of pinned host memory for a snapshot");
+  gdn::snapshot_to_host(q_, gcache_, slot, s->gdn);
+  q_.wait();
+  s->extras = extras_->snapshot(slot, s->pos);
+  const SnapshotId id = next_snap_++;
+  snaps_[id] = std::move(s);
+  return id;
+}
+
+void Engine::restore(int slot, SnapshotId id) {
+  if (slot < 0 || slot >= c_.n_slots) throw std::runtime_error("qwen4 engine: bad slot");
+  auto it = snaps_.find(id);
+  if (it == snaps_.end()) throw std::runtime_error("qwen4 engine: no such snapshot");
+  Snap& s = *it->second;
+  release(slot);
+  gdn::restore_from_host(q_, gcache_, slot, s.gdn);
+  q_.wait();
+  extras_->restore(slot, s.extras.get(), s.pos);  // may throw PoolFull: the slot stays empty
+  length_[size_t(slot)] = s.pos;
+}
+
+void Engine::drop(SnapshotId id) {
+  if (!snaps_.erase(id)) throw std::runtime_error("qwen4 engine: no such snapshot");
+}
+
+int64_t Engine::snapshot_length(SnapshotId id) const {
+  auto it = snaps_.find(id);
+  if (it == snaps_.end()) throw std::runtime_error("qwen4 engine: no such snapshot");
+  return it->second->pos;
+}
+
+uint64_t Engine::snapshot_host_bytes(SnapshotId id) const {
+  auto it = snaps_.find(id);
+  if (it == snaps_.end()) throw std::runtime_error("qwen4 engine: no such snapshot");
+  return uint64_t(gcache_.snapshot_bytes()) + (it->second->extras ? it->second->extras->host_bytes() : 0);
 }
 
 }  // namespace eklow::engine::qwen4

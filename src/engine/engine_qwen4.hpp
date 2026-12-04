@@ -29,6 +29,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -58,11 +59,21 @@ struct Config {
   int max_pending = 16;                            // DeltaNet tokens a slot may leave pending (verify blocks)
 };
 
+// Thrown by step() before it changes anything, and by restore(), when the K/V pool (or a slot's context) cannot hold the rows: the request
+// ends with `length`, as Inkling's pool does.
+struct PoolFull : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 struct Chunk {
   int slot;
   int64_t start_pos;  // position of tokens[0]
   std::vector<int32_t> tokens;
   int64_t logits_rows = 1;
+  // A verify block (speculative decoding): tokens[0] is the anchor (the last accepted token, not yet run), the rest are drafted. Ask for
+  // logits_rows = tokens.size() to get each row's. The rows' DeltaNet updates stay pending (at most Config::max_pending rows) and the slot may
+  // not step again until Engine::accept(slot, a) says how many of the rows stay; the K/V, indexer and n-gram state of the others go.
+  bool verify = false;
 };
 
 // A step's rows, chunk after chunk, for the Extras.
@@ -73,6 +84,7 @@ struct Rows {
   struct Span {
     int slot;
     int64_t row0, n, start_pos;
+    bool verify = false;
   };
   std::vector<Span> chunks;
   const int32_t* slot_dev = nullptr;  // the same on the card (pos as int32)
@@ -100,6 +112,24 @@ class Extras {
   virtual void attention(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* qkv, float* att) = 0;
   // A slot's sequence ended (or restarts at position 0): its K/V and histories go.
   virtual void release(int slot) { (void)slot; }
+
+  // ---- slots on one pool, snapshots, rollback (Q3). The defaults are for Extras that keep nothing a slot owns.
+  // Called by Engine::step before anything else with the step's chunks: makes room for them (the pages of the K/V pool) or throws PoolFull
+  // having changed nothing.
+  virtual void reserve(const std::vector<Rows::Span>& chunks) { (void)chunks; }
+  // Positions the pool can still take (all slots' and snapshots' pages counted), INT64_MAX when there is no pool.
+  virtual int64_t free_positions() const { return INT64_MAX; }
+  // A slot's state at position `pos` (= its length): kept in host memory, or shared pool pages the state holds a reference to.
+  // restore() puts it into any slot (releasing what the slot held); the object's destructor lets go of what it holds.
+  struct State {
+    virtual ~State() = default;
+    virtual uint64_t host_bytes() const = 0;  // the copies it holds (shared pool pages are not counted)
+  };
+  virtual std::unique_ptr<State> snapshot(int slot, int64_t pos) { (void)slot, (void)pos; return nullptr; }
+  virtual void restore(int slot, const State* s, int64_t pos) { (void)slot, (void)s, (void)pos; }
+  // Positions >= `pos` of the slot are forgotten (a verify's rejected rows, after Engine::accept): K/V, indexer, n-gram state. Only the
+  // rows of the slot's last verify block (and a few before it) may be dropped this way; anything earlier is a restore().
+  virtual void truncate(int slot, int64_t pos) { (void)slot, (void)pos; }
 };
 
 // The Extras of an engine whose kernels are not wired: every call throws, naming the missing piece.
@@ -126,6 +156,32 @@ class Engine {
   // Forgets a slot's sequence.
   void release(int slot);
   int64_t length(int slot) const { return length_[size_t(slot)]; }
+
+  // ---- Q3: snapshots (prefix reuse, rewind) and verify blocks.
+  // A slot's whole state at its length (DeltaNet state and conv, the Extras' K/V pages, pooled keys, indexer ring, n-gram history), kept in
+  // host memory; the slot goes on. The K/V pages are shared, not copied (a reference each), so a snapshot costs the DeltaNet state (~66 MB)
+  // plus its partial tail page, and the pool's free positions drop by the pages only snapshots still hold. Not while a verify block is
+  // unresolved.
+  using SnapshotId = uint64_t;
+  SnapshotId snapshot(int slot);
+  // Replaces the slot's state (whatever it held) by the snapshot's, same slot or another; the slot's length becomes the snapshot's. Throws
+  // PoolFull, the slot then empty, when the tail page finds no room. rewind() is restore() into the slot the snapshot came from.
+  void restore(int slot, SnapshotId id);
+  void rewind(int slot, SnapshotId id) { restore(slot, id); }
+  // Lets the snapshot go (its pages return to the pool when no slot or other snapshot holds them).
+  void drop(SnapshotId id);
+  int64_t snapshot_length(SnapshotId id) const;
+  uint64_t snapshot_host_bytes(SnapshotId id) const;
+  size_t snapshots() const { return snaps_.size(); }
+  // After a verify block of n rows (Chunk::verify) at positions p .. p + n - 1: keeps its first `a` rows (0 <= a <= n), the slot's length is
+  // p + a, and the next step continues from there. The rolled-back rows' K/V etc. are dropped now; DeltaNet's pending rows are accepted or
+  // dropped by the slot's next step (or by a snapshot).
+  void accept(int slot, int64_t a);
+  // Positions the K/V pool can still take (see Extras).
+  int64_t free_positions() const { return extras_->free_positions(); }
+  // Called after every layer's last combine with the step's streams on the card [rows][hc][n_embd] and the step's rows: the draft's taps.
+  using LayerTap = std::function<void(int layer, const float* streams, const Rows& rows)>;
+  void set_layer_tap(LayerTap t) { tap_ = std::move(t); }
 
   const model::Qwen4Config& model() const { return cfg_; }
   const Config& config() const { return c_; }
@@ -177,6 +233,14 @@ class Engine {
   int64_t n_cold_ = 0, n_hot_ = 0;
   std::vector<Layer> layers_;
   std::vector<int64_t> length_;
+  // A slot's verify block: rows left pending (unresolved until accept), and the rows accepted whose DeltaNet update the next step applies.
+  std::vector<int64_t> pending_, accepted_;
+  struct Snap;
+  std::map<SnapshotId, std::unique_ptr<Snap>> snaps_;
+  SnapshotId next_snap_ = 1;
+  LayerTap tap_;
+  // Applies a slot's accepted pending rows to its DeltaNet state now (a step of no new tokens).
+  void flush_accepted(int slot);
 
   // The head and the embedding.
   xmx::Weight head_w_;
