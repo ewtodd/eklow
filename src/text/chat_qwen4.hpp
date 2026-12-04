@@ -52,6 +52,10 @@ struct Qwen4Chat {
   std::vector<ChatPart> generation_parts;  // generation_prompt, as the pieces the prompt's end was made of
   bool continued = false;                  // the prompt ends with the final message, continued
   bool continuation = false;               // the request asked to continue its final message (the output parser reads the prompt's tail first)
+  // The conversation before the final message, rendered alike without the generation prompt (media markers expanded alike); has_prefix
+  // is false for a continuation, a single message, or a render that failed.
+  std::vector<ChatPart> prefix_parts;
+  bool has_prefix = false;
   Qwen4Mode mode;                          // for the output parser and the grammar
   // The grammar llama-server builds for the request (GBNF text, token ids as <[N]>): empty with no tools (or tool_choice none) and no
   // response format. text/grammar_text_qwen4.hpp; the sampler's side is serve/tool_grammar_qwen4.hpp.
