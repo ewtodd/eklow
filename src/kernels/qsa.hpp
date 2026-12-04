@@ -41,7 +41,7 @@ constexpr int kScaleGroup = 64;
 //   2  fp16: [kv head][K | V][cell][256] half (8,192 B), no scales
 //   3  K fp16, V int8 (6,272 B);  4  K int8, V fp16 (6,272 B). A page is [kv head][K | V] regions of kKb / kVb bytes, then the scales.
 #ifndef EKLOW_QSA_KV
-#define EKLOW_QSA_KV 0
+#define EKLOW_QSA_KV 4
 #endif
 constexpr int kKvMode = EKLOW_QSA_KV;
 constexpr bool kHadamard = kKvMode == 1, kKf16 = kKvMode == 2 || kKvMode == 3, kVf16 = kKvMode == 2 || kKvMode == 4;

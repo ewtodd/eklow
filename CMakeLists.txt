@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.28)
 project(eklow LANGUAGES CXX)
 
 # QSA's K/V page format (src/kernels/qsa.hpp): 0 int8 per 64, 1 int8 with the Hadamard rotation, 2 fp16, 3 K fp16 V int8, 4 K int8 V fp16
-set(EKLOW_QSA_KV 0 CACHE STRING "QSA K/V page format")
+set(EKLOW_QSA_KV 4 CACHE STRING "QSA K/V page format")
 add_compile_definitions(EKLOW_QSA_KV=${EKLOW_QSA_KV})
 
 set(CMAKE_CXX_STANDARD 20)
