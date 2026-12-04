@@ -25,6 +25,10 @@
 
 namespace eklow::xmx {
 
+// The thread target of a one-row Q8_0 GEMV (kernels/xmx_fmt_gemv.hpp): the launch has about this many threads in all. 4,096 was the default of the
+// other formats; 16,384 is 1.5x faster on Qwen 4's big projections (qwen4/opt-decode). Engine::Opt::q8_threads switches it for A/B runs.
+inline int64_t g_q8_threads1 = 16384;
+
 // The weight formats. Q4_0 (every path takes it); Q8_0 and F16 (from F16, BF16 or F32 files)
 // only the fp16 GEMM, for EmbeddingGemma 2 and the vision encoders. Tiles of 8 columns x 32 K in the same
 // [N/8][K/32] order: Q8_0 256 bytes of int8 laid out as the fp16 B operand (each 16-K half, element (k, n) at

@@ -642,6 +642,7 @@ int main(int argc, char** argv) {
         for (const std::string& n : split_csv(ab_opts)) {
           if (n == "hc_fuse") on.hc_fuse = true, off.hc_fuse = false;
           else if (n == "shared_early") on.shared_early = true, off.shared_early = false;
+          else if (n == "q8_threads") on.q8_threads = true, off.q8_threads = false;
           else throw std::runtime_error("--ab: unknown option " + n);
         }
         auto snap = eng.snapshot(0);
@@ -670,7 +671,13 @@ int main(int argc, char** argv) {
         run_gen(gen_both);
         std::printf("decode fed llama.cpp's greedy tokens, CHUNKS OF %lld rows, %lld steps: top-1 agrees at %lld, mean KL %.3e\n", (long long)gen_both, (long long)done, (long long)agree, klsum / double(std::max<int64_t>(done, 1)));
       } else {
+        std::map<std::string, double> gprof;
+        if (profile_on) eng.set_profile(&gprof);  // with EKLOW_HOST_PROFILE=1 the host's time a stage, without waiting for the card
         run_gen(gen_chunk);
+        if (profile_on) {
+          eng.set_profile(nullptr);
+          for (const auto& [k, v] : gprof) std::printf("  %-12s %8.3f ms a step\n", k.c_str(), v * 1e3 / double(std::max<int64_t>(1, int64_t(ms.size()))));
+        }
       }
       std::sort(ms.begin(), ms.end());
       std::printf("decode fed llama.cpp's greedy tokens, %lld steps: top-1 agrees at %lld, mean KL %.3e, median step %.2f ms\n", (long long)done, (long long)agree, klsum / double(std::max<int64_t>(done, 1)), ms.empty() ? 0.0 : ms[ms.size() / 2]);

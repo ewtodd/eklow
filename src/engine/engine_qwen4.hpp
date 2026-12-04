@@ -59,6 +59,7 @@ struct Config {
   int cpu_threads = 8;                             // the cold experts' pool, the calling thread included
   int max_pending = 16;                            // DeltaNet tokens a slot may leave pending (verify blocks)
   bool mtp = false;                                // the MTP block (blk.<n_layer>, llama.cpp's nextn layer) as a draft: needs Extras built with it (DECISIONS 2026-12-04)
+  int64_t mtp_vocab = 0;                           // the MTP draft's head over the first this many token ids (0: all)
 };
 
 // Thrown by step() before it changes anything, and by restore(), when the K/V pool (or a slot's context) cannot hold the rows: the request
@@ -262,9 +263,13 @@ class Engine {
   struct Opt {
     bool hc_fuse = true;       // the combine folded into the next hyper-connection mix (steps of up to 16 rows)
     bool shared_early = true;  // the shared expert queued before the host waits for the cold experts' rows
+    bool q8_threads = true;    // one-row Q8_0 GEMVs with 16,384 threads, not 4,096 (xmx::g_q8_threads1; process-wide)
   };
   const Opt& opt() const { return opt_; }
-  void set_opt(const Opt& o) { opt_ = o; }
+  void set_opt(const Opt& o) {
+    opt_ = o;
+    xmx::g_q8_threads1 = o.q8_threads ? 16384 : 4096;
+  }
   void drain() { q_.wait(); }
   Extras& extras() { return *extras_; }
 
@@ -356,6 +361,7 @@ class Engine {
 
   // Workspace, sized for max_batch tokens.
   Opt opt_;
+  double cold_wait_ms_ = 0, cold_cpu_ms_ = 0;  // EKLOW_STEP_TIMING: a step's host time waiting for the routing, and in the CPU experts
   float* xalt_ = nullptr;  // the second residual buffer of the fused mixes (kFuseRows rows)
   static constexpr int64_t kFuseRows = 16;
   float *x_ = nullptr, *cur_ = nullptr, *inj_ = nullptr, *o_ = nullptr, *f_ = nullptr, *fm_ = nullptr, *sh_ = nullptr, *sg_ = nullptr;

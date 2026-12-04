@@ -244,6 +244,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   // Workspace.
   x_ = dev(B * HCD);
   xalt_ = dev(kFuseRows * HCD);
+  if (const char* v = std::getenv("EKLOW_MTP_VOCAB")) c_.mtp_vocab = std::atoll(v);  // experiments: the draft's head over the first N ids
   if (const char* o = std::getenv("EKLOW_Q4_OPT")) {
     std::stringstream ss(o);
     for (std::string t; std::getline(ss, t, ',');) {
@@ -252,8 +253,10 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
       const std::string n = (t[0] == '-' || t[0] == '+') ? t.substr(1) : t;
       if (n == "hc_fuse") opt_.hc_fuse = on;
       else if (n == "shared_early") opt_.shared_early = on;
+      else if (n == "q8_threads") opt_.q8_threads = on;
       else throw std::runtime_error("EKLOW_Q4_OPT: unknown option " + n);
     }
+    xmx::g_q8_threads1 = opt_.q8_threads ? 16384 : 4096;
   }
   cur_ = dev(B * E);
   inj_ = dev(B * cfg_.hc);
@@ -448,7 +451,12 @@ void Engine::release(int slot) {
 
 void Engine::cold(const Layer& L, int64_t T, sycl::event packed) {
   const int64_t E = cfg_.n_embd, NU = cfg_.n_expert_used, F = cfg_.n_ff_exp;
+  static const bool timing = std::getenv("EKLOW_STEP_TIMING") != nullptr;
+  static const bool skip_cold = std::getenv("EKLOW_SKIP_COLD") != nullptr;  // timing only: the cold experts are not run (the output is wrong)
+  if (skip_cold) return;
+  const auto tc0 = std::chrono::steady_clock::now();
   packed.wait();
+  const auto tc1 = std::chrono::steady_clock::now();
   // the step's cold pairs by expert, so that each cold expert's weights are read once for all its tokens
   std::vector<std::vector<std::pair<int32_t, int32_t>>> by(L.cold_ref.size());
   bool any = false;
@@ -501,6 +509,11 @@ void Engine::cold(const Layer& L, int64_t T, sycl::event packed) {
   }
   // the card adds the rows straight from pinned host memory
   ref::add(q_, fm_, hrows_, T * E, fm_);
+  if (timing) {
+    const auto tc2 = std::chrono::steady_clock::now();
+    cold_wait_ms_ += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+    cold_cpu_ms_ += std::chrono::duration<double, std::milli>(tc2 - tc1).count();
+  }
 }
 
 std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::DumpSink* dump, const Teacher* teacher) {
@@ -662,7 +675,8 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   auto t_mark = std::chrono::steady_clock::now();
   auto mark = [&](const char* name) {
     if (!profile_) return;
-    q_.wait();
+    static const bool host_only = std::getenv("EKLOW_HOST_PROFILE") != nullptr;  // the host's time in each stage, submitting without waiting for the card
+    if (!host_only) q_.wait();
     const auto now = std::chrono::steady_clock::now();
     (*profile_)[name] += std::chrono::duration<double>(now - t_mark).count();
     t_mark = now;
@@ -794,6 +808,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     mark("hc_combine");
   }
   if (pend) extras_->hc_combine_to(q_, xc, pend, inj_, T, x_);  // the last layer's combine, into x_ whichever buffer the streams are in
+  const auto t_submitted = std::chrono::steady_clock::now();
   q_.wait();
   gdn::free_plan(q_, plan);
   (void)t_work0;
@@ -818,6 +833,11 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   std::vector<float> out(size_t(R * V));
   q_.memcpy(out.data(), logits_, out.size() * sizeof(float)).wait();
   if (dump && dump->wants("result_output")) dump->put("result_output", out, {V, R});
+  if (step_timing) {
+    std::fprintf(stderr, "step: the layers were submitted after %.2f ms\n", std::chrono::duration<double, std::milli>(t_submitted - t_step0).count());
+    std::fprintf(stderr, "step: cold rows: the host waited %.2f ms for the card's routing and spent %.2f ms on the CPU experts\n", cold_wait_ms_, cold_cpu_ms_);
+    cold_wait_ms_ = cold_cpu_ms_ = 0;
+  }
   if (step_timing)
     std::fprintf(stderr, "step: %lld tokens in %.2f ms\n", (long long)T, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count());
   return out;

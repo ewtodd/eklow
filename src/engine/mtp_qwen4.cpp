@@ -148,7 +148,10 @@ void Engine::mtp_pass(const std::vector<int32_t>& tok, const std::vector<int64_t
 
 // The top 16 (ids, logits) of the MTP head for the given rows of the block's output streams `x` [rows][hc][E] (at most max_logits).
 std::vector<std::pair<std::vector<int32_t>, std::vector<float>>> Engine::mtp_top16(const float* x, const std::vector<int64_t>& row_idx) {
-  const int64_t E = cfg_.n_embd, HC = cfg_.hc, V = cfg_.n_vocab, R = int64_t(row_idx.size());
+  // The draft's head over the first mtp_vocab token ids only (Config::mtp_vocab; the ids of a BPE vocabulary run from the most frequent merges): the
+  // GEMV reads 540 MB of Q8_0 for the full 248k, 1.5 ms of a 3.8 ms pass. A token outside is never drafted; verification is unchanged.
+  const int64_t V = c_.mtp_vocab > 0 ? std::min<int64_t>(cfg_.n_vocab, c_.mtp_vocab / 8 * 8) : cfg_.n_vocab;
+  const int64_t E = cfg_.n_embd, HC = cfg_.hc, R = int64_t(row_idx.size());
   if (R > c_.max_logits) throw std::runtime_error("qwen4 mtp: too many drafting slots at once");
   std::vector<int32_t> idx32(row_idx.begin(), row_idx.end());
   q_.memcpy(lrows_, idx32.data(), size_t(R) * 4);
@@ -159,7 +162,7 @@ std::vector<std::pair<std::vector<int32_t>, std::vector<float>>> Engine::mtp_top
   for (int64_t r0 = 0; r0 < R; r0 += xmx::kFp16Rows) {
     const int64_t rc = std::min<int64_t>(xmx::kFp16Rows, R - r0);
     xmx::quantize(q_, mixed + r0 * E, rc, act_head_);
-    xmx::matmul(q_, act_head_, head_w_, logits_ + r0 * V);
+    xmx::matmul(q_, act_head_, V < cfg_.n_vocab ? xmx::rows_of(head_w_, 0, V) : head_w_, logits_ + r0 * V);
   }
   dflash::topk16(q_, logits_, R, V, tk_sids_, tk_svals_, tk_ids_, tk_vals_);
   std::vector<int32_t> ids(static_cast<size_t>(R * 16));

@@ -876,6 +876,11 @@ int main(int argc, char** argv) {
       // The side models are on the card already, so the experts' placement sees what they left. The QSA extras (the K/V pool in
       // host memory, a cache of picked blocks a (layer, slot) and the prefill stage on the card) go on before the engine too.
       qmodel = std::make_unique<model::Qwen4Model>(shards_of(model_path));
+      // EKLOW_PLACEMENT_LOG: the card's free memory after each piece that goes on before the experts
+      auto free_log = [&](const char* what) {
+        if (std::getenv("EKLOW_PLACEMENT_LOG")) std::fprintf(stderr, "eklow-server: %.0f MB free %s\n", double(rt::free_memory(q.get_device()).value_or(0)) / 1e6, what);
+      };
+      free_log("before the QSA extras (the side models are on)");
       const int64_t pool = kv_pool > 0 ? kv_pool : 300000;
       engine::qwen4::QsaConfig qc;
       qc.n_slots = slots;
@@ -884,7 +889,9 @@ int main(int argc, char** argv) {
       qc.max_rows = batch;
       qc.mtp = mtp;
       auto qsa = engine::qwen4::make_qsa(q, *qmodel, qc);
+      free_log("after the QSA attention (K/V pool in host memory, caches, prefill stage)");
       auto extras = std::make_unique<engine::qwen4::KernelExtras>(q, *qmodel, slots, batch, shards_of(model_path).back(), 8, std::move(qsa), mtp);
+      free_log("after the hyper-connection mixers, the n-gram embedding and the MTP head's extras");
       engine::qwen4::Config qcfg;
       qcfg.mtp = mtp;
       qcfg.n_slots = slots;
