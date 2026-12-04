@@ -324,6 +324,9 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   if (const char* s = std::getenv("EKLOW_COLD_STAGE")) stage_cold_ = std::atoi(s) != 0;
   if (const char* s = std::getenv("EKLOW_COLD_CARD_MIN")) cold_card_min_ = std::atoll(s);
   if (c_.max_batch <= cold_card_min_) stage_cold_ = false;  // no step would use it
+  if (const char* s = std::getenv("EKLOW_EXPERT_CACHE")) c_.expert_cache = std::atoi(s) != 0;
+  if (const char* s = std::getenv("EKLOW_CACHE_EVERY")) c_.cache_every = std::atoi(s);
+  if (const char* s = std::getenv("EKLOW_CACHE_SWAPS")) c_.cache_swaps = std::atoi(s);
   mem("after the workspace, before the experts");
   place_experts(m);
   mem("after the experts");
@@ -523,6 +526,7 @@ void Engine::place_experts(const model::Qwen4Model& m) {
       std::vector<bool> cold(static_cast<size_t>(NE));
       for (int64_t e = 0; e < NE; ++e) cold[size_t(e)] = !hot[size_t(l)][size_t(e)];
       L.gate_w = ref::Weight{sr.g->type, E, F, sr.g->data, sr.gs / uint64_t(F)};
+      L.up_data = sr.u->data;
       L.down_w = ref::Weight{sr.d->type, F, E, sr.d->data, sr.ds / uint64_t(E)};
       L.gate_stride = sr.gs, L.down_stride = sr.ds;
       if (sr.us != sr.gs) throw std::runtime_error("qwen4 engine: gate and up experts of different sizes");
@@ -549,6 +553,72 @@ void Engine::place_experts(const model::Qwen4Model& m) {
       }
       copy_ = std::make_unique<rt::CopyEngine>(q_);
       stager_ = std::make_unique<moe::ColdStager>(q_, *copy_, mg, md, kStageGroup, kStageRing);
+      region_bytes_ = region;
+      if (c_.expert_cache) {
+        // The regions are idle while decoding: they hold each layer's extra slots (the same count in every layer that has cold experts, as many as fit; at most the layer's cold count)
+        auto cacheable = [&](int l) {
+          const Layer& L = layers_[size_t(l)];
+          return l < int(NLp) && L.experts.base && L.cold_set.bytes > 0 && L.up_data;
+        };
+        auto fit = [&](int64_t C, bool apply) {
+          int r = 0;
+          uint64_t off = 0;
+          for (int l = 0; l < int(NLp); ++l) {
+            if (!cacheable(l)) continue;
+            Layer& L = layers_[size_t(l)];
+            const int64_t c = std::min<int64_t>(C, NE - L.experts.n_hot);
+            if (c <= 0) continue;
+            const uint64_t need = (moe::cache_bytes(L.experts, c) + 255) / 256 * 256;
+            if (off + need > region) ++r, off = 0;
+            if (r >= 2 || need > region) return false;
+            if (apply) moe::set_cache(L.experts, staging_[r] + off, c);
+            off += need;
+          }
+          return true;
+        };
+        int64_t C = 0;
+        for (int64_t c = 48; c >= 1 && C == 0; --c)
+          if (fit(c, false)) C = c;
+        if (C > 0) {
+          fit(C, true);
+          cache_score_.assign(size_t(NLp), std::vector<double>(size_t(NE), 0.0));
+          for (int l = 0; l < int(NLp); ++l) {
+            Layer& L = layers_[size_t(l)];
+            if (L.experts.n_cache == 0) continue;
+            const Src& sr = src[size_t(l)];
+            L.n_cache = L.experts.n_cache;
+            L.slot_host.assign(size_t(NE), -1);
+            L.owner.assign(size_t(L.experts.n_hot + L.n_cache), -1);
+            int32_t s = 0;
+            int64_t tot = 0;
+            for (int64_t e = 0; e < NE; ++e) {
+              tot += count[size_t(l)][size_t(e)];
+              if (hot[size_t(l)][size_t(e)]) L.slot_host[size_t(e)] = s, L.owner[size_t(s)] = int32_t(e), ++s;
+            }
+            L.prior.assign(size_t(NE), 0.0);
+            if (tot > 0)
+              for (int64_t e = 0; e < NE; ++e) L.prior[size_t(e)] = 256.0 * double(count[size_t(l)][size_t(e)]) / double(tot);
+            L.cold_ref.clear();
+            for (int64_t e = 0; e < NE; ++e) {
+              cpu::ExpertRef r;
+              r.gu_type = cpu_type(sr.g->type);
+              r.dn_type = cpu_type(sr.d->type);
+              r.gu = sr.g->data + uint64_t(e) * sr.gs;
+              r.up = sr.u->data + uint64_t(e) * sr.us;
+              r.dn = sr.d->data + uint64_t(e) * sr.ds;
+              r.gu_scale = r.dn_scale = 1.0f;
+              L.cold_ref.push_back(r);
+              L.cold_slot[size_t(e)] = L.slot_host[size_t(e)] >= 0 ? -1 : int32_t(e);
+            }
+            cache_slots_ += L.n_cache;
+          }
+          upd_host_ = sycl::malloc_host<SlotUpd>(16384, q_);
+          if (!upd_host_) throw std::runtime_error("qwen4 engine: out of pinned host memory");
+          owned_.push_back(upd_host_);
+          cache_on_ = true;
+          std::fprintf(stderr, "qwen4 engine: expert cache: %lld slots (%lld a layer) in the staging regions\n", (long long)cache_slots_, (long long)C);
+        }
+      }
     } else {
       stage_cold_ = false;
     }
@@ -601,6 +671,11 @@ void Engine::cold(const Layer& L, int64_t T, sycl::event packed) {
   const auto tc0 = std::chrono::steady_clock::now();
   spin_wait_event(packed);
   const auto tc1 = std::chrono::steady_clock::now();
+  if (cache_on_ && T <= kFuseRows) {  // the decode-sized steps' picks, hot and cold, count towards the cache's choices
+    const size_t li = size_t(&L - layers_.data());
+    if (li < cache_score_.size() && L.n_cache > 0)
+      for (int64_t i = 0; i < T * NU; ++i) cache_score_[li][size_t(hids_[i])] += cache_inc_;
+  }
   // the step's cold pairs by expert, so that each cold expert's weights are read once for all its tokens
   std::vector<std::vector<std::pair<int32_t, int32_t>>> by(L.cold_ref.size());
   bool any = false;
@@ -891,6 +966,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       return;
     }
   };
+  cache_begin(card_cold, T);
   if (card_cold) start_stage(0, 0);
   // Decode-sized steps fold each block's combine into the next mix (hc_mix_fused): the streams ping-pong between x_ and xalt_, `pend` is the
   // block (with inj_) whose combine into xc is still to do. Dumps, teachers and taps want every combine as a stage of its own.
@@ -1135,6 +1211,152 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   return out;
 }
 
+
+// ---- The dynamic expert cache (DECISIONS 2026-12-04, qwen4/opt-prefill) ---------------------------------------------------------------------------------
+
+void Engine::cache_unmap(int l, int e) {
+  Layer& L = layers_[size_t(l)];
+  const int32_t s = L.slot_host[size_t(e)];
+  if (s < 0) return;
+  L.slot_host[size_t(e)] = -1;
+  L.owner[size_t(s)] = -1;
+  L.cold_slot[size_t(e)] = int32_t(e);
+  L.cold_dirty = true;
+  upd_.push_back({slot_of_dev(L) + e, -1});
+}
+
+void Engine::cache_map(int l, int e, int slot) {
+  Layer& L = layers_[size_t(l)];
+  L.slot_host[size_t(e)] = slot;
+  L.owner[size_t(slot)] = e;
+  L.cold_slot[size_t(e)] = -1;
+  L.cold_dirty = true;
+  upd_.push_back({slot_of_dev(L) + e, slot});
+}
+
+// The slot_of changes of this step's start go to the card in one kernel (the later of two changes to one entry wins).
+void Engine::cache_apply() {
+  if (upd_.empty()) return;
+  std::map<int32_t*, int32_t> last;
+  for (const SlotUpd& u : upd_) last[u.dst] = u.val;
+  upd_.clear();
+  if (last.size() > 16384) throw std::runtime_error("qwen4 engine: too many expert cache updates in a step");
+  size_t n = 0;
+  for (const auto& [d, v] : last) upd_host_[n++] = {d, v};
+  SlotUpd* u = upd_host_;
+  q_.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { u[i[0]].dst[0] = u[i[0]].val; });
+}
+
+// The swaps in flight: once their repacks are done (or, forced, waiting for them), the experts are mapped.
+bool Engine::cache_harvest(bool force) {
+  if (swap_fut_.valid()) {
+    if (!force && swap_fut_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    swap_last_ = swap_fut_.get();
+    swap_issued_ = true;
+  }
+  if (!swap_issued_) return true;
+  if (force) swap_last_.wait();
+  else if (swap_last_.get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete) return false;
+  for (const Swap& w : swaps_) cache_map(w.layer, w.expert, w.slot);
+  swaps_.clear();
+  swap_issued_ = false;
+  return true;
+}
+
+// Before a prefill step that runs the cold sets on the card: the staging regions are about to be overwritten, so every cache slot is emptied (its expert goes
+// back to the cold set), and each changed layer's cold set is laid out again from what the layer's own slots hold now.
+void Engine::cache_flush() {
+  cache_harvest(true);
+  const int64_t NE = cfg_.n_expert;
+  for (size_t l = 0; l < cache_score_.size(); ++l) {
+    Layer& L = layers_[l];
+    if (L.n_cache == 0) continue;
+    for (int64_t j = 0; j < L.n_cache; ++j) {
+      const int32_t e = L.owner[size_t(L.experts.n_hot + j)];
+      if (e >= 0) cache_unmap(int(l), e);
+    }
+    if (!L.cold_dirty) continue;
+    cache_rebuild_cold_set(int(l));
+    L.cold_dirty = false;
+  }
+  (void)NE;
+  cache_apply();
+}
+
+void Engine::cache_rebuild_cold_set(int l) {
+  Layer& L = layers_[size_t(l)];
+  const int64_t NE = cfg_.n_expert;
+  std::vector<bool> cold(static_cast<size_t>(NE));
+  for (int64_t e = 0; e < NE; ++e) cold[size_t(e)] = L.slot_host[size_t(e)] < 0;
+  ref::Weight up = L.gate_w;
+  up.data = L.up_data;
+  moe::Layer cs = moe::plan_split(q_, L.gate_w, up, L.down_w, NE, cold);
+  if (cs.bytes > region_bytes_) throw std::runtime_error("qwen4 engine: a cold set outgrew the staging region");
+  L.cold_set = cs;
+  L.cold_src.clear();
+  int32_t rank = 0;
+  for (int64_t e = 0; e < NE; ++e) {
+    L.cold_slot_host[e] = cold[size_t(e)] ? rank++ : -1;
+    if (cold[size_t(e)]) L.cold_src.push_back({L.gate_w.data + uint64_t(e) * L.gate_stride, L.up_data + uint64_t(e) * L.gate_stride, L.down_w.data + uint64_t(e) * L.down_stride});
+  }
+}
+
+// At a step's start: a long prefill empties the cache; otherwise finished swaps are published, and every cache_every decode-sized steps (with none in flight) the next
+// swaps are planned: per layer the likeliest non-resident experts in place of the least likely residents (empty cache slots first), by decayed pick counts plus the prior.
+// The victims are unmapped now (their slots are then unread, and the CPU takes them over); the newcomers are copied by a worker thread and mapped when it is done.
+void Engine::cache_begin(bool card_cold, int64_t T) {
+  if (!cache_on_) return;
+  if (card_cold) {
+    cache_flush();
+    return;
+  }
+  cache_harvest(false);
+  if (T <= kFuseRows) {
+    ++cache_steps_;
+    cache_inc_ /= c_.cache_decay;
+    if (cache_inc_ > 1e30) {
+      for (auto& v : cache_score_)
+        for (double& x : v) x /= cache_inc_;
+      cache_inc_ = 1.0;
+    }
+    if (!swap_issued_ && !swap_fut_.valid() && cache_steps_ % c_.cache_every == 0) {
+      const int64_t NE = cfg_.n_expert;
+      const size_t S = size_t(std::max(1, c_.cache_swaps));
+      const double inv = 1.0 / cache_inc_;
+      swaps_.clear();
+      for (size_t l = 0; l < cache_score_.size(); ++l) {
+        Layer& L = layers_[l];
+        if (L.n_cache == 0) continue;
+        const auto& sc = cache_score_[l];
+        auto score = [&](int64_t e) { return sc[size_t(e)] * inv + L.prior[size_t(e)]; };
+        std::vector<std::pair<double, int>> cand, vic;
+        for (int64_t e = 0; e < NE; ++e)
+          if (L.slot_host[size_t(e)] < 0) cand.push_back({score(e), int(e)});
+        for (size_t s = 0; s < L.owner.size(); ++s) vic.push_back({L.owner[s] < 0 ? -1.0 : score(L.owner[s]), int(s)});
+        const size_t nc = std::min(S, cand.size()), nv = std::min(S, vic.size());
+        std::partial_sort(cand.begin(), cand.begin() + long(nc), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        std::partial_sort(vic.begin(), vic.begin() + long(nv), vic.end(), [](auto& a, auto& b) { return a.first < b.first; });
+        for (size_t i = 0; i < std::min(nc, nv); ++i)
+          if (cand[i].first > vic[i].first) swaps_.push_back({int(l), cand[i].second, vic[i].second});
+      }
+      for (const Swap& w : swaps_) {
+        const int32_t old = layers_[size_t(w.layer)].owner[size_t(w.slot)];
+        if (old >= 0) cache_unmap(w.layer, old);
+      }
+      if (!swaps_.empty())
+        swap_fut_ = std::async(std::launch::async, [this, sw = swaps_] {
+          sycl::event last;
+          for (const Swap& w : sw) {
+            const Layer& L = layers_[size_t(w.layer)];
+            const moe::ExpertSrc x{L.gate_w.data + uint64_t(w.expert) * L.gate_stride, L.up_data + uint64_t(w.expert) * L.gate_stride, L.down_w.data + uint64_t(w.expert) * L.down_stride};
+            last = stager_->stage_one(L.experts, moe::slot_gate_up(L.experts, w.slot), moe::slot_down(L.experts, w.slot), L.gate_w, L.down_w, L.gate_stride, L.down_stride, x);
+          }
+          return last;
+        });
+    }
+  }
+  cache_apply();
+}
 
 // ---- Q3: verify blocks and snapshots ---------------------------------------------------------------------------------------------
 

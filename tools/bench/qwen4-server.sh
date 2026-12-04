@@ -19,7 +19,7 @@ flock "$HOME/eklow-perf/gpu.lock" timeout 600 bash -c '
   srv=$!
   trap "kill $srv 2>/dev/null; wait $srv 2>/dev/null" EXIT
   for i in $(seq 300); do curl -sf localhost:18081/health >/dev/null && break; sleep 1; done
-  nix develop path:. -c python3 tools/bench/qwen4_decode.py --url http://127.0.0.1:18081 --doc ~/eklow-bench/data/doc-32768.txt --kb "$kb" --n 6 | tee "$out/decode.txt"
+  nix develop path:. -c python3 tools/bench/qwen4_decode.py --url http://127.0.0.1:18081 --doc ~/eklow-bench/data/doc-32768.txt --kb "$kb" --n "${NREQ:-6}" | tee "$out/decode.txt"
 ' _ "$out" "$kb" "$@"
 grep "eklow-server:" "$out/serve.log" > "$out/startup.txt" || true
 grep -E "request chatcmpl" "$out/serve.log" > "$out/requests.txt" || true
