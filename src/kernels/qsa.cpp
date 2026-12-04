@@ -14,6 +14,7 @@ namespace xmxd = sycl::ext::intel::esimd::xmx;
 namespace eklow::qsa {
 
 std::vector<sycl::event>* g_event_log = nullptr;
+int g_attx_dbg = 0;
 
 namespace {
 
@@ -938,6 +939,7 @@ struct AttnX {
   int64_t stride;
   float *pm, *pl, *po, *att;
   int32_t S, cpt;
+  int32_t dbg;  // (bench only) bit 0: no K work, 1: no V work, 2: no transposition
   int32_t w0, wn, flags;  // a window of the stage: blocks w0 .. w0 + wn - 1 (an entry outside it is not there); flags 1 windowed, 2 carry in (S == 1: m, l from pm, pl, O from att), 4 carry out instead of the finish
 
   void operator()(sycl::id<1> id) const SYCL_ESIMD_KERNEL {
@@ -995,7 +997,7 @@ struct AttnX {
           scv.select<16, 1>(e * 16) = esimd::block_load<sycl::half, 16>(reinterpret_cast<const sycl::half*>(kv + int64_t(pgv[tl * 2 + e]) * kPageBytes + kScaleOffset + kvh * 64));
         simd<float, 64> S = 0;
 #pragma unroll
-        for (int g = 0; g < 4; ++g) {
+        for (int g = 0; g < ((dbg & 1) ? 0 : 4); ++g) {
           simd<int8_t, 512> raw;
 #pragma unroll
           for (int mm = 0; mm < 8; ++mm)
@@ -1058,13 +1060,13 @@ struct AttnX {
         auto Tbu = Tb.bit_cast_view<uint32_t>();
 #pragma unroll
         for (int p = 0; p < 4; ++p) Tbu.select<8, 1>(p * 8) = Pu.select<8, 4>(p);
-        simd<float, 64> Ct = xmxd::dpas<8, 8, float>(simd<float, 64>(0), Tb, eye);
+        simd<float, 64> Ct = (dbg & 4) ? simd<float, 64>(P[tl]) : xmxd::dpas<8, 8, float>(simd<float, 64>(0), Tb, eye);
 #pragma unroll
         for (int h = 0; h < 8; ++h) AP.select<8, 1>(h * 16 + tl * 8) = simd<sycl::half, 8>(Ct.select<8, 1>(h * 8));
       }
       // P.V
 #pragma unroll
-      for (int rd = 0; rd < 4; ++rd) {
+      for (int rd = 0; rd < ((dbg & 2) ? 0 : 4); ++rd) {
         simd<sycl::half, 256> Vr;
 #pragma unroll
         for (int mm = 0; mm < 16; ++mm)
@@ -1166,7 +1168,7 @@ void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gat
       float *pm = win ? win->cm + int64_t(r0) * kHeads : s.m, *pl = win ? win->cl + int64_t(r0) * kHeads : s.l;
       note(q.parallel_for(sycl::range<1>(size_t(rb) * 8 * S),
                           AttnX{kv, qb + int64_t(r0) * kKvHeads * 16 * 128, gate + int64_t(r0) * gate_rs, gate_rs, gate_hs, pb.slots, pb.n_full, pb.tail_slot, pb.tail_cells, pb.stride,
-                                pm, pl, s.o, att + int64_t(r0) * kHeads * kDim, S, cpt, win ? win->w0 : 0, win ? win->wn : INT32_MAX, flags}));
+                                pm, pl, s.o, att + int64_t(r0) * kHeads * kDim, S, cpt, g_attx_dbg, win ? win->w0 : 0, win ? win->wn : INT32_MAX, flags}));
       if (S > 1) note(merge_x(q, gate + int64_t(r0) * gate_rs, gate_rs, gate_hs, s.m, s.l, s.o, rb, S, att + int64_t(r0) * kHeads * kDim));
     } else {
       note(attend_kernel(q, kv, qv + int64_t(r0) * kHeads * kDim, pb, rb, s.m, s.l, s.o));
