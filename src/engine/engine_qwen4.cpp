@@ -13,6 +13,7 @@
 #include <string>
 
 #include "core/json_value.hpp"
+#include "kernels/dflash.hpp"
 #include "kernels/fast.hpp"
 #include "kernels/inkling_fast.hpp"
 #include "kernels/kcopy.hpp"
@@ -95,6 +96,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
     : q_(q), c_(cfg), cfg_(m.config()), m_(m), extras_(extras ? std::move(extras) : missing_extras()) {
   if (c_.max_chunk > c_.max_batch) throw std::runtime_error("qwen4 engine: max_chunk above max_batch");
   if (c_.n_slots < 1 || c_.n_slots > 8) throw std::runtime_error("qwen4 engine: 1 to 8 slots");
+  const int64_t NLt = cfg_.n_layer + (c_.mtp ? 1 : 0);  // the trunk and, with Config::mtp, the MTP block as layer n_layer
   const int64_t E = cfg_.n_embd, H = cfg_.n_head, HK = cfg_.n_head_kv, D = cfg_.head_dim, NL = cfg_.n_layer, B = c_.max_batch;
   const int64_t HD = H * D, KD = HK * D, HCD = cfg_.hc_dim(), CD = cfg_.conv_dim(), INNER = cfg_.ssm_inner;
   if (cfg_.ssm_k_heads != gdn::kKeyHeads || cfg_.ssm_v_heads != gdn::kValueHeads || cfg_.ssm_head_dim != gdn::kHead || cfg_.ssm_conv != gdn::kConvTaps ||
@@ -120,7 +122,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
 
   // Matrices go through one staging buffer and are repacked for the matrix units (Q8_0 as Q8_0I); stacked matrices read the same input.
   uint64_t staging_bytes = need("output.weight").nbytes;
-  for (int l = 0; l < NL; ++l) {
+  for (int l = 0; l < NLt; ++l) {
     const std::string b = "blk." + std::to_string(l) + ".";
     for (const char* n : {"attn_qkv_gate.weight", "ssm_out.weight", "attn_output.weight", "ffn_down_shexp.weight"})
       if (const gguf::Tensor* t = m.tensor(b + n)) staging_bytes = std::max(staging_bytes, t->nbytes);
@@ -167,10 +169,10 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   }
 
   int n_gdn = 0;
-  for (int l = 0; l < NL; ++l) {
+  for (int l = 0; l < NLt; ++l) {
     const std::string b = "blk." + std::to_string(l) + ".";
     Layer L;
-    L.recurrent = cfg_.recurrent[size_t(l)];
+    L.recurrent = (l < NL && cfg_.recurrent[size_t(l)]);
     if (L.recurrent) {
       L.gdn_index = n_gdn++;
       L.qkvz = matrix({&need(b + "attn_qkv_gate.weight")});
@@ -197,6 +199,31 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
     L.shexp_dn = matrix({&need(b + "ffn_down_shexp.weight")});
     L.shexp_gate = vec(b + "ffn_gate_inp_shexp.weight");
     layers_.push_back(std::move(L));
+  }
+  if (c_.mtp) {
+    // the MTP block's own tensors (llama.cpp's graph_mtp): eh_proj [2 n_embd -> n_embd] over [enorm(e); hnorm_s(h_s)] a stream, the norms
+    const std::string b = "blk." + std::to_string(NL) + ".nextn.";
+    mtp_eh_ = matrix({&need(b + "eh_proj.weight")});
+    mtp_enorm_ = vec(b + "enorm.weight");
+    mtp_hnorm_ = vec(b + "hnorm.weight");
+    mtp_len_.assign(size_t(c_.n_slots), 0);
+    mtp_ok_.assign(size_t(c_.n_slots), 1);
+    mtp_carry_.assign(size_t(c_.n_slots), nullptr);
+    mtp_has_carry_.assign(size_t(c_.n_slots), 0);
+    mtp_chain_.assign(size_t(c_.n_slots), 0);
+    mtp_fresh_.assign(size_t(c_.n_slots), 0);
+    for (int s = 0; s < c_.n_slots; ++s) mtp_carry_[size_t(s)] = dev(HCD);
+    mtp_chain_h_.resize(size_t(c_.n_slots)), mtp_carry_next_.resize(size_t(c_.n_slots));
+    for (int s = 0; s < c_.n_slots; ++s) mtp_chain_h_[size_t(s)] = dev(HCD), mtp_carry_next_[size_t(s)] = dev(HCD);
+    {
+      const int64_t ch = int64_t(dflash::topk_chunks(cfg_.n_vocab)) * 16 * c_.max_logits;
+      tk_sids_ = sycl::malloc_device<int32_t>(size_t(ch), q_), tk_svals_ = sycl::malloc_device<float>(size_t(ch), q_);
+      tk_ids_ = sycl::malloc_device<int32_t>(size_t(16 * c_.max_logits), q_), tk_vals_ = sycl::malloc_device<float>(size_t(16 * c_.max_logits), q_);
+      for (void* p : {static_cast<void*>(tk_sids_), static_cast<void*>(tk_svals_), static_cast<void*>(tk_ids_), static_cast<void*>(tk_vals_)}) owned_.push_back(p);
+    }
+    mx_ = dev(B * HCD);
+    mh_ = dev(B * HCD);
+    min_ = dev(B * 2 * E);   // [rows * hc][2 n_embd]: B rows
   }
   sycl::free(staging, q_);
   gcache_ = gdn::alloc_cache(q_, n_gdn, c_.n_slots, c_.max_pending);
@@ -266,7 +293,8 @@ Engine::~Engine() {
 }
 
 void Engine::place_experts(const model::Qwen4Model& m) {
-  const int64_t E = cfg_.n_embd, NE = cfg_.n_expert, F = cfg_.n_ff_exp, NL = cfg_.n_layer;
+  const int64_t NLp = cfg_.n_layer;                       // the profile's rows: the trunk's
+  const int64_t E = cfg_.n_embd, NE = cfg_.n_expert, F = cfg_.n_ff_exp, NL = cfg_.n_layer + (c_.mtp ? 1 : 0);
   struct Src {
     const gguf::Tensor *g, *u, *d;
     uint64_t gs, us, ds;
@@ -287,7 +315,8 @@ void Engine::place_experts(const model::Qwen4Model& m) {
     if (!in) throw std::runtime_error("qwen4 engine: cannot read " + c_.expert_profile);
     const json::Value doc = json::parse(std::string((std::istreambuf_iterator<char>(in)), {}));
     const json::Value* dec = doc.find("decode");
-    if (!dec || !dec->is_array() || int64_t(dec->items().size()) != NL)
+    const int64_t nrows = dec && dec->is_array() ? int64_t(dec->items().size()) : -1;
+    if (nrows != NLp && !(c_.mtp && nrows == NLp + 1))
       throw std::runtime_error(c_.expert_profile + ": \"decode\" must hold one row per layer");
     int l = 0;
     for (const auto& row : dec->items()) {
@@ -295,6 +324,13 @@ void Engine::place_experts(const model::Qwen4Model& m) {
       int64_t e = 0;
       for (const auto& v : row.items()) count[size_t(l)][size_t(e++)] = std::atoll(v.int_digits().c_str());
       ++l;
+    }
+    // the MTP block has no row in a trunk-only profile: each of its experts counts as much as the trunk's average, so it is placed as a layer of average use
+    if (c_.mtp && nrows == NLp) {
+      int64_t sum = 0, n = 0;
+      for (int ll = 0; ll < NLp; ++ll)
+        for (int64_t e = 0; e < NE; ++e) sum += count[size_t(ll)][size_t(e)], ++n;
+      for (int64_t e = 0; e < NE; ++e) count[size_t(NLp)][size_t(e)] = sum / std::max<int64_t>(n, 1);
     }
   }
   struct Cand {
@@ -375,6 +411,9 @@ void Engine::place_experts(const model::Qwen4Model& m) {
 }
 
 void Engine::release(int slot) {
+  if (c_.mtp) {
+    mtp_len_[size_t(slot)] = 0, mtp_ok_[size_t(slot)] = 1, mtp_has_carry_[size_t(slot)] = 0, mtp_chain_[size_t(slot)] = 0, mtp_fresh_[size_t(slot)] = 0;
+  }
   length_[size_t(slot)] = 0;
   pending_[size_t(slot)] = 0;
   accepted_[size_t(slot)] = -1;
@@ -495,6 +534,13 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   if ((dump || teacher) && chunks.size() > 1) throw std::runtime_error("qwen4 engine: dumps and teachers take steps of one chunk");
   // room in the pool for the rows, or PoolFull with nothing changed
   extras_->reserve(rows.chunks);
+  last_tokens_ = rows.token;
+  last_spans_ = rows.chunks;
+  if (c_.mtp)
+    for (const auto& sp : rows.chunks) {
+      if (mtp_fresh_[size_t(sp.slot)]) mtp_ok_[size_t(sp.slot)] = 0;  // the previous step was never fed: the draft's cells have a gap
+      mtp_fresh_[size_t(sp.slot)] = 1;
+    }
   for (const auto& sp : rows.chunks) {
     // a slot with accepted rows replays them first (the step applies the previous verify block's accept); a verify block leaves its rows pending
     gslots.push_back(gbook_[size_t(sp.slot)].next(sp.slot, int32_t(sp.row0), int32_t(sp.n), accepted_[size_t(sp.slot)] >= 0 ? int32_t(accepted_[size_t(sp.slot)]) : -1,
@@ -736,6 +782,10 @@ struct Engine::Snap {
   uint8_t* gdn = nullptr;  // pinned: the DeltaNet state and conv of every layer (gdn::Cache::snapshot_bytes)
   sycl::queue* q = nullptr;
   std::unique_ptr<Extras::State> extras;
+  // the MTP block: cells fed, consistent, the carried row (the pair that waits for its token)
+  int64_t mtp_len = 0;
+  bool mtp_ok = true, mtp_carry = false;
+  std::vector<float> carry;
   ~Snap() {
     if (gdn) sycl::free(gdn, *q);
   }
@@ -780,6 +830,16 @@ Engine::SnapshotId Engine::snapshot(int slot) {
   if (!s->gdn) throw std::runtime_error("qwen4 engine: out of pinned host memory for a snapshot");
   gdn::snapshot_to_host(q_, gcache_, slot, s->gdn);
   q_.wait();
+  if (c_.mtp) {
+    // the draft chain's provisional cells go first, so that the layer's state is the committed one; an unfed step leaves the draft off
+    const bool ok = mtp_ok_[size_t(slot)] && !mtp_fresh_[size_t(slot)];
+    if (ok && mtp_chain_[size_t(slot)]) extras_->truncate_layer(cfg_.n_layer, slot, mtp_len_[size_t(slot)]), mtp_chain_[size_t(slot)] = 0;
+    s->mtp_ok = ok, s->mtp_len = mtp_len_[size_t(slot)], s->mtp_carry = mtp_has_carry_[size_t(slot)] != 0;
+    if (s->mtp_carry) {
+      s->carry.resize(size_t(cfg_.hc_dim()));
+      q_.memcpy(s->carry.data(), mtp_carry_[size_t(slot)], s->carry.size() * 4).wait();
+    }
+  }
   s->extras = extras_->snapshot(slot, s->pos);
   const SnapshotId id = next_snap_++;
   snaps_[id] = std::move(s);
@@ -797,6 +857,10 @@ void Engine::restore(int slot, SnapshotId id) {
   extras_->restore(slot, s.extras.get(), s.pos);  // may throw PoolFull: the slot stays empty
   length_[size_t(slot)] = s.pos;
   rope_delta_[size_t(slot)] = s.rope_delta;
+  if (c_.mtp) {
+    mtp_ok_[size_t(slot)] = s.mtp_ok, mtp_len_[size_t(slot)] = s.mtp_len, mtp_has_carry_[size_t(slot)] = s.mtp_carry, mtp_chain_[size_t(slot)] = 0, mtp_fresh_[size_t(slot)] = 0;
+    if (s.mtp_carry) q_.memcpy(mtp_carry_[size_t(slot)], s.carry.data(), s.carry.size() * 4).wait();
+  }
 }
 
 void Engine::drop(SnapshotId id) {

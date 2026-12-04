@@ -18,12 +18,14 @@ class KernelExtras final : public Extras {
  public:
   // `m` must outlive this; `table_shard` is the path of the shard that holds per_layer_token_embd.weight; max_rows: the engine's max_batch.
   KernelExtras(sycl::queue& q, const model::Qwen4Model& m, int n_slots, int64_t max_rows, const std::string& table_shard, int ple_threads = 8,
-               std::unique_ptr<Extras> qsa = nullptr);
+               std::unique_ptr<Extras> qsa = nullptr, bool with_mtp = false);
   ~KernelExtras() override;
   void ple(sycl::queue& q, int layer, const Rows& rows, float* x) override;
   void hc_mix(sycl::queue& q, int layer, bool ffn, const float* x, int64_t n, float* cur, float* inject) override;
   void hc_combine(sycl::queue& q, const float* block, const float* inject, int64_t n, float* x) override;
   void hc_head(sycl::queue& q, const float* x, int64_t n, float* cur) override;
+  void hc_head_mtp(sycl::queue& q, const float* x, int64_t n, float* cur) override;
+  void truncate_layer(int layer, int slot, int64_t cells) override;
   void attention(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* qkv, float* att) override;
   void release(int slot) override;
   void reserve(const std::vector<Rows::Span>& chunks) override;
@@ -37,6 +39,10 @@ class KernelExtras final : public Extras {
   const model::Qwen4Model& m_;
   std::vector<hc::Mixer> attn_, ffn_;
   hc::Mixer head_;
+  hc::Mixer mtp_attn_{}, mtp_ffn_{}, mtp_head_{};
+  int n_trunk_ = 0;
+  bool mtp_ = false;
+  std::vector<std::vector<uint8_t>> q8_keep_;  // the MTP layer's Q5_K mixer weights as Q8_0, which hc::make_mixer takes
   hc::Scratch hcs_;
   // the n-gram embedding: weights of the one layer that has it, a conv history and the last tokens a slot
   int ple_layer_ = -1;

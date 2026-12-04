@@ -1613,4 +1613,59 @@ std::vector<float> qwen4_forward(const Qwen4Model& m, const std::vector<int32_t>
   return logits;
 }
 
+
+std::vector<float> qwen4_mtp_forward(const Qwen4Model& m, const std::vector<float>& h, const std::vector<int32_t>& next, int64_t logits_rows,
+                                     std::vector<float>* h_out) {
+  Qwen4Config c = m.config();
+  const int il = c.n_layer;
+  const int64_t T = int64_t(next.size()), E = c.n_embd, hc = c.hc, HD = c.hc_dim();
+  if (T < 1 || int64_t(h.size()) != T * HD) throw std::runtime_error("mtp reference: h must be [T][hc][n_embd]");
+  if (logits_rows < 1 || logits_rows > T) logits_rows = T;
+  c.compress_ratio.push_back(c.kpool);  // the block is a QSA layer
+  c.recurrent.push_back(false);
+  c.is_ple.push_back(false);
+  const Dumper dp{nullptr};
+  const std::string b = "blk." + std::to_string(il) + ".nextn.";
+  const Layer L = load_layer(m, c, il);
+  const std::vector<float> enorm = load_vec(m, b + "enorm.weight", E), hnorm = load_vec(m, b + "hnorm.weight", hc * E);
+  const Mat eh = load_mat(m, b + "eh_proj.weight", 2 * E, E);
+  // the streams' input: eh_proj([enorm(e); hnorm_s(h_s)])
+  std::vector<float> in(size_t(T * hc * 2 * E)), x(size_t(T * HD));
+  {
+    const gguf::Tensor& te = need(m, "token_embd.weight");
+    std::vector<float> e(static_cast<size_t>(E));
+    for (int64_t t = 0; t < T; ++t) {
+      read_rows(te, next[size_t(t)], 1, e.data());
+      std::vector<float> en(static_cast<size_t>(E));
+      rms_norm_row(e.data(), en.data(), E, enorm.data(), c.eps);
+      for (int64_t s = 0; s < hc; ++s) {
+        float* o = &in[size_t((t * hc + s) * 2 * E)];
+        std::memcpy(o, en.data(), size_t(E) * 4);
+        rms_norm_row(&h[size_t((t * hc + s) * E)], o + E, E, &hnorm[size_t(s * E)], c.eps);
+      }
+    }
+  }
+  matmul(eh, in.data(), T * hc, x.data());
+  HcMix am = hc_mix(c, dp, x, T, L.hc_attn, false, il);
+  std::vector<float> blk = attention(c, dp, L, am.cur, T, il);
+  hc_combine(c, x, blk, am.inject, T);
+  HcMix fm = hc_mix(c, dp, x, T, L.hc_ffn, false, il);
+  std::vector<float> ffn = moe(c, dp, m, L, fm.cur, T, il, nullptr);
+  hc_combine(c, x, ffn, fm.inject, T);
+  if (h_out) *h_out = x;
+  HcWeights head;
+  head.norm = load_vec(m, b + "hc_head_norm.weight", hc * E);
+  head.up = load_mat(m, b + "hc_head_up.weight", c.hc_rank, HD);
+  head.down = load_mat(m, b + "hc_head_down.weight", HD, c.hc_rank);
+  HcMix hm = hc_mix(c, dp, x, T, head, true, -1);
+  const gguf::Tensor* ow = m.tensor("output.weight");
+  Mat out;
+  out.k = E, out.n = c.n_vocab;
+  const gguf::Tensor& wt = ow ? *ow : need(m, "token_embd.weight");
+  out.w.resize(size_t(E) * size_t(c.n_vocab));
+  read_rows(wt, 0, c.n_vocab, out.w.data());
+  std::vector<float> logits(size_t(logits_rows * c.n_vocab));
+  matmul(out, hm.cur.data() + (T - logits_rows) * E, logits_rows, logits.data());
+  return logits;
+}
 }  // namespace eklow::model
