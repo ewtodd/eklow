@@ -291,7 +291,7 @@ int main(int argc, char** argv) {
         if (const char* ro = std::getenv("EKLOW_MTP_ROUTING_OUT")) {  // the MTP block's routing counts, for a layer-40 row of the placement profile
           std::ofstream o(ro);
           o << "{\"mtp\": [";
-          const auto& c = eng->mtp_expert_counts();
+          const auto& c = eng.mtp_expert_counts();
           for (size_t e = 0; e < c.size(); ++e) o << (e ? "," : "") << c[e];
           o << "]}\n";
         }
