@@ -320,7 +320,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
       if (S.cold_set.bytes == 0) continue;
       int64_t e0 = 0;
       while (S.cold_slot_host[e0] != 0) ++e0;
-      std::vector<bool> cold(size_t(NE));
+      std::vector<bool> cold(static_cast<size_t>(NE), false);
       for (int64_t e = 0; e < NE; ++e) cold[size_t(e)] = S.cold_slot_host[e] >= 0;
       ref::Weight gw = S.gate_w, uw = S.gate_w, dw = S.down_w;
       gw.data = S.cold_src[0].gate - uint64_t(e0) * S.gate_stride;
