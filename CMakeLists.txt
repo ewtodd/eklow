@@ -329,6 +329,7 @@ target_link_libraries(eklow-cpu-expert-test PRIVATE eklow_cpu eklow_host)
 add_library(eklow_qwen4 STATIC
   src/kernels/hc.cpp
   src/kernels/ple.cpp
+  src/kernels/qsa.cpp
   src/model/ple.cpp
   src/model/qwen4.cpp
 )
@@ -342,3 +343,7 @@ eklow_sycl(eklow-hc-test)
 add_executable(eklow-ple-test tools/qwen4_test/ple_test.cpp)
 target_link_libraries(eklow-ple-test PRIVATE eklow_qwen4)
 eklow_sycl(eklow-ple-test)
+
+add_executable(eklow-qsa-test tools/qwen4_test/qsa_test.cpp)
+target_link_libraries(eklow-qsa-test PRIVATE eklow_qwen4)
+eklow_sycl(eklow-qsa-test)
