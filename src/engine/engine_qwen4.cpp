@@ -324,7 +324,8 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   if (const char* s = std::getenv("EKLOW_COLD_STAGE")) stage_cold_ = std::atoi(s) != 0;
   if (const char* s = std::getenv("EKLOW_COLD_CARD_MIN")) cold_card_min_ = std::atoll(s);
   if (c_.max_batch <= cold_card_min_) stage_cold_ = false;  // no step would use it
-  if (const char* s = std::getenv("EKLOW_EXPERT_CACHE")) c_.expert_cache = std::atoi(s) != 0;
+  if (const char* s = std::getenv("EKLOW_EXPERT_CACHE")) c_.expert_cache = std::atoi(s) != 0, c_.expert_cache_static = std::atoi(s) == 2;
+  if (c_.expert_cache_static) c_.expert_cache = true;
   if (const char* s = std::getenv("EKLOW_CACHE_EVERY")) c_.cache_every = std::atoi(s);
   if (const char* s = std::getenv("EKLOW_CACHE_SWAPS")) c_.cache_swaps = std::atoi(s);
   mem("after the workspace, before the experts");
@@ -560,13 +561,13 @@ void Engine::place_experts(const model::Qwen4Model& m) {
           const Layer& L = layers_[size_t(l)];
           return l < int(NLp) && L.experts.base && L.cold_set.bytes > 0 && L.up_data;
         };
-        auto fit = [&](int64_t C, bool apply) {
+        auto fit = [&](const std::vector<int64_t>& want, bool apply) {
           int r = 0;
           uint64_t off = 0;
           for (int l = 0; l < int(NLp); ++l) {
             if (!cacheable(l)) continue;
             Layer& L = layers_[size_t(l)];
-            const int64_t c = std::min<int64_t>(C, NE - L.experts.n_hot);
+            const int64_t c = std::min<int64_t>(want[size_t(l)], NE - L.experts.n_hot);
             if (c <= 0) continue;
             const uint64_t need = (moe::cache_bytes(L.experts, c) + 255) / 256 * 256;
             if (off + need > region) ++r, off = 0;
@@ -576,11 +577,31 @@ void Engine::place_experts(const model::Qwen4Model& m) {
           }
           return true;
         };
+        std::vector<int64_t> counts(size_t(NLp), 0);
         int64_t C = 0;
-        for (int64_t c = 48; c >= 1 && C == 0; --c)
-          if (fit(c, false)) C = c;
+        if (c_.expert_cache_static) {
+          // static extra hot experts: the profile's next candidates across the layers (the same set every time), as many as the regions hold
+          double target = 0.98;
+          for (int attempt = 0; attempt < 40 && C == 0; ++attempt, target *= 0.98) {
+            std::fill(counts.begin(), counts.end(), 0);
+            uint64_t left = uint64_t(double(2 * region) * target);
+            for (const Cand& cd : cand) {
+              if (cd.layer >= int(NLp) || hot[size_t(cd.layer)][size_t(cd.expert)] || !cacheable(cd.layer)) continue;
+              const Layer& L = layers_[size_t(cd.layer)];
+              if (counts[size_t(cd.layer)] >= NE - L.experts.n_hot) continue;
+              const uint64_t b = moe::cache_bytes(L.experts, 1) + 256;
+              if (b > left) break;
+              left -= b;
+              ++counts[size_t(cd.layer)];
+            }
+            if (fit(counts, false)) C = 1;
+          }
+        } else {
+          for (int64_t c = 48; c >= 1 && C == 0; --c)
+            if (fit(std::vector<int64_t>(size_t(NLp), c), false)) C = c, counts.assign(size_t(NLp), c);
+        }
         if (C > 0) {
-          fit(C, true);
+          fit(counts, true);
           cache_score_.assign(size_t(NLp), std::vector<double>(size_t(NE), 0.0));
           for (int l = 0; l < int(NLp); ++l) {
             Layer& L = layers_[size_t(l)];
@@ -616,7 +637,7 @@ void Engine::place_experts(const model::Qwen4Model& m) {
           if (!upd_host_) throw std::runtime_error("qwen4 engine: out of pinned host memory");
           owned_.push_back(upd_host_);
           cache_on_ = true;
-          std::fprintf(stderr, "qwen4 engine: expert cache: %lld slots (%lld a layer) in the staging regions\n", (long long)cache_slots_, (long long)C);
+          std::fprintf(stderr, "qwen4 engine: expert cache (%s): %lld slots in the staging regions\n", c_.expert_cache_static ? "static extra hot experts" : "dynamic", (long long)cache_slots_);
         }
       }
     } else {
@@ -671,7 +692,7 @@ void Engine::cold(const Layer& L, int64_t T, sycl::event packed) {
   const auto tc0 = std::chrono::steady_clock::now();
   spin_wait_event(packed);
   const auto tc1 = std::chrono::steady_clock::now();
-  if (cache_on_ && T <= kFuseRows) {  // the decode-sized steps' picks, hot and cold, count towards the cache's choices
+  if (cache_on_ && !c_.expert_cache_static && T <= kFuseRows) {  // the decode-sized steps' picks, hot and cold, count towards the cache's choices
     const size_t li = size_t(&L - layers_.data());
     if (li < cache_score_.size() && L.n_cache > 0)
       for (int64_t i = 0; i < T * NU; ++i) cache_score_[li][size_t(hids_[i])] += cache_inc_;
@@ -1257,6 +1278,8 @@ bool Engine::cache_harvest(bool force) {
   if (!swap_issued_) return true;
   if (force) swap_last_.wait();
   else if (swap_last_.get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete) return false;
+  if (c_.expert_cache_static && !swaps_.empty())
+    std::fprintf(stderr, "qwen4 engine: expert cache restored: %lld experts in %.0f ms\n", (long long)swaps_.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - restore_t0_).count());
   for (const Swap& w : swaps_) cache_map(w.layer, w.expert, w.slot);
   swaps_.clear();
   swap_issued_ = false;
@@ -1266,6 +1289,7 @@ bool Engine::cache_harvest(bool force) {
 // Before a prefill step that runs the cold sets on the card: the staging regions are about to be overwritten, so every cache slot is emptied (its expert goes
 // back to the cold set), and each changed layer's cold set is laid out again from what the layer's own slots hold now.
 void Engine::cache_flush() {
+  cache_full_ = false;
   cache_harvest(true);
   const int64_t NE = cfg_.n_expert;
   for (size_t l = 0; l < cache_score_.size(); ++l) {
@@ -1311,6 +1335,40 @@ void Engine::cache_begin(bool card_cold, int64_t T) {
     return;
   }
   cache_harvest(false);
+  if (c_.expert_cache_static) {
+    // After a prefill emptied the cache slots: every empty slot gets the profile's likeliest non-resident expert of its layer, at once; the step waits for the copies.
+    if (!cache_full_ && !swap_issued_ && !swap_fut_.valid()) {
+      const int64_t NE = cfg_.n_expert;
+      swaps_.clear();
+      for (size_t l = 0; l < cache_score_.size(); ++l) {
+        Layer& L = layers_[l];
+        if (L.n_cache == 0) continue;
+        std::vector<std::pair<double, int>> cand;
+        for (int64_t e = 0; e < NE; ++e)
+          if (L.slot_host[size_t(e)] < 0) cand.push_back({L.prior[size_t(e)], int(e)});
+        std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+        size_t k = 0;
+        for (int64_t j = 0; j < L.n_cache && k < cand.size(); ++j)
+          if (L.owner[size_t(L.experts.n_hot + j)] < 0) swaps_.push_back({int(l), cand[k++].second, int(L.experts.n_hot + j)});
+      }
+      if (swaps_.empty()) cache_full_ = true;
+      if (!swaps_.empty()) {
+        restore_t0_ = std::chrono::steady_clock::now();
+        swap_fut_ = std::async(std::launch::async, [this, sw = swaps_] {
+          sycl::event last;
+          for (const Swap& w : sw) {
+            const Layer& L = layers_[size_t(w.layer)];
+            const moe::ExpertSrc x{L.gate_w.data + uint64_t(w.expert) * L.gate_stride, L.up_data + uint64_t(w.expert) * L.gate_stride, L.down_w.data + uint64_t(w.expert) * L.down_stride};
+            last = stager_->stage_one(L.experts, moe::slot_gate_up(L.experts, w.slot), moe::slot_down(L.experts, w.slot), L.gate_w, L.down_w, L.gate_stride, L.down_stride, x);
+          }
+          return last;
+        });
+      }
+    }
+    cache_harvest(true);  // every step that is not a staged prefill waits for the restore: the same experts on the card, so the same numerics
+    cache_apply();
+    return;
+  }
   if (T <= kFuseRows) {
     ++cache_steps_;
     cache_inc_ /= c_.cache_decay;
