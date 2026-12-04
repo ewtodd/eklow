@@ -6240,3 +6240,16 @@ sign-off's of 2026-12-04, before the optimization branches.
   with its DFlash draft: a whole chat plain and with the draft answers the same text, and a streamed tool-using request streams reasoning.
 - Not run: the Q0 dumps through `eklow-engine-run-qwen4` and the DFlash gates (neither's code changed beyond two `#include`/namespace lines and the 
   attention's removed path), the replay, and the packaged server on the card.
+
+**Round 3 (qwen4/opt-qsa, merged with qwen4/opt-int 35c540e): the "host time" and the unexplained 0.3 s a chunk were `eklow-engine-run-qwen4`'s own QSA stage hook.**
+`qc.on_stage` was set unconditionally by the tool, and `Qsa::stage_hook` then reads q and the attention back with two synchronous `memcpy(...).wait()` a layer, a batch and a row: 16 KB a row each way. In the
+engine's decode loop that is ~0.9 ms of host wait a layer (`EKLOW_QSA_HOSTTIME`, per section: 880 us of 969 us a layer call were between the attend's submission and the next one: the hook), 9 ms a step; in a prefill chunk
+the two "(copy)" commands that grew with the batch (0.7 + 1.0 ms at 256 rows, 2.6 + 3.2 ms at 1,024, in the Level Zero trace) were the same readbacks, ~0.3 s a 4,096-chunk. **The server never sets `on_stage`: its QSA host cost is the
+~70-110 us a layer (8 launches, ~9 us each) measured before, and nothing in `Qsa::attention` waits or copies from pageable memory.** (The decode worker's 11 ms a step of `Qsa::attention` in `eklow-engine-run-qwen4 --gen` was this hook; their other host-time
+findings stand.) The tool now sets the hook only with `--verbose` or `EKLOW_STAGE_CHECK=1`.
+Without the hook (engine-run, final binary, same prompts; before = with the hook): decode steps fed llama.cpp's tokens at 12k: median 41.5 -> **36.7 ms** a step (QSA's host call 969 -> 71 us a layer, 8 kernels); QSA stage
+(`attn_qsa`, one row) 5.3 ms a step. Prompt prefill, whole prompt, `--chunk 4096 --profile` (attn = projections + QSA + o): 12k `attn_qkv` 0.10 s, `attn_qsa` 1.59 -> **0.66 s**, o 0.08 s (0.83 s in all; 5.23 s on 435aafd); 33k `attn_qsa` 4.06 -> **2.28 s**,
+qkv 0.28 s, o 0.18 s (2.74 s in all; 14.95 s on 435aafd). The per-batch phases of the 12k prompt (`EKLOW_QSA_PROF`, with hook): attend 0.50 s, scores 0.51 (the hook's copies landed there), select 0.05, prep 0.05, stage 0.04.
+Also: prefill batches are 1,024 rows now (`kBatch`, `kAttnBatch`; fewer launches, the merge only below 512 rows). Tools: `EKLOW_TRACE=1` on the prompt's second chunk (the decode worker's Level Zero tracer; use `SYCL_UR_USE_LEVEL_ZERO_V2=0`: its "(copy)" stamps
+come from several command lists, so the delta before a copy is not that copy's time), profile marks `attn_qkv` / `attn_qsa` in the engine, `EKLOW_QSA_PROF`, `EKLOW_QSA_HOSTTIME` sections. Checks on this build: qsa test, mrope test, Q3 straight / two / verify all pass; QSA picks overlap
+0.9271 (deep) / 0.9485 (long) of Q0's.
