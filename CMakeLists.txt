@@ -323,3 +323,10 @@ target_link_libraries(eklow_cpu PUBLIC Threads::Threads)
 add_executable(eklow-cpu-expert-test tools/cpu_expert_test/main.cpp)
 target_compile_options(eklow-cpu-expert-test PRIVATE -O2 -mavx2 -mfma -mf16c)
 target_link_libraries(eklow-cpu-expert-test PRIVATE eklow_cpu eklow_host)
+
+# Qwen 4 35B-A3B (llama.cpp's qwen4exp, DECISIONS 2026-12-03): the reference's GGUF reader (shards) and ggml's dequantization,
+# and the experts' formats on the card against them.
+target_sources(eklow_model PRIVATE src/model/qwen4.cpp)
+add_executable(eklow-moe-qwen4-test tools/moe_qwen4_test/main.cpp)
+target_link_libraries(eklow-moe-qwen4-test PRIVATE eklow_model)
+eklow_sycl(eklow-moe-qwen4-test)

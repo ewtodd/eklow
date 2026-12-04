@@ -17,6 +17,8 @@
 // serves many rows, multiplies the fp16 values by 2^7 and by the scale * 2^7 (at most 57,344) first: both exact in fp16.
 #include "kernels/moe.hpp"
 
+#include "kernels/xmx_fmt.hpp"
+
 #include <sycl/ext/intel/esimd.hpp>
 
 #include <algorithm>
@@ -37,6 +39,7 @@ namespace {
 constexpr int kStepK = 64;        // K a record covers
 constexpr int kSlabTokens = 4096; // ffn runs longer steps in slabs of this many tokens (scratch size)
 constexpr int kExperts = 128;     // the group kernel's work-group
+constexpr int kMaxExperts = 256;  // the experts of a layer on the card (group's tables)
 constexpr int kGemvRows = 4;      // rows of a GEMV tile (at most: the dpas repeat count 1, 2 or 4)
 constexpr int kGemmWM = 8;        // the GEMM tile: 16 * kGemmWM rows
 
@@ -62,8 +65,30 @@ template <>
 struct Fd<Format::Q8_0> {
   static constexpr int REC = 544;
 };
+template <>
+struct Fd<Format::Q4_K> {
+  static constexpr int REC = 320;
+};
+template <>
+struct Fd<Format::Q6_K> {
+  static constexpr int REC = 448;
+};
+template <>
+struct Fd<Format::IQ4_XS> {
+  static constexpr int REC = 288;
+};
 
-constexpr int record_bytes(Format f) { return f == Format::NVFP4 ? 288 : f == Format::Q5_K ? 384 : 544; }
+constexpr int record_bytes(Format f) {
+  switch (f) {
+    case Format::NVFP4: return 288;
+    case Format::Q5_K: return 384;
+    case Format::Q8_0: return 544;
+    case Format::Q4_K: return 320;
+    case Format::Q6_K: return 448;
+    case Format::IQ4_XS: return 288;
+  }
+  return 0;
+}
 
 // [s0, s0, s1, s1, ...] x 8: a column's scale at both of its elements of every K pair.
 SYCL_ESIMD_FUNCTION inline esimd::simd<sycl::half, 128> vnni_cols(esimd::simd<sycl::half, 8> s) {
@@ -130,7 +155,7 @@ struct Dec<Format::NVFP4> {
     return w * vnni_cols(sc);
   }
   template <int H>
-  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> piece(esimd::simd<uint8_t, 288>& r) {
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> piece(esimd::simd<uint8_t, 288>& r, uint32_t = 0) {
     return core(r.template select<8, 1>(8 * H), r.template select<64, 1>(32 + 64 * H));
   }
   struct Pc {
@@ -141,7 +166,7 @@ struct Dec<Format::NVFP4> {
     p.m = esimd::block_load<uint8_t, 8>(rec + 8 * h);
     p.c = esimd::block_load<uint8_t, 64>(rec + 32 + 64 * h);
   }
-  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> dequant(Pc& p) { return core(p.m, p.c); }
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> dequant(Pc& p, uint32_t = 0) { return core(p.m, p.c); }
   // The scale-after form for the GEMVs: the code bits as fp16 are the e2m1 value / 2^14 (denormals the dpas takes as they
   // are), the scales of a record's 4 pieces x 8 columns (32 bytes) as fp32 ue4m3 * 2^14, applied to the dpas result.
   SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> bits(esimd::simd<uint8_t, 64> cb) {
@@ -192,7 +217,7 @@ struct Dec<Format::Q5_K> {
     return x;
   }
   template <int H>
-  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> piece(esimd::simd<uint8_t, 384>& r) {
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> piece(esimd::simd<uint8_t, 384>& r, uint32_t = 0) {
     return core(r.template select<32, 1>((H / 2) * 32), r.template select<64, 1>(64 + 64 * H), r.template select<16, 1>(64 + 256 + 16 * H));
   }
   struct Pc {
@@ -205,7 +230,7 @@ struct Dec<Format::Q5_K> {
     p.n = esimd::block_load<uint8_t, 64>(rec + 64 + 64 * h);
     p.h = esimd::block_load<uint8_t, 16>(rec + 64 + 256 + 16 * h);
   }
-  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> dequant(Pc& p) { return core(p.d, p.n, p.h); }
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> dequant(Pc& p, uint32_t = 0) { return core(p.d, p.n, p.h); }
 };
 
 template <>
@@ -217,7 +242,7 @@ struct Dec<Format::Q8_0> {
     return w * vnni_cols(sc);
   }
   template <int H>
-  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> piece(esimd::simd<uint8_t, 544>& r) {
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> piece(esimd::simd<uint8_t, 544>& r, uint32_t = 0) {
     return core(r.template select<16, 1>((H / 2) * 16), r.template select<128, 1>(32 + 128 * H));
   }
   struct Pc {
@@ -228,14 +253,120 @@ struct Dec<Format::Q8_0> {
     p.s = esimd::block_load<uint8_t, 16>(rec + (h / 2) * 16);
     p.q = esimd::block_load<uint8_t, 128>(rec + 32 + 128 * h);
   }
-  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> dequant(Pc& p) { return core(p.s, p.q); }
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> dequant(Pc& p, uint32_t = 0) { return core(p.s, p.q); }
 };
+
+// Q4_K (320 B, 5 bits): Q5_K's record without the 5th bits. meta: per 32-K sub-block fp16 d*sc [column], fp16 dmin*m [column];
+// then the four pieces' nibbles. x = fp16(q * fp16(d sc)) - fp16(dmin m), as Q5_K's.
+template <>
+struct Dec<Format::Q4_K> {
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> core(esimd::simd<uint8_t, 32> dd, esimd::simd<uint8_t, 64> nb) {
+    esimd::simd<sycl::half, 16> dh = dd.template bit_cast_view<sycl::half>();
+    esimd::simd<sycl::half, 8> ds = dh.template select<8, 1>(0), dm = dh.template select<8, 1>(8);
+    esimd::simd<uint32_t, 16> D = nb.template bit_cast_view<uint32_t>();
+    esimd::simd<uint32_t, 64> W = nibbles_to_pairs(D);
+    esimd::simd<sycl::half, 128> x = W.template bit_cast_view<sycl::half>();
+    x = x - sycl::half(1024);
+    x = x * vnni_cols(ds);
+    x = x - vnni_cols(dm);
+    return x;
+  }
+  template <int H>
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> piece(esimd::simd<uint8_t, 320>& r, uint32_t = 0) {
+    return core(r.template select<32, 1>((H / 2) * 32), r.template select<64, 1>(64 + 64 * H));
+  }
+  struct Pc {
+    esimd::simd<uint8_t, 32> d;
+    esimd::simd<uint8_t, 64> n;
+  };
+  SYCL_ESIMD_FUNCTION static void load(Pc& p, const uint8_t* rec, int h) {
+    p.d = esimd::block_load<uint8_t, 32>(rec + (h / 2) * 32);
+    p.n = esimd::block_load<uint8_t, 64>(rec + 64 + 64 * h);
+  }
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> dequant(Pc& p, uint32_t = 0) { return core(p.d, p.n); }
+};
+
+// Q6_K (448 B, 7 bits: ggml's 6.5625 with an fp16 scale a K16 piece): meta: fp16 d*sc [piece][column]; each piece's nibbles as
+// Q5_K's (16 dwords [K octet][column]) then the high two bits of its K's: a u16 per (K octet, column), K position j of the octet at
+// bits 2j, 2j + 1. x = (q - 32) * fp16(d sc) (a K16 piece is one scale group of Q6_K).
+template <>
+struct Dec<Format::Q6_K> {
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> core(esimd::simd<uint8_t, 16> sb, esimd::simd<uint8_t, 64> nb, esimd::simd<uint8_t, 32> hb) {
+    esimd::simd<sycl::half, 8> ds = sb.template bit_cast_view<sycl::half>();
+    esimd::simd<uint32_t, 16> D = nb.template bit_cast_view<uint32_t>();
+    esimd::simd<uint32_t, 64> W = nibbles_to_pairs(D);
+    esimd::simd<uint16_t, 16> h16 = hb.template bit_cast_view<uint16_t>();
+#pragma unroll
+    for (int kp = 0; kp < 8; ++kp) {  // K = 2 kp, 2 kp + 1 of octet kp / 4: bit pairs 4 j and 4 j + 2 (j = kp % 4) to bits 4..5 and 20..21
+      const esimd::simd<uint32_t, 8> hm = esimd::simd<uint32_t, 8>(h16.template select<8, 1>((kp / 4) * 8));
+      W.template select<8, 1>(kp * 8) |= (shift_by(hm, 4 * (kp % 4) - 4) & 0x30u) | (shift_by(hm, 4 * (kp % 4) - 18) & 0x300000u);
+    }
+    esimd::simd<sycl::half, 128> x = W.template bit_cast_view<sycl::half>();
+    x = x - sycl::half(1056);
+    return x * vnni_cols(ds);
+  }
+  template <int H>
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> piece(esimd::simd<uint8_t, 448>& r, uint32_t = 0) {
+    return core(r.template select<16, 1>(16 * H), r.template select<64, 1>(64 + 64 * H), r.template select<32, 1>(64 + 256 + 32 * H));
+  }
+  struct Pc {
+    esimd::simd<uint8_t, 16> s;
+    esimd::simd<uint8_t, 64> n;
+    esimd::simd<uint8_t, 32> h;
+  };
+  SYCL_ESIMD_FUNCTION static void load(Pc& p, const uint8_t* rec, int h) {
+    p.s = esimd::block_load<uint8_t, 16>(rec + 16 * h);
+    p.n = esimd::block_load<uint8_t, 64>(rec + 64 + 64 * h);
+    p.h = esimd::block_load<uint8_t, 32>(rec + 64 + 256 + 32 * h);
+  }
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> dequant(Pc& p, uint32_t = 0) { return core(p.s, p.n, p.h); }
+};
+
+// IQ4_XS (288 B, 4.5 bits): meta: fp16 d*(ls - 32) [32-K sub-block][column]; each piece 64 bytes [K pair][column], a byte the 4-bit
+// codes of K = 2 kp (low) and 2 kp + 1: a lookup in a 256-entry table of int8 pairs in shared local memory (`tab`, 512 B, filled by
+// the kernel: xmx::fmt's) gives the two table values as one word, the int8 pair of the dpas operand's dword. x = value * fp16(dl).
+template <>
+struct Dec<Format::IQ4_XS> {
+  static constexpr uint32_t kTableBytes = 512;
+  SYCL_ESIMD_FUNCTION static void fill(int t, int nt, uint32_t base) { xmx::fmt::Dec<xmx::WeightFormat::IQ4_XS>::fill_table(t, nt, base); }
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> core(esimd::simd<uint8_t, 16> sb, esimd::simd<uint8_t, 64> cb, uint32_t tab) {
+    esimd::simd<sycl::half, 8> ds = sb.template bit_cast_view<sycl::half>();
+    esimd::simd<uint32_t, 64> off = esimd::simd<uint32_t, 64>(cb) << 1;
+    off += tab;
+    esimd::simd<uint16_t, 64> w16;
+    w16.template select<32, 1>(0) = esimd::slm_gather<uint16_t, 32>(off.template select<32, 1>(0));
+    w16.template select<32, 1>(32) = esimd::slm_gather<uint16_t, 32>(off.template select<32, 1>(32));
+    esimd::simd<int8_t, 128> q8 = w16.template bit_cast_view<int8_t>();
+    esimd::simd<sycl::half, 128> w = q8;
+    return w * vnni_cols(ds);
+  }
+  template <int H>
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> piece(esimd::simd<uint8_t, 288>& r, uint32_t tab) {
+    return core(r.template select<16, 1>((H / 2) * 16), r.template select<64, 1>(32 + 64 * H), tab);
+  }
+  struct Pc {
+    esimd::simd<uint8_t, 16> s;
+    esimd::simd<uint8_t, 64> c;
+  };
+  SYCL_ESIMD_FUNCTION static void load(Pc& p, const uint8_t* rec, int h) {
+    p.s = esimd::block_load<uint8_t, 16>(rec + (h / 2) * 16);
+    p.c = esimd::block_load<uint8_t, 64>(rec + 32 + 64 * h);
+  }
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> dequant(Pc& p, uint32_t tab) { return core(p.s, p.c, tab); }
+};
+
+template <Format F>
+constexpr uint32_t table_bytes() {
+  if constexpr (F == Format::IQ4_XS) return Dec<Format::IQ4_XS>::kTableBytes;
+  else return 0;
+}
 
 // act16 layout (xmx's): row tiles of 8 rows x K16, 256 bytes each, row-major in the tile.
 inline int64_t act16_index(int64_t row, int64_t k, int64_t kh) { return ((row / 8) * kh + k / 16) * 128 + (row % 8) * 16 + k % 16; }
 
 // SITU: beta tanh(g / beta) sigmoid(g) * lb tanh(u / lb) (ESIMD has no tanh: tanh x = 1 - 2 / (exp(2x) + 1)).
 SYCL_ESIMD_FUNCTION inline esimd::simd<float, 8> situ8(esimd::simd<float, 8> g, esimd::simd<float, 8> u, float beta, float lb) {
+  if (beta <= 0) return g / (1.0f + esimd::exp(-g)) * u;  // SwiGLU (Qwen)
   const esimd::simd<float, 8> tg = 1.0f - 2.0f / (esimd::exp(g * (2.0f / beta)) + 1.0f);
   const esimd::simd<float, 8> sg = 1.0f / (1.0f + esimd::exp(-g));
   esimd::simd<float, 8> lu = u;
@@ -252,32 +383,31 @@ SYCL_ESIMD_FUNCTION inline esimd::simd<float, 8> situ8(esimd::simd<float, 8> g, 
 //   first row, rows holding pairs. An expert's pairs fill its segment in token order (stable, so results do not depend on
 //   scheduling); a segment is cut into tiles of T rows. rop[p] = pair p's row.
 void group(sycl::queue& q, const int32_t* ids, const int32_t* slot_of, int64_t P, int64_t E, int T, int32_t* tl, int32_t* rop) {
-  // 128 items: item i counts the pairs of its contiguous chunk per expert (hist[i][e], 16 bits), item e then turns column
-  // e of the table into the chunks' starts within expert e and the expert's count, one item lays out the segments and
-  // tiles, and item i places its chunk's pairs: stable, deterministic, no atomics.
+  // 128 items: item i counts the pairs of its contiguous chunk per expert (hist[i][e], 16 bits), item e then turns column e of the
+  // table into the chunks' starts within expert e and the expert's count, one item lays out the segments and tiles, and item i
+  // places its chunk's pairs: stable, deterministic, no atomics. The table holds 128 experts at a time (up to kMaxExperts experts,
+  // in ranges of 128: each range counted twice, once for the layout and once for the placement).
   q.submit([&](sycl::handler& h) {
     sycl::local_accessor<uint16_t, 1> hist(sycl::range<1>(kExperts * kExperts), h);
-    sycl::local_accessor<int32_t, 1> cnt(sycl::range<1>(kExperts), h), start(sycl::range<1>(kExperts), h);
+    sycl::local_accessor<int32_t, 1> cnt(sycl::range<1>(kMaxExperts), h), start(sycl::range<1>(kMaxExperts), h);
     const int32_t p_n = int32_t(P), e_n = int32_t(E), chunk = int32_t((P + kExperts - 1) / kExperts);
     h.parallel_for(sycl::nd_range<1>(kExperts, kExperts), [=](sycl::nd_item<1> it) {
       const int lid = int(it.get_local_id(0));
-      for (int e = 0; e < e_n; ++e) hist[lid * kExperts + e] = 0;
       const int p0 = lid * chunk, p1 = sycl::min(p0 + chunk, p_n);
-      for (int p = p0; p < p1; ++p) {
-        const int e = slot_of ? slot_of[ids[p]] : ids[p];
-        if (e >= 0) hist[lid * kExperts + e] += 1;
-      }
-      sycl::group_barrier(it.get_group());
-      if (lid < e_n) {
-        int run = 0;
-        for (int i = 0; i < kExperts; ++i) {
-          const int c = hist[i * kExperts + lid];
-          hist[i * kExperts + lid] = uint16_t(run);
-          run += c;
+      for (int base = 0; base < e_n; base += kExperts) {
+        for (int e = 0; e < kExperts; ++e) hist[lid * kExperts + e] = 0;
+        for (int p = p0; p < p1; ++p) {
+          const int e = (slot_of ? slot_of[ids[p]] : ids[p]) - base;
+          if (e >= 0 && e < kExperts) hist[lid * kExperts + e] += 1;
         }
-        cnt[lid] = run;
+        sycl::group_barrier(it.get_group());
+        if (base + lid < e_n) {
+          int run = 0;
+          for (int i = 0; i < kExperts; ++i) run += hist[i * kExperts + lid];
+          cnt[base + lid] = run;
+        }
+        sycl::group_barrier(it.get_group());
       }
-      sycl::group_barrier(it.get_group());
       if (lid == 0) {
         int nt = 0, row = 0;
         for (int e = 0; e < e_n; ++e) {
@@ -297,14 +427,31 @@ void group(sycl::queue& q, const int32_t* ids, const int32_t* slot_of, int64_t P
         tl[1] = row;
       }
       sycl::group_barrier(it.get_group());
-      for (int p = p0; p < p1; ++p) {
-        const int e = slot_of ? slot_of[ids[p]] : ids[p];
-        if (e < 0) {
-          rop[p] = -1;
-          continue;
+      for (int p = p0; p < p1; ++p)
+        if ((slot_of ? slot_of[ids[p]] : ids[p]) < 0) rop[p] = -1;
+      for (int base = 0; base < e_n; base += kExperts) {
+        for (int e = 0; e < kExperts; ++e) hist[lid * kExperts + e] = 0;
+        for (int p = p0; p < p1; ++p) {
+          const int e = (slot_of ? slot_of[ids[p]] : ids[p]) - base;
+          if (e >= 0 && e < kExperts) hist[lid * kExperts + e] += 1;
         }
-        rop[p] = start[e] + int(hist[lid * kExperts + e]);
-        hist[lid * kExperts + e] += 1;
+        sycl::group_barrier(it.get_group());
+        if (base + lid < e_n) {  // column prefix: the chunk's start within the expert
+          int run = 0;
+          for (int i = 0; i < kExperts; ++i) {
+            const int c = hist[i * kExperts + lid];
+            hist[i * kExperts + lid] = uint16_t(run);
+            run += c;
+          }
+        }
+        sycl::group_barrier(it.get_group());
+        for (int p = p0; p < p1; ++p) {
+          const int ee = slot_of ? slot_of[ids[p]] : ids[p], e = ee - base;
+          if (e < 0 || e >= kExperts) continue;
+          rop[p] = start[ee] + int(hist[lid * kExperts + e]);
+          hist[lid * kExperts + e] += 1;
+        }
+        sycl::group_barrier(it.get_group());
       }
     });
   });
@@ -448,6 +595,7 @@ struct Gemv {
   template <int RC>
   SYCL_ESIMD_FUNCTION void run(int u, int sl, int e, int row0, int valid) const {
     const int ns = kst / S, s0 = sl * ns;
+    constexpr uint32_t tab = S * CG * 256;  // the format's table in shared local memory, after the reduction's buffers
     const uint8_t* eb = data + uint64_t(e) * expert_bytes;
     const sycl::half* ap = a + int64_t(row0 / 8) * (4 * int64_t(kst)) * 128 + (row0 % 8) * 16;
     esimd::simd<uint8_t, REC> bufA[CG], bufB[CG];
@@ -485,22 +633,22 @@ struct Gemv {
       {
         const esimd::simd<sycl::half, 16 * RC> A = esimd::block_load<sycl::half, 16 * RC>(as);
 #pragma unroll
-        for (int c = 0; c < CG; ++c) acc[c][0] = xmxd::dpas<8, RC, float>(acc[c][0], Dec<F>::template piece<0>(buf[c]), A);
+        for (int c = 0; c < CG; ++c) acc[c][0] = xmxd::dpas<8, RC, float>(acc[c][0], Dec<F>::template piece<0>(buf[c], tab), A);
       }
       {
         const esimd::simd<sycl::half, 16 * RC> A = esimd::block_load<sycl::half, 16 * RC>(as + 128);
 #pragma unroll
-        for (int c = 0; c < CG; ++c) acc[c][1] = xmxd::dpas<8, RC, float>(acc[c][1], Dec<F>::template piece<1>(buf[c]), A);
+        for (int c = 0; c < CG; ++c) acc[c][1] = xmxd::dpas<8, RC, float>(acc[c][1], Dec<F>::template piece<1>(buf[c], tab), A);
       }
       {
         const esimd::simd<sycl::half, 16 * RC> A = esimd::block_load<sycl::half, 16 * RC>(as + 256);
 #pragma unroll
-        for (int c = 0; c < CG; ++c) acc[c][2] = xmxd::dpas<8, RC, float>(acc[c][2], Dec<F>::template piece<2>(buf[c]), A);
+        for (int c = 0; c < CG; ++c) acc[c][2] = xmxd::dpas<8, RC, float>(acc[c][2], Dec<F>::template piece<2>(buf[c], tab), A);
       }
       {
         const esimd::simd<sycl::half, 16 * RC> A = esimd::block_load<sycl::half, 16 * RC>(as + 384);
 #pragma unroll
-        for (int c = 0; c < CG; ++c) acc[c][3] = xmxd::dpas<8, RC, float>(acc[c][3], Dec<F>::template piece<3>(buf[c]), A);
+        for (int c = 0; c < CG; ++c) acc[c][3] = xmxd::dpas<8, RC, float>(acc[c][3], Dec<F>::template piece<3>(buf[c], tab), A);
       }
     };
     ld(bufA, s0);
@@ -544,9 +692,13 @@ struct Gemv {
   }
 
   void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
-    esimd::slm_init<S * CG * 256>();
+    esimd::slm_init<S * CG * 256 + table_bytes<F>()>();
     const int tm = int(it.get_group(0)), u = int(it.get_group(1)), sl = int(it.get_local_id(0));
     if (tm >= tl[0]) return;
+    if constexpr (table_bytes<F>() > 0) {
+      Dec<F>::fill(sl, S, S * CG * 256);
+      esimd::barrier();
+    }
     const int e = tl[4 + 4 * tm], row0 = tl[5 + 4 * tm], valid = tl[6 + 4 * tm];
     if (valid <= 1) run<1>(u, sl, e, row0, valid);
     else if (valid <= 2) run<2>(u, sl, e, row0, valid);
@@ -586,13 +738,14 @@ struct Gemm {
   float beta, lb;
 
   void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
-    esimd::slm_init<2 * kBuf>();
+    esimd::slm_init<2 * kBuf + table_bytes<F>()>();
     const int tid = int(it.get_local_linear_id()), wi = tid / WN, wj = tid % WN;
     const int tm = int(it.get_group(0)), tn = int(it.get_group(1));
     const int last = tl[0] - 1, t = tm > last ? (last > 0 ? last : 0) : tm;  // past the list: the last tile again
     const int e = tl[4 + 4 * t], row0 = tl[5 + 4 * t], valid = tl[6 + 4 * t];
     const int nst = int(kst) * SPR, kh = 4 * int(kst);
     const uint8_t* eb = data + uint64_t(e) * expert_bytes;
+    constexpr uint32_t tab = 2 * kBuf;
     typename Dec<F>::Pc R[BP];
     esimd::simd<sycl::half, 128> Araw[AP];
     // step s: thread t dequantizes pieces t + i NT, column group p / KS of the work-group, K16 piece (s % SPR) KS + p % KS
@@ -612,7 +765,7 @@ struct Gemm {
     };
     auto store = [&](uint32_t buf) SYCL_ESIMD_FUNCTION {
 #pragma unroll
-      for (int i = 0; i < BP; ++i) esimd::slm_block_store<sycl::half, 128>(buf + (tid + i * NT) * 256, Dec<F>::dequant(R[i]));
+      for (int i = 0; i < BP; ++i) esimd::slm_block_store<sycl::half, 128>(buf + (tid + i * NT) * 256, Dec<F>::dequant(R[i], tab));
 #pragma unroll
       for (int i = 0; i < AP; ++i) esimd::slm_block_store<sycl::half, 128>(buf + kBBuf + (tid + i * NT) * 256, Araw[i]);
     };
@@ -621,6 +774,10 @@ struct Gemm {
     for (int r = 0; r < 2; ++r)
 #pragma unroll
       for (int c = 0; c < 4; ++c) acc[r][c] = 0;
+    if constexpr (table_bytes<F>() > 0) {
+      Dec<F>::fill(tid, NT, tab);
+      esimd::barrier();
+    }
     load(0);
     store(0);
     esimd::barrier();
@@ -766,6 +923,99 @@ inline void build_record<Format::Q5_K>(const uint8_t* raw, uint64_t row_bytes, i
   }
 }
 
+// ggml's get_scale_min_k4 of the K-quants' 12 scale bytes: sub-block j's scale and min.
+inline void scale_min_k4(int j, const uint8_t* sc, int& scv, int& mv) {
+  if (j < 4) {
+    scv = sc[j] & 63;
+    mv = sc[j + 4] & 63;
+  } else {
+    scv = (sc[j + 4] & 15) | ((sc[j - 4] >> 6) << 4);
+    mv = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+  }
+}
+
+template <>
+inline void build_record<Format::Q4_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
+  const int sbk = s / 4, j64 = s % 4;
+  for (int n = 0; n < 8; ++n) {
+    const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 144;
+    const float d = float(half_of(blk)), dmin = float(half_of(blk + 2));
+    const uint8_t *sc = blk + 4, *qs = blk + 16;
+    for (int bb = 0; bb < 2; ++bb) {
+      int scv, mv;
+      scale_min_k4(2 * j64 + bb, sc, scv, mv);
+      put_half(o + bb * 32 + n * 2, sycl::half(d * float(scv)));
+      put_half(o + bb * 32 + 16 + n * 2, sycl::half(dmin * float(mv)));
+      for (int l = 0; l < 32; ++l) {
+        const uint8_t byte = qs[32 * j64 + l];
+        const int q = bb == 0 ? (byte & 15) : (byte >> 4);
+        const int kin = 32 * bb + l, h = kin / 16, kk = kin % 16;
+        uint8_t* nib = o + 64 + h * 64 + ((kk / 8) * 8 + n) * 4 + (kk % 8) / 2;
+        if (kk % 2 == 0) *nib = uint8_t((*nib & 0xF0) | q);
+        else *nib = uint8_t((*nib & 0x0F) | (q << 4));
+      }
+    }
+  }
+}
+
+// ggml's 6-bit value (0..63) of weight v (0..255) of a Q6_K superblock.
+inline int q6_code(const uint8_t* blk, int v) {
+  const int half = v / 128, r = v % 128, sg = r / 32, l = r % 32;
+  const uint8_t* ql = blk + 64 * half;
+  const uint8_t* qh = blk + 128 + 32 * half;
+  const int lo = (sg % 2 == 0 ? ql[l] : ql[l + 32]) >> (sg >= 2 ? 4 : 0) & 15;
+  return lo | (((qh[l] >> (2 * sg)) & 3) << 4);
+}
+
+template <>
+inline void build_record<Format::Q6_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
+  const int sbk = s / 4, j64 = s % 4;
+  for (int n = 0; n < 8; ++n) {
+    const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 210;
+    const float d = float(half_of(blk + 208));
+    const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
+    for (int h = 0; h < 4; ++h) {
+      put_half(o + h * 16 + n * 2, sycl::half(d * float(sc[4 * j64 + h])));
+      for (int kk = 0; kk < 16; ++kk) {
+        const int q = q6_code(blk, 64 * j64 + 16 * h + kk);
+        uint8_t* nib = o + 64 + h * 64 + ((kk / 8) * 8 + n) * 4 + (kk % 8) / 2;
+        if (kk % 2 == 0) *nib = uint8_t((*nib & 0xF0) | (q & 15));
+        else *nib = uint8_t((*nib & 0x0F) | ((q & 15) << 4));
+        uint8_t* hi = o + 64 + 256 + h * 32 + ((kk / 8) * 8 + n) * 2;
+        const int sh = 2 * (kk % 8);
+        uint16_t w = uint16_t(hi[0] | (hi[1] << 8));
+        w = uint16_t((w & ~(3 << sh)) | ((q >> 4) << sh));
+        hi[0] = uint8_t(w);
+        hi[1] = uint8_t(w >> 8);
+      }
+    }
+  }
+}
+
+template <>
+inline void build_record<Format::IQ4_XS>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
+  const int sbk = s / 4, j64 = s % 4;
+  for (int n = 0; n < 8; ++n) {
+    const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 136;
+    const float d = float(half_of(blk));
+    const uint16_t sh = uint16_t(blk[2] | (blk[3] << 8));
+    const uint8_t *sl = blk + 4, *qs = blk + 8;
+    for (int bb = 0; bb < 2; ++bb) {
+      const int ib = 2 * j64 + bb;
+      const int ls = ((sl[ib / 2] >> (4 * (ib % 2))) & 15) | (((sh >> (2 * ib)) & 3) << 4);
+      put_half(o + bb * 16 + n * 2, sycl::half(d * float(ls - 32)));
+      for (int e = 0; e < 32; ++e) {
+        const uint8_t byte = qs[16 * ib + e % 16];
+        const int q = e < 16 ? (byte & 15) : (byte >> 4);
+        const int k = 32 * bb + e, h = k / 16, kk = k % 16;
+        uint8_t* b = o + 32 + h * 64 + (kk / 2) * 8 + n;
+        if (kk % 2 == 0) *b = uint8_t((*b & 0xF0) | q);
+        else *b = uint8_t((*b & 0x0F) | (q << 4));
+      }
+    }
+  }
+}
+
 // `count` experts from raw (device, expert x at raw + x * raw_stride) into dst (expert x at dst + x * dst_stride).
 template <Format F>
 void repack_group(sycl::queue& q, const uint8_t* raw, uint64_t raw_stride, uint64_t row_bytes, int64_t k, int64_t n, int cg,
@@ -784,8 +1034,11 @@ void repack_group(sycl::queue& q, const uint8_t* raw, uint64_t raw_stride, uint6
 
 Format format_for(gguf::Type t, bool gate_up) {
   if (t == gguf::Type::NVFP4) return Format::NVFP4;
-  if (t == gguf::Type::Q5_K && gate_up) return Format::Q5_K;
-  if (t == gguf::Type::Q8_0 && !gate_up) return Format::Q8_0;
+  if (t == gguf::Type::Q5_K) return Format::Q5_K;  // gate_up (Inkling's layers 20-23) and down (Qwen's)
+  if (gate_up && t == gguf::Type::Q4_K) return Format::Q4_K;
+  if (gate_up && t == gguf::Type::IQ4_XS) return Format::IQ4_XS;
+  if (!gate_up && t == gguf::Type::Q8_0) return Format::Q8_0;
+  if (!gate_up && t == gguf::Type::Q6_K) return Format::Q6_K;
   throw std::runtime_error(std::string("moe: unsupported expert type ") + gguf::type_name(t) + (gate_up ? " for gate_up" : " for down"));
 }
 
@@ -810,8 +1063,12 @@ void rebase(sycl::queue&, Layer& L, uint8_t* new_base) {
   L.slot_of = L.slot_of_offset ? reinterpret_cast<const int32_t*>(new_base + L.slot_of_offset) : nullptr;
 }
 
-Layer upload(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_up_stride, const float* gate_up_scale,
-             const ref::Weight& down_raw, uint64_t down_stride, const float* down_scale, int64_t n_expert, const std::vector<bool>* hot) {
+namespace {
+// `up_raw`, when given, makes gate_up_raw the gate matrix alone (n_ff rows) and up_raw the up matrix (the same shape and format).
+Layer upload_impl(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_up_stride, const ref::Weight* up_raw, uint64_t up_stride,
+                  const float* gate_up_scale, const ref::Weight& down_raw, uint64_t down_stride, const float* down_scale, int64_t n_expert,
+                  const std::vector<bool>* hot) {
+  const bool split = up_raw != nullptr;
   Layer L;
   L.n_expert = n_expert;
   std::vector<int32_t> hot_ids, slot(size_t(n_expert), -1);
@@ -824,10 +1081,13 @@ Layer upload(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_up_st
   const int64_t n_hot = int64_t(hot_ids.size());
   L.n_hot = n_hot;
   L.n_embd = gate_up_raw.k;
-  L.n_ff = gate_up_raw.n / 2;
+  L.n_ff = split ? gate_up_raw.n : gate_up_raw.n / 2;
+  if (split && (up_raw->k != gate_up_raw.k || up_raw->n != gate_up_raw.n || up_raw->type != gate_up_raw.type))
+    throw std::runtime_error("moe: the up matrix's shape or type differs from the gate's");
   if (down_raw.k != L.n_ff || down_raw.n != L.n_embd) throw std::runtime_error("moe: down's shape does not match gate_up's");
+  if (n_hot > kMaxExperts) throw std::runtime_error("moe: more than 256 experts on the card in a layer");
   if (L.n_embd % kStepK || L.n_ff % kStepK) throw std::runtime_error("moe: K must be a multiple of 64");
-  L.gate_up = Table{format_for(gate_up_raw.type, true), gate_up_raw.k, gate_up_raw.n, 2, 0, 0};
+  L.gate_up = Table{format_for(gate_up_raw.type, true), gate_up_raw.k, 2 * L.n_ff, 2, 0, 0};
   L.down = Table{format_for(down_raw.type, false), down_raw.k, down_raw.n, down_raw.type == gguf::Type::Q8_0 ? 1 : 2, 0, 0};
   auto expert_bytes = [](const Table& t) { return uint64_t(t.n / 8) * uint64_t(t.k / kStepK) * uint64_t(record_bytes(t.format)); };
   L.gate_up.expert_bytes = expert_bytes(L.gate_up);
@@ -863,13 +1123,19 @@ Layer upload(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_up_st
   if (!all_hot) q.memcpy(L.base + L.slot_of_offset, slot.data(), slot.size() * 4).wait();
 
   // Staging: a few experts at a time through the card, repacked there.
-  auto one = [&](const ref::Weight& raw, uint64_t stride, const Table& t, bool interleave) {
+  // `up`: the second matrix of a split gate_up, staged after the first within each expert's (merged) stride
+  auto one = [&](const ref::Weight& raw, uint64_t stride0, const ref::Weight* up, uint64_t up_stride_, const Table& t, bool interleave) {
     constexpr int G = 8;
+    const uint64_t stride = up ? 2 * stride0 : stride0;  // the staged expert: gate rows, then up rows, as the merged tensor's
     uint8_t* stage = sycl::malloc_device<uint8_t>(size_t(stride) * G, q);
     if (!stage) throw std::runtime_error("moe: out of device memory for staging");
     for (int64_t e0 = 0; e0 < n_hot; e0 += G) {
       const int cnt = int(std::min<int64_t>(G, n_hot - e0));
-      for (int i = 0; i < cnt; ++i) q.memcpy(stage + uint64_t(i) * stride, raw.data + uint64_t(hot_ids[size_t(e0 + i)]) * stride, size_t(stride));
+      for (int i = 0; i < cnt; ++i) {
+        const uint64_t ex = uint64_t(hot_ids[size_t(e0 + i)]);
+        q.memcpy(stage + uint64_t(i) * stride, raw.data + ex * stride0, size_t(stride0));
+        if (up) q.memcpy(stage + uint64_t(i) * stride + stride0, up->data + ex * up_stride_, size_t(stride0));
+      }
       q.wait();
       uint8_t* dst = L.base + t.offset + uint64_t(e0) * t.expert_bytes;
       switch (t.format) {
@@ -882,15 +1148,36 @@ Layer upload(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_up_st
         case Format::Q8_0:
           repack_group<Format::Q8_0>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
           break;
+        case Format::Q4_K:
+          repack_group<Format::Q4_K>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
+          break;
+        case Format::Q6_K:
+          repack_group<Format::Q6_K>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
+          break;
+        case Format::IQ4_XS:
+          repack_group<Format::IQ4_XS>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
+          break;
       }
       q.wait();
     }
     sycl::free(stage, q);
   };
-  one(gate_up_raw, gate_up_stride, L.gate_up, true);
-  one(down_raw, down_stride, L.down, false);
+  one(gate_up_raw, gate_up_stride, up_raw, up_stride, L.gate_up, true);
+  one(down_raw, down_stride, nullptr, 0, L.down, false);
   q.wait();
   return L;
+}
+
+}  // namespace
+
+Layer upload(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_up_stride, const float* gate_up_scale,
+             const ref::Weight& down_raw, uint64_t down_stride, const float* down_scale, int64_t n_expert, const std::vector<bool>* hot) {
+  return upload_impl(q, gate_up_raw, gate_up_stride, nullptr, 0, gate_up_scale, down_raw, down_stride, down_scale, n_expert, hot);
+}
+
+Layer upload_split(sycl::queue& q, const ref::Weight& gate_raw, uint64_t gate_stride, const ref::Weight& up_raw, uint64_t up_stride,
+                   const ref::Weight& down_raw, uint64_t down_stride, int64_t n_expert, const std::vector<bool>* hot) {
+  return upload_impl(q, gate_raw, gate_stride, &up_raw, up_stride, nullptr, down_raw, down_stride, nullptr, n_expert, hot);
 }
 
 void free_layer(sycl::queue& q, Layer& L) {
@@ -963,9 +1250,31 @@ void gemv_gu(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles, floa
   gemv_gu_s<F, CG, 4, F == Format::NVFP4>(q, L, s, max_tiles, beta, lb);
 }
 
+// down's K is 18 steps for Inkling (3 threads) and 8 for Qwen (4).
 template <Format F, int CG>
 void gemv_down(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles) {
-  gemv_down_s<F, CG, 3, F == Format::NVFP4>(q, L, s, max_tiles);
+  if constexpr (F == Format::NVFP4 || F == Format::Q8_0) gemv_down_s<F, CG, 3, F == Format::NVFP4>(q, L, s, max_tiles);
+  else gemv_down_s<F, CG, 4, false>(q, L, s, max_tiles);
+}
+
+// The formats of a layer's tables, to the kernels.
+void run_gemv_gu(sycl::queue& q, const Layer& L, Scratch& s, int64_t tiles, float beta, float lb) {
+  switch (L.gate_up.format) {
+    case Format::NVFP4: return gemv_gu<Format::NVFP4, 2>(q, L, s, tiles, beta, lb);
+    case Format::Q5_K: return gemv_gu<Format::Q5_K, 2>(q, L, s, tiles, beta, lb);
+    case Format::Q4_K: return gemv_gu<Format::Q4_K, 2>(q, L, s, tiles, beta, lb);
+    case Format::IQ4_XS: return gemv_gu<Format::IQ4_XS, 2>(q, L, s, tiles, beta, lb);
+    default: throw std::runtime_error("moe: gate_up format");
+  }
+}
+void run_gemv_down(sycl::queue& q, const Layer& L, Scratch& s, int64_t tiles) {
+  switch (L.down.format) {
+    case Format::NVFP4: return gemv_down<Format::NVFP4, 2>(q, L, s, tiles);
+    case Format::Q8_0: return gemv_down<Format::Q8_0, 1>(q, L, s, tiles);
+    case Format::Q5_K: return gemv_down<Format::Q5_K, 2>(q, L, s, tiles);
+    case Format::Q6_K: return gemv_down<Format::Q6_K, 2>(q, L, s, tiles);
+    default: throw std::runtime_error("moe: down format");
+  }
 }
 
 template <Format F, int CG, int WM, int KS, bool PF>
@@ -1003,12 +1312,22 @@ void gemms(sycl::queue& q, const Layer& L, Scratch& s, int64_t tiles, float beta
     g_prof[i] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   };
   stage(2, [&] {
-    if (L.gate_up.format == Format::NVFP4) gemm_gu<Format::NVFP4, 2, WM, KS, PF>(q, L, s, tiles, beta, lb);
-    else gemm_gu<Format::Q5_K, 2, WM, KS, PF>(q, L, s, tiles, beta, lb);
+    switch (L.gate_up.format) {
+      case Format::NVFP4: return gemm_gu<Format::NVFP4, 2, WM, KS, PF>(q, L, s, tiles, beta, lb);
+      case Format::Q5_K: return gemm_gu<Format::Q5_K, 2, WM, KS, PF>(q, L, s, tiles, beta, lb);
+      case Format::Q4_K: return gemm_gu<Format::Q4_K, 2, WM, KS, PF>(q, L, s, tiles, beta, lb);
+      case Format::IQ4_XS: return gemm_gu<Format::IQ4_XS, 2, WM, KS, PF>(q, L, s, tiles, beta, lb);
+      default: throw std::runtime_error("moe: gate_up format");
+    }
   });
   stage(3, [&] {
-    if (L.down.format == Format::NVFP4) gemm_down<Format::NVFP4, 2, WM, KS, PF>(q, L, s, tiles);
-    else gemm_down<Format::Q8_0, 1, WM, KS, PF>(q, L, s, tiles);
+    switch (L.down.format) {
+      case Format::NVFP4: return gemm_down<Format::NVFP4, 2, WM, KS, PF>(q, L, s, tiles);
+      case Format::Q8_0: return gemm_down<Format::Q8_0, 1, WM, KS, PF>(q, L, s, tiles);
+      case Format::Q5_K: return gemm_down<Format::Q5_K, 2, WM, KS, PF>(q, L, s, tiles);
+      case Format::Q6_K: return gemm_down<Format::Q6_K, 2, WM, KS, PF>(q, L, s, tiles);
+      default: throw std::runtime_error("moe: down format");
+    }
   });
 }
 
@@ -1055,16 +1374,9 @@ void ffn(sycl::queue& q, const Layer& L, const float* x, int64_t n_tok, const in
     stage(1, [&] {
       q.parallel_for(sycl::range<2>(size_t(P), size_t(L.n_embd / 64)), Gather{x + t0 * L.n_embd, s.rop, s.a, int32_t(n_used), int32_t(L.n_embd)});
     });
-    const Format fg = L.gate_up.format, fd = L.down.format;
     if (!use_gemm) {
-      stage(2, [&] {
-        if (fg == Format::NVFP4) gemv_gu<Format::NVFP4, 2>(q, L, s, tiles, situ_beta, situ_linear_beta);
-        else gemv_gu<Format::Q5_K, 2>(q, L, s, tiles, situ_beta, situ_linear_beta);
-      });
-      stage(3, [&] {
-        if (fd == Format::NVFP4) gemv_down<Format::NVFP4, 2>(q, L, s, tiles);
-        else gemv_down<Format::Q8_0, 1>(q, L, s, tiles);
-      });
+      stage(2, [&] { run_gemv_gu(q, L, s, tiles, situ_beta, situ_linear_beta); });
+      stage(3, [&] { run_gemv_down(q, L, s, tiles); });
     } else {
       gemms<kGemmWM, 2, true>(q, L, s, tiles, situ_beta, situ_linear_beta, prof);
     }
