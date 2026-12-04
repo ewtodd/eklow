@@ -50,6 +50,7 @@ struct Qwen4Chat {
   std::string generation_prompt;
   std::vector<ChatPart> generation_parts;  // generation_prompt, as the pieces the prompt's end was made of
   bool continued = false;                  // the prompt ends with the final message, continued
+  bool continuation = false;               // the request asked to continue its final message (the output parser reads the prompt's tail first)
   Qwen4Mode mode;                          // for the output parser and the grammar
 };
 

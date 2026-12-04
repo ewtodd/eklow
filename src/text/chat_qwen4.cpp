@@ -822,6 +822,7 @@ Qwen4Chat render_qwen4_request(const Value& raw, bool allow_image) {
     vars.preserve_thinking = &preserve_reasoning_alias;
   }
 
+  chat.continuation = cont != Cont::None;
   // The final message of a continuation is not rendered by the template; it is appended to the prompt.
   std::optional<Msg> last;
   if (cont != Cont::None && !msgs.empty()) {
