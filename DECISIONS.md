@@ -5299,12 +5299,12 @@ on real layers of the file, 256 experts, hot 100%, 50% (card + CPU summed, again
 
 The CPU's error is its int8 activations (both stages), the same for every format. A layer of 256 hot experts takes 108-128 us at one token,
 1.7-2.1 ms at 64, 4.2-5.8 ms at 512 (the GEMM above 256 tokens); the CPU, 20 us a (token, expert) pair at 64+ tokens with the experts in cache.
-The Q5_K / IQ4_XS GEMM first read the byte-pair table before its barrier (one token in 512 wrong by 0.2): fixed.
+The IQ4_XS GEMM first read its byte-pair table before the barrier that follows the fill (one token in 512 wrong by 0.2): fixed.
 
 **Per module on llama.cpp's own inputs** (`--teacher`: hc_mixed, hc_inject, hc_combine, attn_output and l_last replaced by Q0's, 59b71652 on the
 4090, case `short`, 75 tokens, all 40 layers, 100 experts a layer on the card): with steps of at most 32 tokens (int8 activations, as llama.cpp's
 Q8_0 matmuls) the dense matmuls agree with Q0 to rounding: z 1e-7, Q/K/V 1e-7 (K compared as Q0's `Kcur-L#1`, the rotated one), the shared expert
-2.5e-7, router logits 2e-5, expert weights 6e-5; the DeltaNet scan output 3.8e-4 (worst layer 6.5e-4) and its layer's output (`linear_attn_out`)
+2.5e-7, router logits 2e-5, expert weights 6e-5, the router's top-8 sets equal to llama.cpp's in 2,997 of 3,000 (token, layer) pairs; the DeltaNet scan output 3.8e-4 (worst layer 6.5e-4) and its layer's output (`linear_attn_out`)
 2.5e-3; the experts 6.8e-3 (worst 2.3e-2), the FFN 6.4e-3. With chunks above 32 tokens (fp16 activations, closer to exact arithmetic than
 llama.cpp's int8) z, alpha and beta differ from Q0 by 2e-3, llama.cpp's own activation rounding. llama.cpp's CPU run against its CUDA run
 (Q0 against Q0/cpu, free-running): layer 0 `linear_attn_out` 1.8e-3, `ffn_moe_out` 2.0e-2, layer 1 3.8e-2: eklow's modules sit inside that band.
@@ -5314,7 +5314,7 @@ layers cannot be checked there: their state needs the earlier positions).
 **Free-running with llama.cpp's attention blocks** (`--teacher-attn`: hyper-connections, n-gram embedding, DeltaNet, experts, head all eklow's;
 only the 10 attention layers' o-projection outputs are Q0's, since the QSA kernel is not in this tree): `short`, all 75 positions, logits top-1 agrees
 at 62 of 75 with a mean KL 1.06e-1; llama.cpp's CPU against CUDA on the same prompt: 63 of 75, KL 1.19e-1. The per-layer drift of every tensor is the
-same size as llama.cpp's CPU/CUDA drift (l_last median 7.9e-2 against 8.3e-2, hc_mixed 1.21e-1 against 1.22e-1, the same worst layer). The last 4
+same size as llama.cpp's CPU/CUDA drift (l_last median 7.9e-2 against 8.3e-2, hc_mixed 1.21e-1 against 1.22e-1, the same worst layer). The router's top-8 sets agree in 60.2% of the pairs there, llama.cpp's CPU against CUDA in 59.9%. The last 4
 positions: 4 of 4. The full free-running check (attention included) waits for QSA.
 
 **Speed**, fiona, 6,064 of 10,240 routed experts on the card (the routing profile of Q0's dumped positions, `data` not committed: `--profile-from`),
@@ -5327,4 +5327,4 @@ Unoptimised so far: the shared expert, the grouping and the DeltaNet's input mat
 **Open.** (1) QSA: the attention layers, hence the full free-running check, speed with attention, and K/V in host memory. (2) Cold sets copied to the
 card for prefill (layer-major steps, the copy engine) as the Inkling engine does: here the CPU runs every cold pair at any step size. (3) Two slots with
 the pooled K/V, snapshots/rewind, verify blocks (the DeltaNet kernels have them), the MTP layer, images. (4) The routing profile is Q0's 971 rows:
-the owner's traffic should make the real one. (5) The 8-bit tail: nothing below int8 activations for the CPU path was tried.
+the owner's traffic should make the real one.

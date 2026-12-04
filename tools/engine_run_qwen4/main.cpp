@@ -286,6 +286,22 @@ int main(int argc, char** argv) {
         compare_logits(q0.rows("result_output", q0.n_tokens - R, R), cpu.rows("result_output", q0.n_tokens - R, R), R, V, agree, kl);
         std::printf("llama.cpp CPU against CUDA: logits of the last %lld positions: top-1 agrees at %lld, mean KL(CUDA || CPU) %.3e\n", (long long)R, (long long)agree, kl);
       }
+      {
+        int64_t same = 0, tot = 0;
+        for (int il = 0; il < mc.n_layer; ++il) {
+          const std::string an = "ffn_moe_argsort-" + std::to_string(il);
+          if (!layer_ok(il) || !q0.has(an) || !cpu.has(an)) continue;
+          const int64_t n = q0.n_tokens - q0.first_position;
+          const auto a = q0.rows_i32(an, q0.first_position, n, mc.n_expert), b = cpu.rows_i32(an, q0.first_position, n, mc.n_expert);
+          for (int64_t t = 0; t < n; ++t) {
+            std::set<int> sa, sb;
+            for (int i = 0; i < mc.n_expert_used; ++i) sa.insert(a[size_t(t * mc.n_expert + i)]), sb.insert(b[size_t(t * mc.n_expert + i)]);
+            same += sa == sb;
+            ++tot;
+          }
+        }
+        std::printf("llama.cpp CPU against CUDA: router top-8 sets equal in %lld of %lld (%.3f%%)\n", (long long)same, (long long)tot, 100.0 * double(same) / double(std::max<int64_t>(1, tot)));
+      }
       std::printf("llama.cpp CPU against CUDA (Q0), free-running, relative L2 over all positions\n%-24s %8s %12s %12s %12s\n", "tensor", "layers", "median", "worst", "worst layer");
       for (auto& [k, v] : bk) {
         std::sort(v.begin(), v.end());
