@@ -6122,6 +6122,19 @@ tools chunks 128 / 256 / 512: top-1 58 / 56 / 55, KL 0.106 / 0.124 / 0.116, deco
 house-01: 1.84 / 2.35 / 2.67 tokens a verify (machine under load: 54 / 67 / 76 ms a step). **Not run through the engine:** the windowed prefill (`EKLOW_QSA_STAGE_BLOCKS=2048` on the deep case; queued, the card was busy; only the kernel-level
 windowed-against-whole test ran), and the 2,000 tok/s / 50 tok/s server-level protocol.
 
+**Round 2 (same entry): host time, and the measurements finished so far.** `EKLOW_QSA_HOSTTIME=1` (`Qsa::attention`'s host time per layer call and the kernels it submitted, printed at exit, by row count;
+`eklow-engine-mtp-qwen4 rows`, ctx 8,000, machine under other workers' load): 1 row 114 us and 8.0 kernels a layer, 2 rows 150 us and 8.5, 3 rows 159 us and 8.8 (4-8 rows: 205-300 us, 16-26 kernels, the groups of 3), i.e.
+**1.1 ms a step at one row, 1.5 ms at a 2-row verify, over ten layers: ~14 us a launch, no readback, no wait.** QSA is not where ~32 ms of host time a step goes; fusing prep+pool, scores+select, resolve+gather
+would save at most ~0.3 ms a step. (The verify step times in that run, 51 / 63 / 77 ms for 1 / 2 / 3 rows against 52 plain, are under load and mostly experts.) Long case through the engine, final binary, whole 12k prompt:
+`attn` 1.84 s (5.23 s before), decode steps fed llama.cpp's tokens KL 0.0114, top-1 30/31. Base-build tools run, chunk 128: logits KL 0.149 (new 0.106), decode KL 0.0340 (new 0.0343): no shift.
+Still queued when this was written: deep (with and without `EKLOW_QSA_STAGE_BLOCKS=2048`), base tools 256 / 512. Not started: the indexer's scores on XMX, select over several work-groups, overlapping `stage_from_host`.
+
+**Round 2 results (qwen4/opt-qsa): scores on XMX, select over several work-groups, overlapped staging, the windows through the engine.**
+- **Windowed prefill through the engine**: deep (33k) with `EKLOW_QSA_STAGE_BLOCKS=2048` (4 windows): runs, QSA picks overlap with llama.cpp's `indexer_top_k` 0.9278 (the default stage: 0.9278; the earlier tree 0.9276), `attn` 7.6 s against 5.2-5.7 s whole-stage (the attend runs once a window over all 129 chunks).
+- **Indexer scores on XMX** (`score_xmx`: `qtile_kernel` makes the queries' rmsnorm+rope fp16 B tiles in two parts, high and q - high, so that scores keep fp32's accuracy; `ScoreX` a thread a (16 queries, 8 blocks): the pooled keys of the tile are the A operand, loaded once and reused over 8 query pairs, 16 dpas a pair). Chunk of 4,096 at 1,000: scores 4.63 ms -> 0.39 ms a layer (12x), worst relative error 3.4e-4, 0 wrong picks of 29k (`eklow-qsa-test`, mrope test pass). **Decode rows (R < 16) get no gain** (33k: 49 us against 30; 300k: 124 against 123: each thread's chain is latency-bound), so R < 16 keeps the vector kernel.
+- **Select over several work-groups** (`select_multi`: pass A a work-group a (row, 4,096-score slice) takes the sample threshold and appends the candidates; pass B a radix over them, the whole row when they are too few or too many): n = 75,000 105 -> 43 us; used for R <= 4 rows past 16,384 blocks (a 300k decode layer saves ~80 us; at 12k-33k the single group is as fast).
+- **Overlapped staging** (`EKLOW_QSA_OVERLAP=1` / `QsaConfig::overlap_stage`: a second stage buffer and queue, the next QSA layer's earlier K/V come in while this layer's other work runs; +100 MiB): `attn` of the 12k prompt 1.75 s with, 1.75 / 1.72 s without; deep 5.14 with, 5.18 without. No gain, off by default.
+- **Engine level, `--chunk 4096 --profile`, final binary**: long (12k) `attn` 2.09 s (1.72-1.84 s before this round, 5.23 s on 435aafd), deep (33k) 5.27 s (5.14-5.69 before, 14.95 s on 435aafd). The 12x faster scores do not show in the stage time: the stage's ~0.65 s a 4,096-chunk at 33k is more than the kernels sum to (~0.3 s: attend 20 ms, scores ~2, select ~3-6, prep 2.3, stage copy 4.4 ms a layer), so something outside these kernels (the projections, `copy`/sync points, host submission under the other workers' CPU load) is the rest, and the next step is a per-kernel timeline of one 4,096-chunk layer in the engine, not more QSA kernels. Run-to-run spread of the stage time is +-0.3 s here.
 ## 2026-12-04 — Qwen 4 decode, first round (branch qwen4/opt-decode): where a token goes, and what moved it
 
 **Method.** Engine level: `eklow-engine-run-qwen4 --gen 31` (llama.cpp's greedy tokens fed one row a step after the 12k prompt, production's placement:
@@ -6274,6 +6287,19 @@ experts (up to 5,086 of 292,615) would be hot: not measured at that placement.
 MB after 1,087 MB at the experts' placement: 82 MB used after it. `--card-margin-mib` now defaults to 384 for Qwen 4 (the vision tower's buffers and the side models' are
 allocated before; images were not in that traffic): ~640 MiB more for experts, ~300 experts, ~1.2 ms a step by the 1.8 ms a GiB measured. The server run's prefill and decode rates in that run
 (130-177 tok/s prefill, 6-31 tok/s decode) were taken while other jobs held the CPU and the card's queue: not usable as speed numbers.
+
+**Round 3 (qwen4/opt-qsa, merged with qwen4/opt-int 35c540e): the "host time" and the unexplained 0.3 s a chunk were `eklow-engine-run-qwen4`'s own QSA stage hook.**
+`qc.on_stage` was set unconditionally by the tool, and `Qsa::stage_hook` then reads q and the attention back with two synchronous `memcpy(...).wait()` a layer, a batch and a row: 16 KB a row each way. In the
+engine's decode loop that is ~0.9 ms of host wait a layer (`EKLOW_QSA_HOSTTIME`, per section: 880 us of 969 us a layer call were between the attend's submission and the next one: the hook), 9 ms a step; in a prefill chunk
+the two "(copy)" commands that grew with the batch (0.7 + 1.0 ms at 256 rows, 2.6 + 3.2 ms at 1,024, in the Level Zero trace) were the same readbacks, ~0.3 s a 4,096-chunk. **The server never sets `on_stage`: its QSA host cost is the
+~70-110 us a layer (8 launches, ~9 us each) measured before, and nothing in `Qsa::attention` waits or copies from pageable memory.** (The decode worker's 11 ms a step of `Qsa::attention` in `eklow-engine-run-qwen4 --gen` was this hook; their other host-time
+findings stand.) The tool now sets the hook only with `--verbose` or `EKLOW_STAGE_CHECK=1`.
+Without the hook (engine-run, final binary, same prompts; before = with the hook): decode steps fed llama.cpp's tokens at 12k: median 41.5 -> **36.7 ms** a step (QSA's host call 969 -> 71 us a layer, 8 kernels); QSA stage
+(`attn_qsa`, one row) 5.3 ms a step. Prompt prefill, whole prompt, `--chunk 4096 --profile` (attn = projections + QSA + o): 12k `attn_qkv` 0.10 s, `attn_qsa` 1.59 -> **0.66 s**, o 0.08 s (0.83 s in all; 5.23 s on 435aafd); 33k `attn_qsa` 4.06 -> **2.28 s**,
+qkv 0.28 s, o 0.18 s (2.74 s in all; 14.95 s on 435aafd). The per-batch phases of the 12k prompt (`EKLOW_QSA_PROF`, with hook): attend 0.50 s, scores 0.51 (the hook's copies landed there), select 0.05, prep 0.05, stage 0.04.
+Also: prefill batches are 1,024 rows now (`kBatch`, `kAttnBatch`; fewer launches, the merge only below 512 rows). Tools: `EKLOW_TRACE=1` on the prompt's second chunk (the decode worker's Level Zero tracer; use `SYCL_UR_USE_LEVEL_ZERO_V2=0`: its "(copy)" stamps
+come from several command lists, so the delta before a copy is not that copy's time), profile marks `attn_qkv` / `attn_qsa` in the engine, `EKLOW_QSA_PROF`, `EKLOW_QSA_HOSTTIME` sections. Checks on this build: qsa test, mrope test, Q3 straight / two / verify all pass; QSA picks overlap
+0.9271 (deep) / 0.9485 (long) of Q0's.
 
 ## 2026-12-04: Qwen 4 server: a snapshot at the start of the prompt's final message (qwen4/snap)
 

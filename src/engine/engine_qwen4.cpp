@@ -749,7 +749,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       mark("gdn");
     } else {
       mm(L.qkv, cur_, E, qkv_);
-      mark("qkv_proj");
+      mark("attn_qkv");
       if (!forced(nm("attn_output", il), o_, T * E)) {
         // EKLOW_QWEN4_DENSE_ATTN=1 (an ablation for a chunk from position 0 that holds the whole sequence, whose picks are every cell when it has under
         // 2,048 positions): the attention in fp32 over fp32 K/V by the reference kernel, not QSA's int8 pages
@@ -760,8 +760,8 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
           ik::gate(q_, att_, G_, HD, T, HD);
         } else {
           extras_->attention(q_, il, rows, cur_, qkv_, att_);
-          mark("qsa");
         }
+        mark("attn_qsa");
         mm(L.o, att_, HD, o_);
       }
       emit(nm("attn_output", il), o_, {E, T});
