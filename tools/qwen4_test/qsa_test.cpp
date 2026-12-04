@@ -279,6 +279,7 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
   int32_t *d_sel = sycl::malloc_device<int32_t>(kTop, q), *d_n = sycl::malloc_device<int32_t>(1, q), *d_slots = sycl::malloc_device<int32_t>(kEntries, q),
           *d_miss = sycl::malloc_device<int32_t>(2 * kEntries, q), *d_tc = sycl::malloc_device<int32_t>(1, q);
   Cache cache = alloc_cache(q, slots, int(n_blocks) + 8);
+  sycl::half* d_qb1 = sycl::malloc_device<sycl::half>(2 * 16 * 128, q);
   AttnScratch as1 = alloc_attn_scratch(q, 1);
   std::vector<std::vector<double>> per;  // [step][kernel]
   double wall = 0;
@@ -289,14 +290,14 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
     std::vector<sycl::event> ev;
     g_event_log = &ev;
     const double a = now_us();
-    prep(q, rig.w, rig.rope, d_qfull + size_t(t) * 8192, d_k + size_t(t) * 512, d_v + size_t(t) * 512, pos, 1, rig.d_ptab, rig.host, Mirror{cache.data, cache.map}, d_q1, d_g1);
+    prep(q, rig.w, rig.rope, d_qfull + size_t(t) * 8192, d_k + size_t(t) * 512, d_v + size_t(t) * 512, pos, 1, rig.d_ptab, rig.host, Mirror{cache.data, cache.map}, d_q1, d_g1, RPos{}, d_qb1);
     idx_pool(q, rig.w, rig.rope, d_kraw + size_t(t) * 128, pos, 1, rig.d_ptab, rig.idx);
     idx_scores(q, rig.w, rig.rope, d_qraw + size_t(t) * 512, pos, 1, rig.d_ptab, rig.idx, d_sc, stride);
     select(q, d_sc, stride, pos, 1, d_sel, d_n);
     resolve(q, cache, d_sel, d_n, pos, ++step, d_slots, d_tc, d_miss);
     gather(q, cache, d_miss, rig.d_ptab, rig.host);
     Picks p1{d_slots, kEntries, d_n, d_slots + kTop, d_tc};
-    attend(q, cache.data, d_q1, d_g1, p1, 1, as1, d_a1);
+    attend(q, cache.data, d_q1, d_g1, p1, 1, as1, d_a1, d_qb1);
     q.wait();
     const double b = now_us();
     g_event_log = nullptr;
@@ -369,6 +370,7 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
   uint8_t* stage = sycl::malloc_device<uint8_t>(size_t(n_blocks_total) * kPageBytes, q);
   q.memset(stage, 0, size_t(n_blocks_total) * kPageBytes).wait();
   AttnScratch asx = alloc_attn_scratch(q, R);
+  sycl::half* d_qb = sycl::malloc_device<sycl::half>(size_t(std::max(R, 1)) * 2 * 16 * 128, q);
   std::vector<sycl::event> ev;
   g_event_log = &ev;
 
@@ -388,7 +390,7 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
   ev.clear();
   // ---- the chunk
   prep(q, rig.w, rig.rope, d_qfull + size_t(pos0) * 16 * 512, d_k + size_t(pos0) * 512, d_v + size_t(pos0) * 512, pos0, R, rig.d_ptab, rig.host,
-       Mirror{stage, nullptr}, d_qo, d_go);
+       Mirror{stage, nullptr}, d_qo, d_go, RPos{}, d_qb);
   idx_pool(q, rig.w, rig.rope, d_kraw + size_t(pos0) * 128, pos0, R, rig.d_ptab, rig.idx);
   idx_scores(q, rig.w, rig.rope, d_qraw + size_t(pos0) * 512, pos0, R, rig.d_ptab, rig.idx, d_scores, stride);
   select(q, d_scores, stride, pos0, R, d_sel, d_nsel);
@@ -397,7 +399,7 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
   int32_t *d_ts = dev_copy(q, tail_slot), *d_tc = dev_copy(q, tail_cells);
   // the picks' slots are the logical blocks (identity stage), at stride kTop
   Picks pk{d_sel, kTop, d_nsel, d_ts, d_tc};
-  attend(q, stage, d_qo, d_go, pk, R, asx, d_att);
+  attend(q, stage, d_qo, d_go, pk, R, asx, d_att, d_qb);
   q.wait();
   report_times("prefill chunk", ev, "prep, pool, ring, scores, select, attend, merge");
   ev.clear();
@@ -596,6 +598,7 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
   float *d_q1 = sycl::malloc_device<float>(4096, q), *d_g1 = sycl::malloc_device<float>(4096, q), *d_a1 = sycl::malloc_device<float>(4096, q),
         *d_sc1 = sycl::malloc_device<float>(size_t(n_blocks_total) + 8, q);
   AttnScratch as1 = alloc_attn_scratch(q, 1);
+  sycl::half* d_qb1 = sycl::malloc_device<sycl::half>(2 * 16 * 128, q);
   int32_t step = 0;
   size_t tot_miss = 0, nstep = 0;
   double se = 0, sr = 0, worst_dec = 0;
@@ -603,7 +606,7 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
     const int64_t pos = int64_t(pos0) + R + i;
     ev.clear();
     prep(q, rig.w, rig.rope, d_qfull + size_t(pos) * 16 * 512, d_k + size_t(pos) * 512, d_v + size_t(pos) * 512, pos, 1, rig.d_ptab, rig.host,
-         Mirror{cache.data, cache.map}, d_q1, d_g1);
+         Mirror{cache.data, cache.map}, d_q1, d_g1, RPos{}, d_qb1);
     idx_pool(q, rig.w, rig.rope, d_kraw + size_t(pos) * 128, pos, 1, rig.d_ptab, rig.idx);
     idx_scores(q, rig.w, rig.rope, d_qraw + size_t(pos) * 512, pos, 1, rig.d_ptab, rig.idx, d_sc1, n_blocks_total + 8);
     select(q, d_sc1, n_blocks_total + 8, pos, 1, d_sel, d_ncur);
@@ -611,7 +614,7 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
     resolve(q, cache, d_sel, d_ncur, pos, step, d_slots, d_tcell, d_miss);
     gather(q, cache, d_miss, rig.d_ptab, rig.host);
     Picks p1{d_slots, kEntries, d_ncur, d_slots + kTop, d_tcell};
-    attend(q, cache.data, d_q1, d_g1, p1, 1, as1, d_a1);
+    attend(q, cache.data, d_q1, d_g1, p1, 1, as1, d_a1, d_qb1);
     q.wait();
     if (i == decode_steps - 1) report_times("decode step (last)", ev, "prep, pool, scores, select, resolve, gather, attend, merge");
     auto sl = host_copy(q, d_slots, kEntries);

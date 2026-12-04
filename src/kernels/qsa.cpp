@@ -3,7 +3,13 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
+
+#include <sycl/ext/intel/esimd.hpp>
+
+namespace esimd = sycl::ext::intel::esimd;
+namespace xmxd = sycl::ext::intel::esimd::xmx;
 
 namespace eklow::qsa {
 
@@ -35,7 +41,7 @@ inline void cos_sin(float pos, float theta_scale, int ic, float& c, float& s) {
 // A work-group (256 lanes, a lane a dim) a (token, head): 16 q heads, 2 K heads, 2 V heads.
 sycl::event prep_kernel(sycl::queue& q, const Weights& w, float theta_scale, const float* qfull, const float* k, const float* v, int64_t pos0,
                         int R, const int32_t* ptab, uint8_t* host, uint8_t* mdata, const int32_t* mmap, bool midentity, float* q_out,
-                        float* gate_out, const int32_t* rp, int64_t rs) {
+                        float* gate_out, const int32_t* rp, int64_t rs, sycl::half* qb_out) {
   constexpr int kWg = 256, kKinds = kHeads + 2 * kKvHeads;
   const float *qn = w.q_norm, *kn = w.k_norm;
   return q.submit([&](sycl::handler& h) {
@@ -86,6 +92,9 @@ sycl::event prep_kernel(sycl::queue& q, const Weights& w, float theta_scale, con
       }
       if (kind < kHeads) {
         q_out[(int64_t(r) * kHeads + kind) * kDim + i] = x;
+        // the B tile of the scores' dpas: [r][kv head][k step of 16 dims][(dim pair) * 16 + head * 2 + dim % 2], q / 16 (an exact scaling) as fp16
+        if (qb_out)
+          qb_out[((int64_t(r) * kKvHeads + kind / kGroup) * 16 + i / 16) * 128 + ((i % 16) / 2) * 16 + (kind % kGroup) * 2 + (i % 2)] = sycl::half(x * 0.0625f);
         return;
       }
       if (isv_f16(kind >= kHeads + kKvHeads)) {
@@ -537,7 +546,7 @@ inline float dot8h(const sycl::uint4& w, const float* qh) {  // 8 halves against
 // block's valid cells. Scores: four lanes a cell (lane = 4 cell + g, g a group of 64 dims with its own scale), each the 8 query
 // heads' dots over its 64 dims, summed over the four by shuffles. Then a lane a dim for the weighted sum of V. Partials (m, l, o)
 // a split are merged by merge_kernel.
-sycl::event attend_kernel(sycl::queue& q, const uint8_t* kv, const float* qv, const Picks& p, int R, float* pm, float* pl, float* po) {
+[[maybe_unused]] sycl::event attend_kernel(sycl::queue& q, const uint8_t* kv, const float* qv, const Picks& p, int R, float* pm, float* pl, float* po) {
   constexpr int kWg = 256, kCells = 64;
   const Picks pk = p;
   return q.submit([&](sycl::handler& h) {
@@ -745,9 +754,9 @@ void free_indexer(sycl::queue& q, Indexer& i) {
 }
 
 void prep(sycl::queue& q, const Weights& w, const Rope& rope, const float* qfull, const float* k, const float* v, int64_t pos0, int R,
-          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out, RPos rpos) {
+          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out, RPos rpos, sycl::half* qb_out) {
   note(prep_kernel(q, w, rope.theta_scale, qfull, k, v, pos0, R, ptab, host.data, mirror.data, mirror.map, mirror.map == nullptr, q_out, gate_out,
-                   rpos.p, rpos.stride));
+                   rpos.p, rpos.stride, qb_out));
 }
 
 void idx_pool(sycl::queue& q, const Weights& w, const Rope& rope, const float* kraw, int64_t pos0, int R, const int32_t* ptab, Indexer& idx,
@@ -790,7 +799,7 @@ void stage_from_host(sycl::queue& q, uint8_t* stage, const int32_t* ptab, int64_
 namespace {
 constexpr int kAttnBatch = 256;
 
-sycl::event merge_kernel(sycl::queue& q, const float* gate, const float* pm, const float* pl, const float* po, int R, float* att) {
+[[maybe_unused]] sycl::event merge_kernel(sycl::queue& q, const float* gate, const float* pm, const float* pl, const float* po, int R, float* att) {
   return q.submit([&](sycl::handler& h) {
    sycl::local_accessor<float, 1> xs(sycl::range<1>(kDim), h);
    h.parallel_for(sycl::nd_range<1>(size_t(R) * kHeads * kDim, kDim), [=](sycl::nd_item<1> it) {
@@ -829,14 +838,212 @@ sycl::event merge_kernel(sycl::queue& q, const float* gate, const float* pm, con
    });
   });
 }
+
+// ---- attention on the matrix units (K int8 / V fp16 pages, kKvMode 4) ----------------------------------------------------------------
+// A thread (one ESIMD thread) a (query, KV head, quarter of the 256 dims, split). Its rows are the KV head's 8 query heads; the keys come in
+// chunks of 16 cells (4 entries, each a block's page: a pick, or the tail block's valid cells at entry n_full), split s taking chunks
+// s, s + S, ... For each chunk:
+//   scores   S^T[key][head] = K Q^T: the A operand is 8 keys' 16 dims (the pages' int8 rows converted to fp16, as they lie), the B operand
+//            prep's qb tile; four k steps (one scale group of 64 dims, a scale per key) accumulate, then the group's scale multiplies the rows
+//   softmax  the maximum and sums over keys are element-wise over the tile's rows (a head a column), the running output is rescaled by row
+//   P^T -> P a dpas with the identity moves the transposed tile into the A layout of P.V (heads as rows, 16 keys)
+//   P.V      O[head][dim] += P V for the thread's 64 dims (8 tiles), V's fp16 rows paired into the B operand's layout in registers
+// With one split the thread finishes the head: O / l times sigmoid(gate); with several it stores (m, l, O) for merge_x.
+// No dpas sits under control flow on a loaded value (EU fusion): a chunk past the end or an entry that is not there is read from a page that is
+// (the first pick's, or the tail's) and its keys masked to -inf.
+struct AttnX {
+  const uint8_t* kv;
+  const sycl::half* qb;
+  const float* gate;
+  const int32_t *slots, *n_full, *tail_slot, *tail_cells;
+  int64_t stride;
+  float *pm, *pl, *po, *att;
+  int32_t S, cpt;
+
+  void operator()(sycl::id<1> id) const SYCL_ESIMD_KERNEL {
+    using esimd::simd;
+    const int t = int(id[0]);
+    const int q4 = t & 3, kvh = (t >> 2) & 1, u = t >> 3, s = u % S, r = u / S;
+    const int nf = n_full[r], tc = tail_cells[r], ts = tail_slot[r];
+    const int fb = nf > 0 ? slots[int64_t(r) * stride] : ts;
+    const sycl::half* qbp = qb + int64_t(r * kKvHeads + kvh) * 16 * 128;
+    const int64_t kvo = kvh * (kKb + kVb);
+
+    simd<sycl::half, 128> eye = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) eye[i * 16 + i] = sycl::half(1.0f);
+    simd<float, 64> O[8];
+#pragma unroll
+    for (int d = 0; d < 8; ++d) O[d] = 0;
+    simd<float, 8> m = -1e30f, l = 0;
+
+    for (int ci = 0; ci < cpt; ++ci) {
+      const int c = s + ci * S;
+      simd<int32_t, 16> boff, cco;
+      simd<int32_t, 4> nvv;
+      simd<int32_t, 4> pgv;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int e = 4 * c + j;
+        const int nv = e < nf ? 4 : (e == nf ? tc : 0);
+        const int sl = e < nf ? slots[int64_t(r) * stride + e] : ts;
+        const int pg = nv > 0 ? sl : fb;
+        nvv[j] = nv;
+        pgv[j] = pg;
+#pragma unroll
+        for (int cc = 0; cc < 4; ++cc) {
+          boff[j * 4 + cc] = pg * kPageBytes;
+          cco[j * 4 + cc] = cc < nv ? cc : 0;
+        }
+      }
+      simd<float, 64> St[2];
+#pragma unroll
+      for (int tl = 0; tl < 2; ++tl) {
+        simd<sycl::half, 32> scv;  // the K scales of the tile's two pages: [page][cell][group]
+#pragma unroll
+        for (int e = 0; e < 2; ++e)
+          scv.select<16, 1>(e * 16) = esimd::block_load<sycl::half, 16>(reinterpret_cast<const sycl::half*>(kv + int64_t(pgv[tl * 2 + e]) * kPageBytes + kScaleOffset + kvh * 64));
+        simd<float, 64> S = 0;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+          simd<int8_t, 512> raw;
+#pragma unroll
+          for (int mm = 0; mm < 8; ++mm)
+            raw.select<64, 1>(mm * 64) =
+                esimd::block_load<int8_t, 64>(reinterpret_cast<const int8_t*>(kv + int64_t(boff[tl * 8 + mm]) + kvo + cco[tl * 8 + mm] * kDim + g * 64));
+          simd<float, 64> ag = 0;
+#pragma unroll
+          for (int k4 = 0; k4 < 4; ++k4) {
+            simd<sycl::half, 128> A;
+#pragma unroll
+            for (int mm = 0; mm < 8; ++mm) A.select<16, 1>(mm * 16) = simd<sycl::half, 16>(raw.select<16, 1>(mm * 64 + k4 * 16));
+            const simd<sycl::half, 128> B = esimd::block_load<sycl::half, 128>(qbp + (g * 4 + k4) * 128);
+            ag = xmxd::dpas<8, 8, float>(ag, B, A);
+          }
+          simd<sycl::half, 8> sv;
+          sv.select<4, 1>(0) = scv.select<4, 4>(g);
+          sv.select<4, 1>(4) = scv.select<4, 4>(16 + g);
+          const simd<float, 8> svf = sv;
+          S += ag * svf.replicate_vs_w_hs<8, 1, 8, 0>();
+        }
+        // keys that are not there: -inf
+        simd<int32_t, 8> ccv = simd<int32_t, 8>(0, 1) & 3, nv8;
+        nv8.select<4, 1>(0) = nvv[tl * 2];
+        nv8.select<4, 1>(4) = nvv[tl * 2 + 1];
+        simd<int32_t, 8> bad8 = 0;
+        bad8.merge(1, ccv >= nv8);
+        const simd<int32_t, 64> bad64 = bad8.replicate_vs_w_hs<8, 1, 8, 0>();
+        S.merge(simd<float, 64>(-std::numeric_limits<float>::infinity()), bad64 != 0);
+        St[tl] = S;
+      }
+      // softmax over the chunk's 16 keys, per head (a column)
+      simd<float, 32> a0 = esimd::max(St[0].select<32, 1>(0), St[0].select<32, 1>(32));
+      simd<float, 32> a1 = esimd::max(St[1].select<32, 1>(0), St[1].select<32, 1>(32));
+      const simd<float, 32> a2 = esimd::max(a0, a1);
+      const simd<float, 16> a3 = esimd::max(a2.select<16, 1>(0), a2.select<16, 1>(16));
+      const simd<float, 8> cm = esimd::max(a3.select<8, 1>(0), a3.select<8, 1>(8));
+      const simd<float, 8> mn = esimd::max(m, cm);
+      const simd<float, 8> alpha = esimd::exp(m - mn);
+      m = mn;
+      const simd<float, 64> mb = mn.replicate<8>();
+      simd<float, 64> P[2];
+      P[0] = esimd::exp(St[0] - mb);
+      P[1] = esimd::exp(St[1] - mb);
+      {
+        const simd<float, 64> ps = P[0] + P[1];
+        const simd<float, 32> b0 = ps.select<32, 1>(0) + ps.select<32, 1>(32);
+        const simd<float, 16> b1 = b0.select<16, 1>(0) + b0.select<16, 1>(16);
+        l = l * alpha + (b1.select<8, 1>(0) + b1.select<8, 1>(8));
+      }
+      const simd<float, 64> ap = alpha.replicate_vs_w_hs<8, 1, 8, 0>();
+#pragma unroll
+      for (int d = 0; d < 8; ++d) O[d] *= ap;
+      // P^T [key][head] -> P [head][key] as the A operand of P.V
+      simd<sycl::half, 128> AP;
+#pragma unroll
+      for (int tl = 0; tl < 2; ++tl) {
+        const simd<sycl::half, 64> Ph = P[tl];
+        const auto Pu = Ph.bit_cast_view<uint32_t>();
+        simd<sycl::half, 128> Tb = 0;
+        auto Tbu = Tb.bit_cast_view<uint32_t>();
+#pragma unroll
+        for (int p = 0; p < 4; ++p) Tbu.select<8, 1>(p * 8) = Pu.select<8, 4>(p);
+        const simd<float, 64> Ct = xmxd::dpas<8, 8, float>(simd<float, 64>(0), Tb, eye);
+#pragma unroll
+        for (int h = 0; h < 8; ++h) AP.select<8, 1>(h * 16 + tl * 8) = simd<sycl::half, 8>(Ct.select<8, 1>(h * 8));
+      }
+      // P.V
+#pragma unroll
+      for (int rd = 0; rd < 4; ++rd) {
+        simd<sycl::half, 256> Vr;
+#pragma unroll
+        for (int mm = 0; mm < 16; ++mm)
+          Vr.select<16, 1>(mm * 16) = esimd::block_load<sycl::half, 16>(
+              reinterpret_cast<const sycl::half*>(kv + int64_t(boff[mm]) + kvo + kKb + cco[mm] * 512) + q4 * 64 + rd * 16);
+#pragma unroll
+        for (int dh = 0; dh < 2; ++dh) {
+          simd<sycl::half, 128> Bv;
+#pragma unroll
+          for (int p = 0; p < 8; ++p) {
+            Bv.select<8, 2>(p * 16) = Vr.select<8, 1>(2 * p * 16 + dh * 8);
+            Bv.select<8, 2>(p * 16 + 1) = Vr.select<8, 1>((2 * p + 1) * 16 + dh * 8);
+          }
+          O[rd * 2 + dh] = xmxd::dpas<8, 8, float>(O[rd * 2 + dh], Bv, AP);
+        }
+      }
+    }
+    // the head's rows: O [head][dim]
+    if (S == 1) {
+      const simd<float, 8> inv = simd<float, 8>(1.0f) / l;
+      const simd<float, 64> invp = inv.replicate_vs_w_hs<8, 1, 8, 0>();
+#pragma unroll
+      for (int d = 0; d < 8; ++d) {
+        const simd<float, 64> v = O[d] * invp;
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+          const int64_t at = (int64_t(r) * kHeads + kvh * kGroup + h) * kDim + q4 * 64 + d * 8;
+          const simd<float, 8> gt = esimd::block_load<float, 8>(gate + at);
+          const simd<float, 8> sg = simd<float, 8>(1.0f) / (simd<float, 8>(1.0f) + esimd::exp(-gt));
+          esimd::block_store<float, 8>(att + at, v.select<8, 1>(h * 8) * sg);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int h = 0; h < 8; ++h) {
+        const int64_t rh = int64_t(r) * kHeads + kvh * kGroup + h;
+        pm[rh * S + s] = m[h];
+        pl[rh * S + s] = l[h];
+#pragma unroll
+        for (int d = 0; d < 8; ++d) esimd::block_store<float, 8>(po + (rh * S + s) * kDim + q4 * 64 + d * 8, O[d].select<8, 1>(h * 8));
+      }
+    }
+  }
+};
+
+sycl::event merge_x(sycl::queue& q, const float* gate, const float* pm, const float* pl, const float* po, int R, int S, float* att) {
+  return q.parallel_for(sycl::nd_range<1>(size_t(R) * kHeads * kDim, kDim), [=](sycl::nd_item<1> it) {
+    const int64_t rh = int64_t(it.get_group(0));
+    const int d = int(it.get_local_id(0));
+    float M = -INFINITY;
+    for (int s = 0; s < S; ++s) M = sycl::fmax(M, pm[rh * S + s]);
+    float L = 0, o = 0;
+    for (int s = 0; s < S; ++s) {
+      const float w = sycl::exp(pm[rh * S + s] - M);
+      L += w * pl[rh * S + s];
+      o += w * po[(rh * S + s) * kDim + d];
+    }
+    att[rh * kDim + d] = o / L * sigmoidf(gate[rh * kDim + d]);
+  });
+}
 }  // namespace
 
 AttnScratch alloc_attn_scratch(sycl::queue& q, int R) {
   AttnScratch s;
   const int rb = std::min(R, kAttnBatch);
-  s.m = dev_alloc<float>(q, size_t(rb) * kHeads * kSplits);
-  s.l = dev_alloc<float>(q, size_t(rb) * kHeads * kSplits);
-  s.o = dev_alloc<float>(q, size_t(rb) * kHeads * kSplits * kDim);
+  const size_t rows = kKvMode == 4 ? size_t(std::min(kMaxSplitRows, rb * kMaxSplits)) : size_t(rb) * kSplits;
+  s.m = dev_alloc<float>(q, rows * kHeads);
+  s.l = dev_alloc<float>(q, rows * kHeads);
+  s.o = dev_alloc<float>(q, rows * kHeads * kDim);
   return s;
 }
 void free_attn_scratch(sycl::queue& q, AttnScratch& s) {
@@ -845,12 +1052,24 @@ void free_attn_scratch(sycl::queue& q, AttnScratch& s) {
   s = AttnScratch{};
 }
 
-void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gate, const Picks& p, int R, AttnScratch& s, float* att) {
+void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gate, const Picks& p, int R, AttnScratch& s, float* att, const sycl::half* qb,
+            int max_full) {
   for (int r0 = 0; r0 < R; r0 += kAttnBatch) {
     const int rb = std::min(kAttnBatch, R - r0);
     Picks pb{p.slots + int64_t(r0) * p.stride, p.stride, p.n_full + r0, p.tail_slot + r0, p.tail_cells + r0};
-    note(attend_kernel(q, kv, qv + int64_t(r0) * kHeads * kDim, pb, rb, s.m, s.l, s.o));
-    note(merge_kernel(q, gate + int64_t(r0) * kHeads * kDim, s.m, s.l, s.o, rb, att + int64_t(r0) * kHeads * kDim));
+    if constexpr (kKvMode == 4) {
+      if (!qb) throw std::runtime_error("qsa: attend needs prep's qb tiles");
+      const int chunks = (std::min(max_full, kTop) + 1 + 3) / 4;  // the picks and the tail, four entries a chunk
+      const int S = std::max(1, std::min({kMaxSplitRows / rb, kMaxSplits, chunks}));
+      const int cpt = (chunks + S - 1) / S;
+      note(q.parallel_for(sycl::range<1>(size_t(rb) * 8 * S),
+                          AttnX{kv, qb + int64_t(r0) * kKvHeads * 16 * 128, gate + int64_t(r0) * kHeads * kDim, pb.slots, pb.n_full, pb.tail_slot, pb.tail_cells, pb.stride,
+                                s.m, s.l, s.o, att + int64_t(r0) * kHeads * kDim, S, cpt}));
+      if (S > 1) note(merge_x(q, gate + int64_t(r0) * kHeads * kDim, s.m, s.l, s.o, rb, S, att + int64_t(r0) * kHeads * kDim));
+    } else {
+      note(attend_kernel(q, kv, qv + int64_t(r0) * kHeads * kDim, pb, rb, s.m, s.l, s.o));
+      note(merge_kernel(q, gate + int64_t(r0) * kHeads * kDim, s.m, s.l, s.o, rb, att + int64_t(r0) * kHeads * kDim));
+    }
   }
 }
 

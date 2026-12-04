@@ -117,7 +117,7 @@ struct Mirror {
 // projections' outputs. Writes q [R][16][256] (normed, roped), gate [R][16][256] (as projected), and the quantized K/V of each token
 // into page ptab[pos / 4] of `host` at cell pos % 4 and into `mirror`.
 void prep(sycl::queue& q, const Weights& w, const Rope& rope, const float* qfull, const float* k, const float* v, int64_t pos0, int R,
-          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out, RPos rpos = {});
+          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out, RPos rpos = {}, sycl::half* qb_out = nullptr);
 
 // The indexer's raw keys kraw [R][128] of the same tokens: into the ring, and for each block the call completes, its pooled key
 // into pooled[ptab[block]]. R == 1 is one launch, more are two.
@@ -157,14 +157,18 @@ struct Picks {
   const int32_t* tail_cells;// [R]
 };
 constexpr int kPickSplits = 32, kSplits = kPickSplits + 1;  // 16 blocks a split, and one for the tail block
-struct AttnScratch {  // [R][kHeads][kSplits] m and l, [R][kHeads][kSplits][256] o
+struct AttnScratch {  // the matrix-unit kernel: partials of up to kMaxSplitRows (R x splits) rows: m and l [rows][16], o [rows][16][256]; the scalar kernel's [R][16][kSplits]
   float *m = nullptr, *l = nullptr, *o = nullptr;
 };
+constexpr int kMaxSplitRows = 512, kMaxSplits = 64;
 AttnScratch alloc_attn_scratch(sycl::queue& q, int R);
 void free_attn_scratch(sycl::queue& q, AttnScratch& s);
 
 // att [R][16][256] = softmax(q . K / 16) V over each query's cells (picks, then the tail's valid cells), times sigmoid(gate).
-void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gate, const Picks& p, int R, AttnScratch& s, float* att);
+// With the K int8 / V fp16 format (kKvMode 4) this is the matrix-unit kernel: it reads `qb`, prep's qb_out (q / 16 as fp16 B tiles of the
+// scores' dpas), and `qv` is not read; `max_full` bounds the picks' count of every row (the kernel's loop length). Other formats: the scalar kernel.
+void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gate, const Picks& p, int R, AttnScratch& s, float* att,
+            const sycl::half* qb = nullptr, int max_full = kTop);
 
 // A measuring hook as hc's.
 extern std::vector<sycl::event>* g_event_log;
