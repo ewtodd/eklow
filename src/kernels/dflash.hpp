@@ -30,6 +30,11 @@ int64_t topk_chunks(int64_t n);
 void topk16(sycl::queue& q, const float* x, int64_t rows, int64_t n, int32_t* scratch_ids, float* scratch_vals, int32_t* ids, float* vals,
             int64_t ld = 0);
 
+// A tap of the Qwen 4 draft (RadixArk's): the mean of the target's hc streams, out[t][col + e] = (sum over s < hc of src[t][s][e]) / hc, for
+// rows of src [rows][hc][E] fp32 (the layer's output after the hyper-connection combine), into the draft's feature rows (stride
+// ld, the tap's column block at col = tap * E).
+void mean_streams(sycl::queue& q, const float* src, int64_t rows, int hc, int64_t E, float* out, int64_t ld, int64_t col);
+
 // ids[b][i][a] = the anchor of block b for i = 0, else cand[b][i - 1][a]: the selector's predecessor tokens (P positions of
 // 16 candidates per block).
 void predecessor_ids(sycl::queue& q, const int32_t* cand, const int32_t* anchors, int64_t blocks, int64_t P, int32_t* ids);

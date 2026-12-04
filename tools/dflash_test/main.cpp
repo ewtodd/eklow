@@ -6,6 +6,7 @@
 //   eklow-dflash-test time    --draft GGUF --target GGUF: timings on the card
 //   eklow-dflash-test plain   --draft Q8_0.gguf --target GGUF --feats F.f32 --anchors a,b,.. --ctx N [--block B] [--window W] [--full-context N] [--no-int8]
 //       a plain DFlash draft (z-lab's kind; the one built for was Gemma 4 26B A4B's, since removed) on fixed features: the serving forward against the reference (tools/dflash_test/ref_torch_plain.py makes the inputs)
+//   eklow-dflash-test taps    --draft GGUF --ref FWD_DIR --oracle DIR --tokens FILE: the tap kernel (mean of the four hc streams) against numpy's
 //   eklow-dflash-test dump    --draft GGUF --target GGUF [--ctx N] [--block B] [--window W]: hashes of the serving forward's lattices on fixed random features
 // The inputs are what ref_torch.py read: ORACLE_DIR holds eklow-oracle's l_out-N.f32 for the draft's target layers.
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "kernels/dflash.hpp"
 #include "kernels/ref_dflash.hpp"
 #include "model/dflash2.hpp"
 #include "rt/device.hpp"
@@ -528,6 +530,32 @@ int cmd_time(const Args& a) {
   return 0;
 }
 
+// taps: dflash::mean_streams on q0's l_last-N dumps ([rows][4][2048], --ref DIR is the dump's directory, --oracle DIR holds the
+// l_out-N.f32 that tools/dflash_test/qwen4_features.py wrote from them with numpy) for the draft's five layers, into one feature
+// row block as the engine will build it: must equal numpy's mean.
+int cmd_taps(const Args& a) {
+  sycl::queue q(rt::pick_device(), sycl::property::queue::in_order{});
+  const auto draft = gguf::File::open(a.draft);
+  const auto cfg = model::Dflash2Config::from_gguf(draft);
+  const int E = cfg.n_embd, F = cfg.n_feat();
+  const int64_t rows = int64_t(load_tokens(a.tokens).size());
+  float *src = sycl::malloc_device<float>(size_t(rows) * 4 * E, q), *out = sycl::malloc_device<float>(size_t(rows) * F, q);
+  double worst = 0;
+  for (size_t j = 0; j < cfg.target_layers.size(); ++j) {
+    const auto hc = read_f32(a.ref + "/l_last-" + std::to_string(cfg.target_layers[j]) + ".f32", size_t(rows) * 4 * E);
+    q.memcpy(src, hc.data(), hc.size() * 4).wait();
+    dflash::mean_streams(q, src, rows, 4, E, out, F, int64_t(j) * E);
+  }
+  std::vector<float> got(size_t(rows) * F);
+  q.memcpy(got.data(), out, got.size() * 4).wait();
+  const auto want = load_features(cfg, a.oracle, rows);
+  for (size_t i = 0; i < got.size(); ++i) worst = std::max(worst, double(std::fabs(got[i] - want[i])));
+  std::printf("taps: %lld rows x %d layers, max |device mean - numpy mean| = %.3e\n", (long long)rows, int(cfg.target_layers.size()), worst);
+  sycl::free(src, q);
+  sycl::free(out, q);
+  return worst < 1e-5 ? 0 : 1;
+}
+
 // Matmuls of the draft's weights on the matrix units against the reference's, on real activations: with int8 activations
 // the result should equal the reference on the same rounded activations to fp32 rounding.
 int cmd_matmul(const Args& a) {
@@ -583,6 +611,7 @@ int main(int argc, char** argv) {
     if (a.cmd == "plain") return cmd_plain(a);
     if (a.cmd == "dump") return cmd_dump(a);
     if (a.cmd == "matmul") return cmd_matmul(a);
+    if (a.cmd == "taps") return cmd_taps(a);
     if (a.cmd == "accept") return cmd_accept(a);
     if (a.cmd == "time") return cmd_time(a);
     throw std::runtime_error("unknown command " + a.cmd);
