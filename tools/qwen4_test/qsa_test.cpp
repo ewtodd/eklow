@@ -405,6 +405,26 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
   q.wait();
   report_times("prefill chunk", ev, "prep, pool, ring, scores, select, attend, merge");
   ev.clear();
+  if (kKvMode == 4) {  // the same attention through a stage of a third of the blocks, a window at a time (carry between them)
+    const int total_blocks = (pos0 + R + 3) / 4, nw = 3, wsz = (total_blocks + nw - 1) / nw;
+    uint8_t* st2 = sycl::malloc_device<uint8_t>(size_t(wsz) * kPageBytes, q);
+    float *cm = sycl::malloc_device<float>(size_t(R) * 16, q), *cl = sycl::malloc_device<float>(size_t(R) * 16, q),
+          *d_att2 = sycl::malloc_device<float>(size_t(R) * 4096, q);
+    for (int w = 0; w < nw; ++w) {
+      const int w0 = w * wsz, wn = std::min(wsz, total_blocks - w0);
+      stage_from_host(q, st2, rig.d_ptab + w0, wn, rig.host);
+      AttnWindow win;
+      win.w0 = w0, win.wn = wn, win.carry_in = w > 0, win.carry_out = w + 1 < nw, win.cm = cm, win.cl = cl;
+      attend(q, st2, d_qo, d_go, pk, R, asx, d_att2, d_qb, kTop, 4096, 256, &win);
+    }
+    q.wait();
+    auto a1 = host_copy(q, d_att, size_t(R) * 4096), a2 = host_copy(q, d_att2, size_t(R) * 4096);
+    double e2 = 0, r2 = 0;
+    for (size_t i = 0; i < a1.size(); ++i) e2 += double(a1[i] - a2[i]) * (a1[i] - a2[i]), r2 += double(a1[i]) * a1[i];
+    std::printf("  windowed attention (%d windows of %d blocks) against the whole stage: rms err/rms ref %.2e\n", nw, wsz, std::sqrt(e2 / std::max(r2, 1e-30)));
+    ok &= std::sqrt(e2 / std::max(r2, 1e-30)) < 1e-5;
+    sycl::free(st2, q), sycl::free(cm, q), sycl::free(cl, q), sycl::free(d_att2, q);
+  }
 
   // ---- checks. the K/V pages in the host pool and the stage must be identical, and match the reference quantization
   auto sel = host_copy(q, d_sel, size_t(R) * kTop);
