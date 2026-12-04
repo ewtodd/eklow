@@ -311,6 +311,37 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
     for (void* p : {static_cast<void*>(hx_), static_cast<void*>(hrows_), static_cast<void*>(hids_), static_cast<void*>(hw_)}) owned_.push_back(p);
     pool_ = std::make_unique<cpu::Pool>(c_.cpu_threads, 3000);
   }
+  // EKLOW_COLD_VERIFY=1: every layer's staged cold set against moe::upload_split of the same experts, byte for byte
+  if (stage_cold_ && std::getenv("EKLOW_COLD_VERIFY")) {
+    const int64_t NE = cfg_.n_expert;
+    int bad = 0, n = 0;
+    for (size_t li = 0; li < layers_.size(); ++li) {
+      const Layer& S = layers_[li];
+      if (S.cold_set.bytes == 0) continue;
+      int64_t e0 = 0;
+      while (S.cold_slot_host[e0] != 0) ++e0;
+      std::vector<bool> cold(size_t(NE));
+      for (int64_t e = 0; e < NE; ++e) cold[size_t(e)] = S.cold_slot_host[e] >= 0;
+      ref::Weight gw = S.gate_w, uw = S.gate_w, dw = S.down_w;
+      gw.data = S.cold_src[0].gate - uint64_t(e0) * S.gate_stride;
+      uw.data = S.cold_src[0].up - uint64_t(e0) * S.gate_stride;
+      dw.data = S.cold_src[0].down - uint64_t(e0) * S.down_stride;
+      moe::Layer want = moe::upload_split(q_, gw, S.gate_stride, uw, S.gate_stride, dw, S.down_stride, NE, &cold);
+      stager_->stage(S.cold_set, staging_[0], S.gate_w, S.down_w, S.gate_stride, S.down_stride, S.cold_src, S.cold_slot_host, sycl::event{}).wait();
+      std::vector<uint8_t> a(want.bytes), b(S.cold_set.bytes);
+      q_.memcpy(a.data(), want.base, a.size()).wait();
+      q_.memcpy(b.data(), staging_[0], b.size()).wait();
+      uint64_t diff = 0;
+      for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) diff += a[i] != b[i];
+      ++n;
+      if (want.bytes != S.cold_set.bytes || diff) {
+        ++bad;
+        std::fprintf(stderr, "cold verify: layer %zu: %llu vs %llu bytes, %llu differ\n", li, (unsigned long long)want.bytes, (unsigned long long)S.cold_set.bytes, (unsigned long long)diff);
+      }
+      moe::free_layer(q_, want);
+    }
+    std::fprintf(stderr, "cold verify: %d of %d staged cold sets differ from upload_split's\n", bad, n);
+  }
   // EKLOW_COLD_BENCH=1: how fast the cold sets stage on an idle card (host copy + DMA + repack), layer after layer
   if (stage_cold_ && std::getenv("EKLOW_COLD_BENCH")) {
     for (int rep = 0; rep < 2; ++rep) {
