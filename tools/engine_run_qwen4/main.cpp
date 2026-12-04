@@ -1,7 +1,7 @@
 // eklow-engine-run-qwen4: Qwen 4 35B-A3B's serving engine (engine/engine_qwen4) over one of Q0's prompts (llama.cpp 59b71652's
 // dumps, ~/Software/eklow-data/qwen4/q0/fwd/CASE), with every module held to llama.cpp's tensors.
 //
-//   eklow-engine-run-qwen4 --model FIRST_SHARD.gguf --q0 DIR [--teacher] [--chunk N] [--layers 0,3,...] [--experts-per-layer N]
+//   eklow-engine-run-qwen4 --model FIRST_SHARD.gguf --q0 DIR [--teacher | --teacher-attn | --extras] [--chunk N] [--layers 0,3,...] [--experts-per-layer N]
 //                          [--experts PROFILE.json] [--band CPU_DIR] [--cpu-threads N] [--decode-bench N] [--logits N] [--out DIR] [--verbose]
 //
 // DIR is a case's dump directory (index.json, tokens.json, the .f32 tensors). The prompt is prefilled in chunks of --chunk tokens.
@@ -29,6 +29,7 @@
 #include "core/json.hpp"
 #include "core/json_value.hpp"
 #include "engine/engine_qwen4.hpp"
+#include "engine/extras_qwen4.hpp"
 #include "model/qwen4.hpp"
 #include "rt/device.hpp"
 
@@ -131,12 +132,37 @@ std::string kind_of(const std::string& name) {  // "linear_attn_out-12" -> "line
   return k;
 }
 
+// top-1 agreement and mean KL(ref || got) over R rows of V logits
+void compare_logits(const std::vector<float>& ref, const std::vector<float>& got, int64_t R, int64_t V, int64_t& agree, double& kl_mean) {
+  agree = 0;
+  double kl = 0;
+  for (int64_t r = 0; r < R; ++r) {
+    const float *a = &ref[size_t(r * V)], *b = &got[size_t(r * V)];
+    int64_t ia = 0, ib = 0;
+    double ma = a[0], mb = b[0];
+    for (int64_t v = 1; v < V; ++v) {
+      if (a[v] > ma) ma = a[v], ia = v;
+      if (b[v] > mb) mb = b[v], ib = v;
+    }
+    agree += ia == ib;
+    double za = 0, zb = 0;
+    for (int64_t v = 0; v < V; ++v) za += std::exp(double(a[v]) - ma), zb += std::exp(double(b[v]) - mb);
+    double k = 0;
+    for (int64_t v = 0; v < V; ++v) {
+      const double pa = std::exp(double(a[v]) - ma) / za, lpb = double(b[v]) - mb - std::log(zb);
+      if (pa > 1e-12) k += pa * (std::log(pa) - lpb);
+    }
+    kl += k;
+  }
+  kl_mean = kl / double(std::max<int64_t>(R, 1));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_path, q0_dir, profile, out_dir, band_dir;
-  bool teacher_on = false, verbose = false;
-  int64_t chunk = 512, decode_bench = 0, logits = 0, epl = -1;
+  std::string model_path, q0_dir, profile, out_dir, band_dir, profile_from, profile_out;
+  bool profile_on = false, teacher_on = false, teacher_attn = false, use_extras = false, verbose = false;
+  int64_t prefill_bench = 0, chunk = 512, decode_bench = 0, logits = 0, epl = -1;
   int cpu_threads = 8;
   std::vector<int64_t> layers;
   for (int i = 1; i < argc; ++i) {
@@ -145,6 +171,8 @@ int main(int argc, char** argv) {
     if (a == "--model") model_path = next();
     else if (a == "--q0") q0_dir = next();
     else if (a == "--teacher") teacher_on = true;
+    else if (a == "--teacher-attn") teacher_attn = use_extras = true;
+    else if (a == "--extras") use_extras = true;
     else if (a == "--chunk") chunk = std::atoll(next().c_str());
     else if (a == "--layers") layers = list(next());
     else if (a == "--experts-per-layer") epl = std::atoll(next().c_str());
@@ -154,10 +182,48 @@ int main(int argc, char** argv) {
     else if (a == "--logits") logits = std::atoll(next().c_str());
     else if (a == "--out") out_dir = next();
     else if (a == "--verbose") verbose = true;
+    else if (a == "--profile") profile_on = true;
+    else if (a == "--bench-prefill") prefill_bench = std::atoll(next().c_str());
     else if (a == "--band") band_dir = next();
+    else if (a == "--profile-from") profile_from = next();
+    else if (a == "--profile-out") profile_out = next();
     else {
       std::fprintf(stderr, "unknown argument %s\n", a.c_str());
       return 2;
+    }
+  }
+  if (!profile_from.empty()) {
+    // A routing profile from Q0's dumps: how often each expert is among a token's 8 in each layer, over the dumped positions of the
+    // given case directories (comma-separated). It places the experts (--experts); a real traffic's profile should replace it.
+    try {
+      std::vector<std::vector<int64_t>> count(40, std::vector<int64_t>(256, 0));
+      int64_t rows = 0;
+      std::stringstream ss(profile_from);
+      for (std::string d; std::getline(ss, d, ',');) {
+        Q0 c(d);
+        const int64_t n = c.n_tokens - c.first_position;
+        rows += n;
+        for (int il = 0; il < 40; ++il) {
+          const std::string an = "ffn_moe_argsort-" + std::to_string(il);
+          if (!c.has(an)) continue;
+          const auto v = c.rows_i32(an, c.first_position, n, 256);
+          for (int64_t t = 0; t < n; ++t)
+            for (int i = 0; i < 8; ++i) ++count[size_t(il)][size_t(v[size_t(t * 256 + i)])];
+        }
+      }
+      std::ofstream out(profile_out.empty() ? "profile.json" : profile_out);
+      out << "{\"source\": \"llama.cpp 59b71652 top-8 routing of Q0's dumped positions: " << rows << " rows\", \"decode\": [\n";
+      for (int il = 0; il < 40; ++il) {
+        out << "[";
+        for (int e = 0; e < 256; ++e) out << (e ? "," : "") << count[size_t(il)][size_t(e)];
+        out << "]" << (il < 39 ? ",\n" : "\n");
+      }
+      out << "]}\n";
+      std::printf("profile of %lld rows written\n", (long long)rows);
+      return 0;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "error: %s\n", e.what());
+      return 1;
     }
   }
   if (model_path.empty() || q0_dir.empty()) {
@@ -175,8 +241,11 @@ int main(int argc, char** argv) {
     cfg.expert_profile = profile;
     cfg.experts_per_layer = epl;
     cfg.cpu_threads = cpu_threads;
+    cfg.max_logits = std::max<int64_t>(64, logits);
     const auto t0 = std::chrono::steady_clock::now();
-    engine::qwen4::Engine eng(q, model, cfg);
+    std::unique_ptr<engine::qwen4::Extras> extras;
+    if (use_extras) extras = std::make_unique<engine::qwen4::KernelExtras>(q, model, cfg.n_slots, cfg.max_batch, shards_of(model_path).back());
+    engine::qwen4::Engine eng(q, model, cfg, std::move(extras));
     std::printf("engine up in %.1f s: %lld experts on the card, %lld on the CPU (%.1f GiB of host memory), %.2f GiB of weights on the card, %.0f MB free at placement\n",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), (long long)eng.hot_experts(), (long long)eng.cold_experts(),
                 double(eng.host_expert_bytes()) / 1073741824.0, double(eng.weight_bytes()) / 1073741824.0, double(eng.free_at_placement()) / 1e6);
@@ -209,6 +278,13 @@ int main(int argc, char** argv) {
         double num = 0, den = 0;
         for (size_t i = 0; i < a.size(); ++i) num += (double(a[i]) - double(b[i])) * (double(a[i]) - double(b[i])), den += double(a[i]) * double(a[i]);
         bk[kind_of(n)].push_back({den > 0 ? std::sqrt(num / den) : std::sqrt(num), std::atoi(n.c_str() + n.rfind('-') + 1)});
+      }
+      if (cpu.has("result_output") && q0.has("result_output") && logits > 0) {
+        const int64_t R = logits, V = mc.n_vocab;
+        int64_t agree = 0;
+        double kl = 0;
+        compare_logits(q0.rows("result_output", q0.n_tokens - R, R), cpu.rows("result_output", q0.n_tokens - R, R), R, V, agree, kl);
+        std::printf("llama.cpp CPU against CUDA: logits of the last %lld positions: top-1 agrees at %lld, mean KL(CUDA || CPU) %.3e\n", (long long)R, (long long)agree, kl);
       }
       std::printf("llama.cpp CPU against CUDA (Q0), free-running, relative L2 over all positions\n%-24s %8s %12s %12s %12s\n", "tensor", "layers", "median", "worst", "worst layer");
       for (auto& [k, v] : bk) {
@@ -257,6 +333,7 @@ int main(int argc, char** argv) {
     int64_t bench_row = 0;
     engine::qwen4::Teacher teacher = [&](const std::string& name, std::vector<float>& out) {
       static const std::set<std::string> kinds_forced = {"hc_mixed", "hc_inject", "hc_combine", "attn_output", "l_last", "hc_mixed#1", "hc_inject#1"};
+      if (teacher_attn && kind_of(name) != "attn_output") return false;  // the hybrid: only the attention layers' blocks are llama.cpp's
       if (!kinds_forced.count(kind_of(name))) return false;
       if (!q0.has(name)) return false;
       if (kind_of(name) == "attn_output") {
@@ -264,7 +341,7 @@ int main(int argc, char** argv) {
         const int il = std::atoi(name.c_str() + name.rfind('-') + 1);
         if (mc.recurrent[size_t(il)]) return false;
       }
-      out = bench ? q0.rows(name, q0.first_position + bench_row % (N - q0.first_position), 1) : q0.rows(name, cur_start, cur_n);
+      out = bench ? q0.rows(name, q0.first_position + bench_row % (N - q0.first_position), cur_n) : q0.rows(name, cur_start, cur_n);
       return true;
     };
 
@@ -281,9 +358,17 @@ int main(int argc, char** argv) {
       c.slot = 0;
       c.start_pos = s;
       c.tokens.assign(q0.tokens.begin() + s, q0.tokens.begin() + s + cur_n);
-      c.logits_rows = logits;
+      c.logits_rows = s + chunk >= N ? std::min<int64_t>(logits, cur_n) : 0;
       const auto ts = std::chrono::steady_clock::now();
-      eng.step({c}, &sink, teacher_on ? &teacher : nullptr);
+      const std::vector<float> lg = eng.step({c}, &sink, teacher_on || teacher_attn ? &teacher : nullptr);
+      if (!lg.empty() && q0.has("result_output")) {
+        const int64_t V = mc.n_vocab, R = c.logits_rows;
+        const std::vector<float> ref = q0.rows("result_output", N - R, R);
+        int64_t agree = 0;
+        double kl = 0;
+        compare_logits(ref, lg, R, V, agree, kl);
+        std::printf("logits of the last %lld positions: top-1 agrees at %lld, mean KL(llama.cpp || eklow) %.3e\n", (long long)R, (long long)agree, kl);
+      }
       if (verbose) std::printf("chunk %lld..%lld: %.2f s\n", (long long)s, (long long)(s + cur_n), std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count());
     }
     const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
@@ -314,16 +399,47 @@ int main(int argc, char** argv) {
                   100.0 * double(same) / double(std::max<int64_t>(1, tot)), worst, 100.0 * worst_frac);
     }
 
+    std::map<std::string, double> prof;
+    int64_t bench_pos = N;  // where the benches' steps continue
+    if (prefill_bench > 0) {
+      // chunks of --chunk tokens on the teacher's rows (the first dumped rows, over and over), after the prompt, without dumps
+      bench = true;
+      bench_row = 0;
+      if (profile_on) eng.set_profile(&prof);
+      const int64_t n = std::min<int64_t>(chunk, N - q0.first_position);
+      std::vector<double> sec;
+      for (int64_t i = 0; i < prefill_bench; ++i) {
+        engine::qwen4::Chunk c;
+        c.slot = 0;
+        c.start_pos = bench_pos;
+        bench_pos += n;
+        c.tokens.assign(q0.tokens.begin() + q0.first_position, q0.tokens.begin() + q0.first_position + n);
+        c.logits_rows = use_extras ? 1 : 0;
+        cur_n = n;
+        const auto ts = std::chrono::steady_clock::now();
+        eng.step({c}, nullptr, &teacher);
+        sec.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count());
+      }
+      std::sort(sec.begin(), sec.end());
+      std::printf("prefill (chunks of %lld tokens, no dumps, teacher rows for the attention layers' blocks%s): median %.3f s a chunk, %.0f tokens/s\n", (long long)n,
+                  teacher_on ? " and every hyper-connection stage" : "", sec[sec.size() / 2], double(n) / sec[sec.size() / 2]);
+      if (profile_on)
+        for (const auto& [k, v] : prof) std::printf("  %-12s %8.3f ms a chunk\n", k.c_str(), v * 1e3 / double(prefill_bench));
+      prof.clear();
+      bench = false;
+    }
     if (decode_bench > 0) {
       bench = true;
+      if (profile_on) eng.set_profile(&prof);
       std::vector<double> ms;
       for (int64_t i = 0; i < decode_bench; ++i) {
         bench_row = N + i;
         engine::qwen4::Chunk c;
         c.slot = 0;
-        c.start_pos = N + i;
+        c.start_pos = bench_pos++;
+        cur_n = 1;
         c.tokens = {q0.tokens[size_t((N + i) % N)]};
-        c.logits_rows = 0;
+        c.logits_rows = use_extras ? 1 : 0;
         const auto ts = std::chrono::steady_clock::now();
         eng.step({c}, nullptr, &teacher);
         ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
@@ -333,6 +449,8 @@ int main(int argc, char** argv) {
       for (double v : ms) sum += v;
       std::printf("decode (1 token a step, teacher rows, no head, no hyper-connections or attention): median %.2f ms, mean %.2f ms, min %.2f, max %.2f over %lld steps\n",
                   ms[ms.size() / 2], sum / double(ms.size()), ms.front(), ms.back(), (long long)decode_bench);
+      if (profile_on)
+        for (const auto& [k, v] : prof) std::printf("  %-12s %8.3f ms a token\n", k.c_str(), v * 1e3 / double(decode_bench));
     }
     return 0;
   } catch (const std::exception& e) {

@@ -514,6 +514,12 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     std::vector<float> v;
     return (*teacher)(name, v);
   };
+  // fp32 matrices of few rows (the router, beta and alpha): a sub-group an output for steps of few tokens, the shared tiled kernel above
+  constexpr int64_t kFewTokens = 16;
+  auto mm32 = [&](const float* w, int64_t n, int64_t k, const float* x, float* out) {
+    if (T <= kFewTokens) ik::matmul_f32(q_, w, n, k, x, k, T, out, n);
+    else fast::matmul_f32(q_, w, n, k, x, T, out);
+  };
   auto mm = [&](const xmx::Weight& w, const float* x, int64_t k, float* out) {
     act_.k = k;
     xmx::quantize(q_, x, T, act_);
@@ -533,19 +539,31 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     emit("hc_init", x_, {E, HC, T});
   }
 
+  // With a profile (set_profile) the host waits at every mark and adds the time since the last one under its name.
+  auto t_mark = std::chrono::steady_clock::now();
+  auto mark = [&](const char* name) {
+    if (!profile_) return;
+    q_.wait();
+    const auto now = std::chrono::steady_clock::now();
+    (*profile_)[name] += std::chrono::duration<double>(now - t_mark).count();
+    t_mark = now;
+  };
+  mark("embed");
   const auto t_work0 = std::chrono::steady_clock::now();
   for (int il = 0; il < NL; ++il) {
     const Layer& L = layers_[size_t(il)];
     // ---- the token mixer
     const bool forced_mix = has_teacher(nm("hc_mixed", il));
     if (cfg_.is_ple[size_t(il)] && !forced_mix) extras_->ple(q_, il, rows, x_);
+    mark("ple");
     if (!forced(nm("hc_mixed", il), cur_, T * E)) extras_->hc_mix(q_, il, false, x_, T, cur_, inj_);
     forced(nm("hc_inject", il), inj_, T * HC);
     emit(nm("hc_mixed", il), cur_, {E, T});
     emit(nm("hc_inject", il), inj_, {HC, T});
+    mark("hc_mix");
     if (L.recurrent) {
       mm(L.qkvz, cur_, E, qkvz_);
-      fast::matmul_f32(q_, L.ba, 2 * cfg_.ssm_v_heads, E, cur_, T, ba_);
+      mm32(L.ba, 2 * cfg_.ssm_v_heads, E, cur_, ba_);
       if (dump) {
         eklow::qwen4::copy_cols(q_, qkvz_ + CD, CD + INNER, T, INNER, zbuf_);
         emit(nm("z", il), zbuf_, {INNER, T});
@@ -565,6 +583,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       if (dump) emit(nm("attn_output", il), gscratch_.o, {cfg_.ssm_head_dim, cfg_.ssm_v_heads, T});
       xmx::matmul(q_, act_ssm_, L.ssm_out, o_);
       emit(nm("linear_attn_out", il), o_, {E, T});
+      mark("gdn");
     } else {
       mm(L.qkv, cur_, E, qkv_);
       qwenk::attn_heads(q_, qkv_, T, H, HK, D, cfg_.n_rot, L.q_norm, L.k_norm, cfg_.eps, pos3_, rope_sections_, inv_freq_, Q_, K_, V_, G_);
@@ -579,19 +598,23 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       }
       emit(nm("attn_output", il), o_, {E, T});
     }
+    mark("attn");
     if (!forced(nm("hc_combine", il), x_, T * HC * E)) extras_->hc_combine(q_, o_, inj_, T, x_);
     emit(nm("hc_combine", il), x_, {E, HC, T});
+    mark("hc_combine");
 
     // ---- the FFN
     if (!forced(nm("hc_mixed", il, true), cur_, T * E)) extras_->hc_mix(q_, il, true, x_, T, cur_, inj_);
     forced(nm("hc_inject", il, true), inj_, T * HC);
     emit(nm("hc_mixed", il, true), cur_, {E, T});
     emit(nm("hc_inject", il, true), inj_, {HC, T});
+    mark("hc_mix");
     // router
-    fast::matmul_f32(q_, L.router, cfg_.n_expert, E, cur_, T, lg_);
+    mm32(L.router, cfg_.n_expert, E, cur_, lg_);
     eklow::qwen4::route(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_);
     emit(nm("ffn_moe_logits", il), lg_, {cfg_.n_expert, T});
     emit(nm("ffn_moe_weights_norm", il), wts_, {NU, T});
+    mark("router");
     if (dump && dump->wants(nm("ffn_moe_topk", il))) {
       std::vector<int32_t> h(size_t(T * NU));
       q_.memcpy(h.data(), ids_, h.size() * 4).wait();
@@ -603,7 +626,9 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     if (cold_cpu) packed = ik::pack_host(q_, ids_, wts_, cur_, T, NU, E, hids_, hw_, hx_);
     if (L.experts.base) moe::ffn(q_, L.experts, cur_, T, ids_, wts_, NU, 0.0f, 0.0f, *moe_scratch_, fm_);
     else q_.memset(fm_, 0, size_t(T * E) * sizeof(float));
+    mark("moe_hot");
     if (cold_cpu) cold(L, T, packed);
+    mark("moe_cold");
     emit(nm("ffn_moe_out", il), fm_, {E, T});
     // the shared expert under its one-row gate
     act_.k = E;
@@ -614,8 +639,10 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     eklow::qwen4::add_gated(q_, fm_, sh_, sg_, T, E, f_, dump ? zbuf_ : nullptr);
     if (dump) emit(nm("ffn_shexp_gated", il), zbuf_, {E, T});
     emit(nm("ffn_out", il), f_, {E, T});
+    mark("shared");
     if (!forced(nm("l_last", il), x_, T * HC * E)) extras_->hc_combine(q_, f_, inj_, T, x_);
     emit(nm("l_last", il), x_, {E, HC, T});
+    mark("hc_combine");
   }
   q_.wait();
   gdn::free_plan(q_, plan);
