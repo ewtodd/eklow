@@ -764,6 +764,8 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     for (size_t i = 0; i < segs.size(); i += kcopy::kMaxSegs) kcopy::copy_segs(q_, segs.data() + i, int(std::min<size_t>(segs.size() - i, kcopy::kMaxSegs)));
   }
   gdn::Plan plan = subs[0].plan;
+  rows.slot_dev = subs[0].rows.slot_dev, rows.pos_dev = subs[0].rows.pos_dev, rows.rpos_dev = subs[0].rows.rpos_dev;  // a step of one sub-batch runs on `rows` itself
+  if (subs.size() == 1) rows.rpos = subs[0].rows.rpos;
 
   auto emit = [&](const std::string& name, const float* p, std::vector<int64_t> ne) {
     if (!dump || !dump->wants(name)) return;
@@ -877,6 +879,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     const bool forced_mix = has_teacher(nm("hc_mixed", il));
     if (cfg_.is_ple[size_t(il)] && !forced_mix) {
       if (pend) extras_->hc_combine(q_, pend, inj_, T, xc), pend = nullptr;
+      if (ks > 0) q_.wait();  // the previous sub-batch's lookups copy from the same pinned buffer
       extras_->ple(q_, il, rows, xc);
     }
     mark("ple");
