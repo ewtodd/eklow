@@ -1012,7 +1012,7 @@ struct AttnX {
           for (int mm = 0; mm < 8; ++mm)
             raw.select<32, 1>(mm * 32) =
                 esimd::block_load<int8_t, 32>(reinterpret_cast<const int8_t*>(kv + int64_t(boff[tl * 8 + mm]) + kvo + cco[tl * 8 + mm] * kDim + g * 64 + hf * 32));
-          const simd<sycl::half, 256> rh = simd<sycl::half, 256>(raw);
+          simd<sycl::half, 256> rh = simd<sycl::half, 256>(raw);
           simd<float, 64> ag = 0;
 #pragma unroll
           for (int kk = 0; kk < 2; ++kk) {
