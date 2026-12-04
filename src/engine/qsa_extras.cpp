@@ -43,6 +43,7 @@ xmx::Weight bf16_matrix(sycl::queue& q, const gguf::Tensor& t) {
 }
 
 constexpr int kBatch = 256;
+constexpr int64_t kDecodePathRows = 8;  // chunks of up to this many rows take the decode path (cache, resolve_rows, the same split count as one row)
 constexpr int kHist = 32;  // raw indexer keys kept per (layer, slot) for rollbacks  // prefill queries a batch (its scores: [kBatch][stride] floats)
 
 struct LayerState {
@@ -349,7 +350,8 @@ class Qsa final : public Extras {
       // A single row, or a verify block's few rows together as one decode step (kResolveRows at a time: their scores and picks in one pass, the
       // cache looked up once for all, one attend; the picks of each row are what a decode run would have picked, and no layer's whole K/V is staged
       // for a handful of rows).
-      if (ch.n == 1 || ch.verify) {
+      // (a handful of plain rows goes the same way: a row's bits are the same as a verify row's, which the speculative paths rely on; Q3 "verify")
+      if (ch.n == 1 || ch.verify || ch.n <= kDecodePathRows) {
         Cache& cache = L.cache[size_t(ch.slot)];
         for (int64_t i0 = 0; i0 < ch.n; i0 += kResolveRows) {
           const int nr = int(std::min<int64_t>(kResolveRows, ch.n - i0));
