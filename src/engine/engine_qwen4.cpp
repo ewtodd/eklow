@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iterator>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -107,6 +108,13 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   pending_.assign(size_t(c_.n_slots), 0);
   rope_delta_.assign(size_t(c_.n_slots), 0);
   accepted_.assign(size_t(c_.n_slots), -1);
+  // EKLOW_PLACEMENT_LOG: the card's free memory at the constructor's stages (what the side models, the Extras, the dense weights and the workspace took)
+  const bool mem_log = std::getenv("EKLOW_PLACEMENT_LOG") != nullptr;
+  auto mem = [&](const char* what) {
+    if (!mem_log) return;
+    if (const std::optional<uint64_t> f = rt::free_memory(q_.get_device())) std::fprintf(stderr, "engine memory: %.0f MB free %s\n", double(*f) / 1e6, what);
+  };
+  mem("at the engine's start (after the side models and the Extras)");
   auto need = [&](const std::string& name) -> const gguf::Tensor& {
     const gguf::Tensor* t = m.tensor(name);
     if (!t) throw std::runtime_error(m.gguf().path() + ": missing tensor " + name);
@@ -225,6 +233,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
     mh_ = dev(B * HCD);
     min_ = dev(B * 2 * E);   // [rows * hc][2 n_embd]: B rows
   }
+  mem("after the dense weights");
   sycl::free(staging, q_);
   gcache_ = gdn::alloc_cache(q_, n_gdn, c_.n_slots, c_.max_pending);
   gscratch_ = gdn::alloc_scratch(q_, B + int64_t(c_.n_slots) * c_.max_pending);
@@ -234,6 +243,24 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
 
   // Workspace.
   x_ = dev(B * HCD);
+  xalt_ = dev(kFuseRows * HCD);
+  if (const char* v = std::getenv("EKLOW_MTP_VOCAB")) c_.mtp_vocab = std::atoll(v);  // experiments: the draft's head over the first N ids
+  if (const char* o = std::getenv("EKLOW_Q4_OPT")) {
+    std::stringstream ss(o);
+    for (std::string t; std::getline(ss, t, ',');) {
+      if (t.empty()) continue;
+      const bool on = t[0] != '-';
+      const std::string n = (t[0] == '-' || t[0] == '+') ? t.substr(1) : t;
+      if (n == "hc_fuse") opt_.hc_fuse = on;
+      else if (n == "shared_early") opt_.shared_early = on;
+      else if (n == "q8_threads") opt_.q8_threads = on;
+      else if (n == "route_pack") opt_.route_pack = on;
+      else if (n == "up4") opt_.up4 = on;
+      else throw std::runtime_error("EKLOW_Q4_OPT: unknown option " + n);
+    }
+    xmx::g_q8_threads1 = opt_.q8_threads ? 16384 : 4096;
+    hc::g_up4 = opt_.up4;
+  }
   cur_ = dev(B * E);
   inj_ = dev(B * cfg_.hc);
   o_ = dev(B * E);
@@ -268,7 +295,9 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   act_ssm_ = xmx::alloc_activations(q_, B, INNER);
   act_sh_ = xmx::alloc_activations(q_, B, cfg_.n_ff_shexp);
   moe_scratch_ = moe::reserve(q_, B, cfg_.n_expert_used, E, cfg_.n_ff_exp);
+  mem("after the workspace, before the experts");
   place_experts(m);
+  mem("after the experts");
   if (n_cold_ > 0) {
     const int64_t NU = cfg_.n_expert_used;
     hx_ = sycl::malloc_host<float>(size_t(B * E), q_);
@@ -425,7 +454,12 @@ void Engine::release(int slot) {
 
 void Engine::cold(const Layer& L, int64_t T, sycl::event packed) {
   const int64_t E = cfg_.n_embd, NU = cfg_.n_expert_used, F = cfg_.n_ff_exp;
+  static const bool timing = std::getenv("EKLOW_STEP_TIMING") != nullptr;
+  static const bool skip_cold = std::getenv("EKLOW_SKIP_COLD") != nullptr;  // timing only: the cold experts are not run (the output is wrong)
+  if (skip_cold) return;
+  const auto tc0 = std::chrono::steady_clock::now();
   packed.wait();
+  const auto tc1 = std::chrono::steady_clock::now();
   // the step's cold pairs by expert, so that each cold expert's weights are read once for all its tokens
   std::vector<std::vector<std::pair<int32_t, int32_t>>> by(L.cold_ref.size());
   bool any = false;
@@ -478,6 +512,11 @@ void Engine::cold(const Layer& L, int64_t T, sycl::event packed) {
   }
   // the card adds the rows straight from pinned host memory
   ref::add(q_, fm_, hrows_, T * E, fm_);
+  if (timing) {
+    const auto tc2 = std::chrono::steady_clock::now();
+    cold_wait_ms_ += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+    cold_cpu_ms_ += std::chrono::duration<double, std::milli>(tc2 - tc1).count();
+  }
 }
 
 std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::DumpSink* dump, const Teacher* teacher) {
@@ -639,20 +678,39 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   auto t_mark = std::chrono::steady_clock::now();
   auto mark = [&](const char* name) {
     if (!profile_) return;
-    q_.wait();
+    static const bool host_only = std::getenv("EKLOW_HOST_PROFILE") != nullptr;  // the host's time in each stage, submitting without waiting for the card
+    if (!host_only) q_.wait();
     const auto now = std::chrono::steady_clock::now();
     (*profile_)[name] += std::chrono::duration<double>(now - t_mark).count();
     t_mark = now;
   };
   mark("embed");
   const auto t_work0 = std::chrono::steady_clock::now();
+  // Decode-sized steps fold each block's combine into the next mix (hc_mix_fused): the streams ping-pong between x_ and xalt_, `pend` is the
+  // block (with inj_) whose combine into xc is still to do. Dumps, teachers and taps want every combine as a stage of its own.
+  const bool fuse = opt_.hc_fuse && T <= kFuseRows && !dump && !teacher && !tap_ && extras_->hc_fused();
+  float* xc = x_;
+  float* xo = xalt_;
+  const float* pend = nullptr;
+  auto mixin = [&](int il, bool ffn) {
+    if (fuse && pend) {
+      extras_->hc_mix_fused(q_, il, ffn, xc, xo, pend, inj_, T, cur_, inj_);
+      std::swap(xc, xo);
+      pend = nullptr;
+    } else {
+      extras_->hc_mix(q_, il, ffn, xc, T, cur_, inj_);
+    }
+  };
   for (int il = 0; il < NL; ++il) {
     const Layer& L = layers_[size_t(il)];
     // ---- the token mixer
     const bool forced_mix = has_teacher(nm("hc_mixed", il));
-    if (cfg_.is_ple[size_t(il)] && !forced_mix) extras_->ple(q_, il, rows, x_);
+    if (cfg_.is_ple[size_t(il)] && !forced_mix) {
+      if (pend) extras_->hc_combine(q_, pend, inj_, T, xc), pend = nullptr;
+      extras_->ple(q_, il, rows, xc);
+    }
     mark("ple");
-    if (!forced(nm("hc_mixed", il), cur_, T * E)) extras_->hc_mix(q_, il, false, x_, T, cur_, inj_);
+    if (!forced(nm("hc_mixed", il), cur_, T * E)) mixin(il, false);
     forced(nm("hc_inject", il), inj_, T * HC);
     emit(nm("hc_mixed", il), cur_, {E, T});
     emit(nm("hc_inject", il), inj_, {HC, T});
@@ -698,19 +756,24 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       emit(nm("attn_output", il), o_, {E, T});
     }
     mark("attn");
-    if (!forced(nm("hc_combine", il), x_, T * HC * E)) extras_->hc_combine(q_, o_, inj_, T, x_);
+    if (fuse) pend = o_;
+    else if (!forced(nm("hc_combine", il), x_, T * HC * E)) extras_->hc_combine(q_, o_, inj_, T, x_);
     emit(nm("hc_combine", il), x_, {E, HC, T});
     mark("hc_combine");
 
     // ---- the FFN
-    if (!forced(nm("hc_mixed", il, true), cur_, T * E)) extras_->hc_mix(q_, il, true, x_, T, cur_, inj_);
+    if (!forced(nm("hc_mixed", il, true), cur_, T * E)) mixin(il, true);
     forced(nm("hc_inject", il, true), inj_, T * HC);
     emit(nm("hc_mixed", il, true), cur_, {E, T});
     emit(nm("hc_inject", il, true), inj_, {HC, T});
     mark("hc_mix");
     // router
     mm32(L.router, cfg_.n_expert, E, cur_, lg_);
-    eklow::qwen4::route(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_);
+    const bool cold_cpu = !L.cold_ref.empty();
+    sycl::event packed;
+    // with cold experts the routing and the cold path's host copies are one launch (Opt::route_pack), else two
+    if (cold_cpu && opt_.route_pack && E % 256 == 0) packed = eklow::qwen4::route_pack(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_, cur_, E, hids_, hw_, hx_);
+    else eklow::qwen4::route(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_);
     emit(nm("ffn_moe_logits", il), lg_, {cfg_.n_expert, T});
     emit(nm("ffn_moe_weights_norm", il), wts_, {NU, T});
     mark("router");
@@ -720,33 +783,48 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       dump->put(nm("ffn_moe_topk", il), std::vector<float>(h.begin(), h.end()), {NU, T});
     }
     // experts: the cold ones on the host while the card runs the hot ones
-    const bool cold_cpu = !L.cold_ref.empty();
-    sycl::event packed;
-    if (cold_cpu) packed = ik::pack_host(q_, ids_, wts_, cur_, T, NU, E, hids_, hw_, hx_);
+    if (cold_cpu && !(opt_.route_pack && E % 256 == 0)) packed = ik::pack_host(q_, ids_, wts_, cur_, T, NU, E, hids_, hw_, hx_);
     if (L.experts.base) moe::ffn(q_, L.experts, cur_, T, ids_, wts_, NU, 0.0f, 0.0f, *moe_scratch_, fm_);
     else q_.memset(fm_, 0, size_t(T * E) * sizeof(float));
     mark("moe_hot");
+    // the shared expert under its one-row gate: queued before the host waits for the cold rows (Opt::shared_early), so that the card works
+    // through it while the CPU computes them
+    auto shared = [&] {
+      act_.k = E;
+      xmx::quantize(q_, cur_, T, act_);
+      xmx::matmul_geglu(q_, act_, L.shexp_gu, act_sh_, sh_gu_, xmx::Glu::Silu);
+      xmx::matmul(q_, act_sh_, L.shexp_dn, sh_);
+      ik::matmul_f32(q_, L.shexp_gate, 1, E, cur_, E, T, sg_, 1);
+    };
+    const bool early = opt_.shared_early && cold_cpu;
+    if (early) shared();
     if (cold_cpu) cold(L, T, packed);
     mark("moe_cold");
     emit(nm("ffn_moe_out", il), fm_, {E, T});
-    // the shared expert under its one-row gate
-    act_.k = E;
-    xmx::quantize(q_, cur_, T, act_);
-    xmx::matmul_geglu(q_, act_, L.shexp_gu, act_sh_, sh_gu_, xmx::Glu::Silu);
-    xmx::matmul(q_, act_sh_, L.shexp_dn, sh_);
-    ik::matmul_f32(q_, L.shexp_gate, 1, E, cur_, E, T, sg_, 1);
+    if (!early) shared();
     eklow::qwen4::add_gated(q_, fm_, sh_, sg_, T, E, f_, dump ? zbuf_ : nullptr);
     if (dump) emit(nm("ffn_shexp_gated", il), zbuf_, {E, T});
     emit(nm("ffn_out", il), f_, {E, T});
     mark("shared");
-    if (!forced(nm("l_last", il), x_, T * HC * E)) extras_->hc_combine(q_, f_, inj_, T, x_);
+    if (fuse) pend = f_;
+    else if (!forced(nm("l_last", il), x_, T * HC * E)) extras_->hc_combine(q_, f_, inj_, T, x_);
     if (tap_) tap_(il, x_, rows);
     emit(nm("l_last", il), x_, {E, HC, T});
     mark("hc_combine");
   }
+  if (pend) extras_->hc_combine_to(q_, xc, pend, inj_, T, x_);  // the last layer's combine, into x_ whichever buffer the streams are in
+  const auto t_submitted = std::chrono::steady_clock::now();
   q_.wait();
   gdn::free_plan(q_, plan);
   (void)t_work0;
+  // EKLOW_PLACEMENT_LOG: the card's lowest free memory after a step (what the driver and the kernels took after the experts' placement)
+  if (static const bool mem_track = std::getenv("EKLOW_PLACEMENT_LOG") != nullptr; mem_track) {
+    static uint64_t lowest = UINT64_MAX;
+    if (const std::optional<uint64_t> fr = rt::free_memory(q_.get_device()); fr && *fr < lowest) {
+      lowest = *fr;
+      std::fprintf(stderr, "engine memory: %.0f MB free after a step of %lld rows (a new low)\n", double(*fr) / 1e6, (long long)T);
+    }
+  }
   for (const auto& c : chunks) length_[size_t(c.slot)] += int64_t(c.tokens.size());
   for (const auto& [sl, d] : rd_after) rope_delta_[size_t(sl)] = d;
   if (R == 0) {
@@ -768,6 +846,11 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   std::vector<float> out(size_t(R * V));
   q_.memcpy(out.data(), logits_, out.size() * sizeof(float)).wait();
   if (dump && dump->wants("result_output")) dump->put("result_output", out, {V, R});
+  if (step_timing) {
+    std::fprintf(stderr, "step: the layers were submitted after %.2f ms\n", std::chrono::duration<double, std::milli>(t_submitted - t_step0).count());
+    std::fprintf(stderr, "step: cold rows: the host waited %.2f ms for the card's routing and spent %.2f ms on the CPU experts\n", cold_wait_ms_, cold_cpu_ms_);
+    cold_wait_ms_ = cold_cpu_ms_ = 0;
+  }
   if (step_timing)
     std::fprintf(stderr, "step: %lld tokens in %.2f ms\n", (long long)T, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count());
   return out;

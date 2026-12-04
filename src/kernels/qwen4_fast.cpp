@@ -4,49 +4,88 @@
 
 namespace eklow::qwen4 {
 
-void route(sycl::queue& q, const float* logits, int64_t n_tok, int64_t n_expert, int64_t n_used, int32_t* ids, float* weights) {
-  constexpr int kLanes = 32;
-  if (n_expert % kLanes || n_expert / kLanes > 8) throw std::runtime_error("qwen4::route: unsupported expert count");
-  if (n_used > 16) throw std::runtime_error("qwen4::route: more than 16 experts used");
-  const int32_t NE = int32_t(n_expert), NU = int32_t(n_used);
-  // Lane l holds experts l, l + 32, ...: every reduction is a shuffle. (From the removed Qwen3.6 engine's moe_route.)
-  q.parallel_for(sycl::nd_range<1>(size_t(n_tok * kLanes), kLanes), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kLanes)]] {
-    const int32_t t = int32_t(it.get_group(0)), l = int32_t(it.get_local_id(0));
-    auto sg = it.get_sub_group();
-    const float* lg = logits + int64_t(t) * NE;
-    float p[8];
-    float mx = -1e30f;
-    for (int i = 0; i < 8; ++i) {
-      p[i] = i * kLanes < NE ? lg[i * kLanes + l] : -1e30f;
-      mx = sycl::fmax(mx, p[i]);
-    }
-    mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
-    float sum = 0;
-    for (int i = 0; i < 8; ++i) {
-      p[i] = i * kLanes < NE ? sycl::exp(p[i] - mx) : 0.0f;
-      sum += p[i];
-    }
-    sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
-    for (int i = 0; i < 8; ++i) p[i] /= sum;
-    float wsum = 0, wsel[16];
-    int32_t sel[16];
-    uint32_t taken = 0;  // bit i: this lane's expert i * 32 + l is chosen
-    for (int j = 0; j < NU; ++j) {
+namespace {
+
+constexpr int kLanes = 32;
+
+// One token's routing by one sub-group of 32 lanes: lane l holds experts l, l + 32, ..., every reduction is a shuffle (from the removed Qwen3.6
+// engine's moe_route). The selection loop is unrolled to 16 with the chosen (id, weight) kept in registers, and lane l takes its own by compare, so
+// that nothing is indexed at run time (private memory). Writes ids and weights, and the same to the host copies when given.
+inline void route_token(sycl::sub_group sg, int32_t t, int32_t l, const float* logits, int32_t NE, int32_t NU, int32_t* ids, float* weights, int32_t* hids,
+                        float* hw) {
+  const float* lg = logits + int64_t(t) * NE;
+  float p[8];
+  float mx = -1e30f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    p[i] = i * kLanes < NE ? lg[i * kLanes + l] : -1e30f;
+    mx = sycl::fmax(mx, p[i]);
+  }
+  mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
+  float sum = 0;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    p[i] = i * kLanes < NE ? sycl::exp(p[i] - mx) : 0.0f;
+    sum += p[i];
+  }
+  sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+#pragma unroll
+  for (int i = 0; i < 8; ++i) p[i] /= sum;
+  float wsum = 0, my_w = 0;
+  int32_t my_id = 0;
+  uint32_t taken = 0;  // bit i: this lane's expert i * 32 + l is chosen
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    if (j < NU) {
       float best = -1.0f;
       int32_t bi = 0;
+#pragma unroll
       for (int i = 0; i < 8; ++i)
         if (i * kLanes < NE && !(taken >> i & 1) && p[i] > best) best = p[i], bi = i * kLanes + l;
       const float gbest = sycl::reduce_over_group(sg, best, sycl::maximum<float>());
       const int32_t gi = sycl::reduce_over_group(sg, best == gbest ? bi : 0x7fffffff, sycl::minimum<int32_t>());
       if (gi % kLanes == l) taken |= 1u << (gi / kLanes);
-      sel[j] = gi;
-      wsel[j] = gbest;
+      if (l == j) my_id = gi, my_w = gbest;
       wsum += gbest;
     }
-    const float denom = sycl::fmax(wsum, 6.103515625e-5f);
-    if (l < NU) {
-      ids[t * NU + l] = sel[l];
-      weights[t * NU + l] = wsel[l] / denom;
+  }
+  const float denom = sycl::fmax(wsum, 6.103515625e-5f);
+  if (l < NU) {
+    ids[t * NU + l] = my_id;
+    weights[t * NU + l] = my_w / denom;
+    if (hids) hids[t * NU + l] = my_id, hw[t * NU + l] = my_w / denom;
+  }
+}
+
+}  // namespace
+
+void route(sycl::queue& q, const float* logits, int64_t n_tok, int64_t n_expert, int64_t n_used, int32_t* ids, float* weights) {
+  if (n_expert % kLanes || n_expert / kLanes > 8) throw std::runtime_error("qwen4::route: unsupported expert count");
+  if (n_used > 16) throw std::runtime_error("qwen4::route: more than 16 experts used");
+  const int32_t NE = int32_t(n_expert), NU = int32_t(n_used);
+  q.parallel_for(sycl::nd_range<1>(size_t(n_tok * kLanes), kLanes), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kLanes)]] {
+    route_token(it.get_sub_group(), int32_t(it.get_group(0)), int32_t(it.get_local_id(0)), logits, NE, NU, ids, weights, nullptr, nullptr);
+  });
+}
+
+sycl::event route_pack(sycl::queue& q, const float* logits, int64_t n_tok, int64_t n_expert, int64_t n_used, int32_t* ids, float* weights, const float* x,
+                       int64_t n_embd, int32_t* hids, float* hw, float* hx) {
+  constexpr int kPerGroup = 256;  // a copy group moves 256 floats, 8 a lane
+  if (n_expert % kLanes || n_expert / kLanes > 8) throw std::runtime_error("qwen4::route_pack: unsupported expert count");
+  if (n_used > 16 || n_embd % kPerGroup) throw std::runtime_error("qwen4::route_pack: unsupported shape");
+  const int32_t NE = int32_t(n_expert), NU = int32_t(n_used);
+  const int64_t copies = n_tok * (n_embd / kPerGroup);
+  return q.parallel_for(sycl::nd_range<1>(size_t(n_tok + copies) * kLanes, kLanes), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kLanes)]] {
+    const int64_t g = int64_t(it.get_group(0));
+    const int32_t l = int32_t(it.get_local_id(0));
+    if (g < n_tok) {
+      route_token(it.get_sub_group(), int32_t(g), l, logits, NE, NU, ids, weights, hids, hw);
+    } else {
+      const int64_t c = g - n_tok;
+      const float* src = x + c * kPerGroup + l * 8;
+      float* dst = hx + c * kPerGroup + l * 8;
+      *reinterpret_cast<sycl::float4*>(dst) = *reinterpret_cast<const sycl::float4*>(src);
+      *reinterpret_cast<sycl::float4*>(dst + 4) = *reinterpret_cast<const sycl::float4*>(src + 4);
     }
   });
 }

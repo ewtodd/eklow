@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -292,8 +293,32 @@ void Sampler::run(std::span<const float> logits, const std::vector<int32_t>* all
   }
   if (allowed) {
     if (allowed->empty()) throw std::runtime_error("sampler: no token allowed");
-    for (int32_t id : *allowed)
-      if (!is_banned(id)) cur_.push_back({id, biased(id), 0});
+    static const bool old_path = std::getenv("EKLOW_SAMPLER_OLD") != nullptr;  // for A/B timing: every allowed token a candidate, then the chain
+    if (!old_path && k_at < chain.size() && p_.top_k > 0) {
+      // the k largest of the allowed tokens by one pass with a heap, as below for the whole vocabulary: a grammar inside a free-text value allows
+      // nearly all of it, and sorting those 240k candidates took milliseconds a step (DECISIONS 2026-12-04, qwen4/opt-decode)
+      const size_t keep = size_t(p_.top_k);
+      for (int32_t id : *allowed) {
+        if (id < 0 || id >= V || is_banned(id)) continue;
+        const Cand c{id, penalized(biased(id), id), 0};
+        if (cur_.size() < keep) {
+          cur_.push_back(c);
+          std::push_heap(cur_.begin(), cur_.end(), by_logit);
+        } else if (by_logit(c, cur_.front())) {
+          std::pop_heap(cur_.begin(), cur_.end(), by_logit);
+          cur_.back() = c;
+          std::push_heap(cur_.begin(), cur_.end(), by_logit);
+        }
+      }
+      if (!cur_.empty()) {
+        std::sort(cur_.begin(), cur_.end(), by_logit);
+        sorted_ = true;
+        from = k_at + 1;
+      }
+    }
+    if (cur_.empty())
+      for (int32_t id : *allowed)
+        if (!is_banned(id)) cur_.push_back({id, biased(id), 0});
     if (cur_.empty())
       for (int32_t id : *allowed) cur_.push_back({id, biased(id), 0});
   } else if (k_at < chain.size() && p_.top_k > 0) {

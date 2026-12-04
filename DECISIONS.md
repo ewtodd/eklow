@@ -6121,3 +6121,55 @@ decode in groups of 1-3 rows through the page-by-page cache check). Q3 (`eklow-e
 tools chunks 128 / 256 / 512: top-1 58 / 56 / 55, KL 0.106 / 0.124 / 0.116, decode steps fed llama.cpp's tokens KL 0.034 / 0.040 / 0.048, picks overlap 1.0000; MTP `check` 71/74 (worst rel 0.14); MTP `accept` k = 1 / 2 / 3 on gsm8k-00 +
 house-01: 1.84 / 2.35 / 2.67 tokens a verify (machine under load: 54 / 67 / 76 ms a step). **Not run through the engine:** the windowed prefill (`EKLOW_QSA_STAGE_BLOCKS=2048` on the deep case; queued, the card was busy; only the kernel-level
 windowed-against-whole test ran), and the 2,000 tok/s / 50 tok/s server-level protocol.
+
+## 2026-12-04 — Qwen 4 decode, first round (branch qwen4/opt-decode): where a token goes, and what moved it
+
+**Method.** Engine level: `eklow-engine-run-qwen4 --gen 31` (llama.cpp's greedy tokens fed one row a step after the 12k prompt, production's placement:
+`profile-real.json`, `EKLOW_PLACEMENT_FREE_MB=8870` standing in for the side models, 3,829 of 10,240 trunk experts hot, 8 CPU threads), and
+`--ab OPTS --rounds N`: one process, the snapshot after the prompt, then per round the options off and on, restored between (so the two sides share the
+placement, the clocks and the CPU's noise; `tools/bench/qwen4-decode-ab.sh`). Tools added: `EKLOW_TRACE=1` (Level Zero tracing layer; v1 adapter only, the
+v2 adapter shows nothing but copies), `EKLOW_STEP_TIMING`, `EKLOW_HOST_PROFILE` (the host's time per stage with no waits), `eklow-decode-bench`
+(`gemv` with cold weights cycled past the 16 MB L2, `hc`, `sample`, `grammar`), memory logs under `EKLOW_PLACEMENT_LOG`.
+
+**Where a 42 ms token goes** (v1 trace of 1,162 commands, 46.6 ms with the tracer; each command's time includes the gap before it):
+host waits on the card's routing 15.8 ms and spends 6.0 ms on the CPU experts (EKLOW_STEP_TIMING), the rest is host submission and QSA; the cold-row add
+alone absorbs 4.5 ms (36 x 126 us: the card waiting for the CPU's rows), `(copy)` 63 x 72 us = 4.5 ms (QSA's host K/V traffic), the big Q8_0 GEMVs 6.6 +
+1.9 ms (qkvz and attention qkv at 166 us: 160 GB/s), the hyper-connection mixes 5.2 ms (81 x 64 us in the step, 33 us alone), the hot experts ~6 ms, the head
+1.5 ms (350 GB/s, the card's real bandwidth), about 100 small kernels of 10-20 us (quantize 101, matmul_f32 110, route 40, add_gated 40, geglu 40...). Host
+side, with the CPU experts skipped: submitting the layers takes ~32 ms, of which QSA's `attn` stage (10 layers) is most: its per-layer host work and waits
+stall the pipeline. **Two-row (verify) steps**: the tracer shows QSA's `stage_kernel` at 1,668 us x 10 = 16.7 ms of a 67 ms step (verify rows pay a stage of the
+K/V blocks every attention layer) and the hc second kernel at R = 2 66 us x 81 = 5.3 ms: the second row of a verify block costs 12-16 ms, which is why
+k = 1 gives 1.4x, not 1.9x. The stage is opt-qsa's.
+
+**Measured** (interleaved A/B, 12k, medians of 4-5 rounds x 31 steps; same placement; top-1 and KL unchanged within noise):
+
+| change | step time | note |
+|---|---|---|
+| one-row Q8_0 GEMVs at 16,384 threads, not 4,096 (`xmx::g_q8_threads1`) | 42.26 -> 41.22 ms (+2.5%) | qkvz 119 -> 77 us, attention qkv 80 -> 59 us alone; 2-4 rows already fine (default 8,192) |
+| the combine folded into the next mix (`hc_fuse`, 2 launches in place of 3, x ping-pong) | 44.35 -> 44.19 (+0.4%) | 81 launches fewer, no visible gain |
+| the shared expert queued before the host waits for the cold rows (`shared_early`) | 40.72 -> 41.36 (-1.6%), earlier run +0.1% | no gain: the CPU path, not the shared expert, is on the critical path |
+| hc second kernel with a sub-group a stream (`up4`) | 33.2 -> 32.5 us alone (1 row), 53.2 -> 54.1 (2 rows) | not worth it; kept switchable (`hc::g_up4`), outputs agree to 6e-8 |
+| route + pack_host in one launch, route unrolled (`route_pack`) | with up4: +1.0% | within noise alone |
+| all five | 42.01 -> 41.00 ms (+2.5%) | q8_threads is the whole gain |
+| 1 GiB more card memory for experts (`EKLOW_PLACEMENT_FREE_MB` 8870 -> 9894: 3,829 -> 4,324 hot) | 42.47 -> 40.68 ms (-4.2%) | **~1.8 ms a GiB, ~470 experts a GiB** |
+| `--cpu-threads` 12 and 16 (fiona shared with other workers' CPU jobs) | 72 and 238 ms | oversubscription; not usable as measured, 8 stays |
+
+**Placement memory** (production's shape, EKLOW_PLACEMENT_LOG): 12,052 MB free when the engine starts (side models and the QSA/hyper-connection/n-gram Extras
+took ~4.2 GB), dense weights 2,885 MB (9,167 free), step workspace for max_batch 2,048 437 MB (8,730 free), experts 7,706 MB (3,563 hot), 1,024 MB margin left
+(1,086 MB free after). The MTP block's 256 experts are all cold (its profile row is the trunk's average, which sorts last): its draft pass runs 8 experts a
+token on the CPU. The 1 GiB margin is the one soft lump; the step-by-step minimum of free memory under traffic is logged ("a new low") to size it.
+
+**Draft head.** The MTP pass's enorm/hnorm kernel ran one work-item a (pair, stream) walking 2,048 elements three times; now a work-group of 256. The draft's
+head (540 MB Q8_0, 1.5 ms of a 3.8 ms pass) can run over the first N token ids only (`EKLOW_MTP_VOCAB`, `Config::mtp_vocab`; off by default until its
+acceptance is measured: `eklow-engine-mtp-qwen4 accept`).
+
+**Server side of decode (sampler, grammar).** The lead's log shows `sample 6.3 ms` a step with tool grammars. `Sampler::distribution` over a row costs 0.26 ms
+(no grammar) and 0.8 ms with a grammar allowing 96% of the vocabulary (eklow-decode-bench sample): it is not that. The cost is the grammar's first pass over the
+248k vocabulary in a state not met before, 18-23 ms each for a free-text state (cold `allowed()`; cached by state afterwards), run on the engine thread. The pass
+now skips the token-element checks when no stack has one and uses a table of next set per (set, ASCII code point): 22.9 -> 18.4 ms, same sets (hash equal);
+`EKLOW_GRAMMAR_LOG=1` logs each cold pass. The sampler's heap pass now also serves grammar-allowed sets (top-k over the allowed ids instead of sorting 240k), and
+the verify's refusal test uses binary search. A cold pass every few steps explains the 6 ms mean; the next step is a per-vocabulary token trie or a bit mask
+per (state, first code point) so a free-text state costs a fraction of a pass, or computing the next states' sets on a spare thread while the card works.
+
+**Left.** QSA's stage on verify rows (16 ms) and per-layer host stalls (opt-qsa); the CPU path of the cold experts (150 us a layer, DRAM-bound) and its sync
+(4.5 ms of card idle); placement margin and workspace (1.8 ms a GiB); a fused shared expert (2 kernels in place of 7) would not show while the CPU path leads.

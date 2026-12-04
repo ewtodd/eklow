@@ -188,6 +188,17 @@ void KernelExtras::hc_combine(sycl::queue& q, const float* block, const float* i
   hc::combine(q, x, block, inject, n, x);
 }
 
+void KernelExtras::hc_mix_fused(sycl::queue& q, int layer, bool ffn, const float* x_in, float* x_out, const float* block, const float* inject_prev, int64_t n,
+                                float* cur, float* inject) {
+  const hc::Pre pre{block, inject_prev, x_out};
+  if (mtp_ && layer == n_trunk_) hc::mix(q, ffn ? mtp_ffn_ : mtp_attn_, x_in, &pre, n, hcs_, cur, inject);
+  else hc::mix(q, (ffn ? ffn_ : attn_)[size_t(layer)], x_in, &pre, n, hcs_, cur, inject);
+}
+
+void KernelExtras::hc_combine_to(sycl::queue& q, const float* x_in, const float* block, const float* inject, int64_t n, float* x_out) {
+  hc::combine(q, x_in, block, inject, n, x_out);
+}
+
 void KernelExtras::hc_head(sycl::queue& q, const float* x, int64_t n, float* cur) { hc::mix(q, head_, x, nullptr, n, hcs_, cur, nullptr); }
 
 void KernelExtras::attention(sycl::queue& q, int layer, const Rows& rows, const float* cur, const float* qkv, float* att) {

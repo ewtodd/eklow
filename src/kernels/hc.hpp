@@ -34,6 +34,9 @@ namespace eklow::hc {
 // A measuring hook: when set, every kernel launched here appends its event (a prefill mix's two GEMMs are xmx's, logged there).
 extern std::vector<sycl::event>* g_event_log;
 
+// Decode mix, second kernel: the stream-parallel version (up_kernel4) when true; false keeps the first (for A/B runs).
+extern bool g_up4;
+
 constexpr int kStreams = 4, kEmbd = 2048, kDim = kStreams * kEmbd, kRank = 256;
 constexpr int kDownRows = kRank + kStreams;  // the merged down|inject matrix
 constexpr int kDownPad = 384;                // padded to what the fp16 GEMM takes (a multiple of 128)

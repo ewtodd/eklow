@@ -30,6 +30,9 @@
 
 #include "core/json.hpp"
 #include "core/json_value.hpp"
+#include <level_zero/ze_api.h>
+#include <level_zero/layers/zel_tracing_api.h>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 #include "engine/engine_qwen4.hpp"
 #include "engine/extras_qwen4.hpp"
 #include "engine/qsa_extras.hpp"
@@ -39,6 +42,85 @@
 using namespace eklow;
 
 namespace {
+
+// EKLOW_TRACE=1: a step's kernels on the card, by the Level Zero loader's tracing layer: each kernel (and copy) appended
+// to a command list gets a global timestamp written after it, so that the time from one to the next is that kernel and
+// the gap before it. Printed per kernel name for the 10th decode step (speed work).
+struct Tracer {
+  zel_tracer_handle_t h = nullptr;
+  uint64_t* ts = nullptr;  // host memory the card writes
+  static constexpr size_t kMax = 16384;
+  std::vector<std::string> names;
+  bool on = false;
+  double ns_per_tick = 1;
+  void stamp(ze_command_list_handle_t cl, std::string name) {
+    if (!on || names.size() >= kMax) return;
+    on = false;  // our own append below is not traced
+    zeCommandListAppendWriteGlobalTimestamp(cl, ts + names.size(), nullptr, 0, nullptr);
+    on = true;
+    names.push_back(std::move(name));
+  }
+};
+Tracer g_tr;
+
+void tracer_start(sycl::queue& q) {
+  ze_context_handle_t zc = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
+  ze_device_handle_t zd = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_device());
+  ze_host_mem_alloc_desc_t hd{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC};
+  void* p = nullptr;
+  if (zeMemAllocHost(zc, &hd, Tracer::kMax * 8, 64, &p) != ZE_RESULT_SUCCESS) throw std::runtime_error("trace: host memory");
+  g_tr.ts = static_cast<uint64_t*>(p);
+  ze_device_properties_t dp{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES};
+  zeDeviceGetProperties(zd, &dp);
+  g_tr.ns_per_tick = double(dp.timerResolution);  // with ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES: nanoseconds a tick
+  zel_tracer_desc_t td{ZEL_STRUCTURE_TYPE_TRACER_EXP_DESC, nullptr, &g_tr};
+  if (zelTracerCreate(&td, &g_tr.h) != ZE_RESULT_SUCCESS) throw std::runtime_error("trace: zelTracerCreate (ZE_ENABLE_TRACING_LAYER=1?)");
+  zel_core_callbacks_t ep{};
+  ep.CommandList.pfnAppendLaunchKernelCb = [](ze_command_list_append_launch_kernel_params_t* pr, ze_result_t, void* ud, void**) {
+    auto* t = static_cast<Tracer*>(ud);
+    if (!t->on) return;
+    size_t n = 0;
+    zeKernelGetName(*pr->phKernel, &n, nullptr);
+    std::string name(n, '\0');
+    zeKernelGetName(*pr->phKernel, &n, name.data());
+    t->stamp(*pr->phCommandList, name.c_str());
+  };
+  ep.CommandList.pfnAppendMemoryCopyCb = [](ze_command_list_append_memory_copy_params_t* pr, ze_result_t, void* ud, void**) {
+    static_cast<Tracer*>(ud)->stamp(*pr->phCommandList, "(copy)");
+  };
+  ep.CommandList.pfnAppendBarrierCb = [](ze_command_list_append_barrier_params_t* pr, ze_result_t, void* ud, void**) {
+    static_cast<Tracer*>(ud)->stamp(*pr->phCommandList, "(barrier)");
+  };
+  zelTracerSetEpilogues(g_tr.h, &ep);
+  zelTracerSetEnabled(g_tr.h, true);
+}
+
+void tracer_print() {
+  // a kernel's time: from the previous stamp to its own (its run and the gap before it); the first has none
+  struct Agg {
+    int n = 0;
+    double us = 0;
+  };
+  std::map<std::string, Agg> agg;
+  double total = 0;
+  for (size_t i = 1; i < g_tr.names.size(); ++i) {
+    std::string nm = g_tr.names[i];
+    // shorten the mangled names: drop the template arguments past the first 60 characters
+    if (nm.size() > 70) nm = nm.substr(0, 70);
+    const double us = double(g_tr.ts[i] - g_tr.ts[i - 1]) * g_tr.ns_per_tick * 1e-3;
+    agg[nm].n++, agg[nm].us += us, total += us;
+  }
+  if (const char* full = std::getenv("EKLOW_TRACE_FULL")) {  // every command in order: the time since the previous one (us), the kernel
+    if (FILE* fp = std::fopen(full, "w")) {
+      for (size_t i = 1; i < g_tr.names.size(); ++i) std::fprintf(fp, "%8.1f  %s\n", double(g_tr.ts[i] - g_tr.ts[i - 1]) * g_tr.ns_per_tick * 1e-3, g_tr.names[i].substr(0, 90).c_str());
+      std::fclose(fp);
+    }
+  }
+  std::vector<std::pair<std::string, Agg>> v(agg.begin(), agg.end());
+  std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.us > b.second.us; });
+  std::printf("trace: %zu commands, %.1f us from the first to the last\n", g_tr.names.size(), total);
+  for (const auto& [nm, a] : v) std::printf("  %8.1f us %5d x %6.1f us  %s\n", a.us, a.n, a.us / a.n, nm.c_str());
+}
 
 std::vector<std::string> shards_of(const std::string& first) {
   const size_t of = first.rfind("-of-");
@@ -50,6 +132,14 @@ std::vector<std::string> shards_of(const std::string& first) {
     std::snprintf(buf, sizeof buf, "-%05d-of-%05d.gguf", i, n);
     out.push_back(first.substr(0, of - 6) + buf);
   }
+  return out;
+}
+
+std::vector<std::string> split_csv(const std::string& s) {
+  std::vector<std::string> out;
+  std::stringstream ss(s);
+  for (std::string p; std::getline(ss, p, ',');)
+    if (!p.empty()) out.push_back(p);
   return out;
 }
 
@@ -165,10 +255,15 @@ void compare_logits(const std::vector<float>& ref, const std::vector<float>& got
 }  // namespace
 
 int main(int argc, char** argv) {
+  // the server's runtime for Qwen 4 (tools/server/main.cpp): Level Zero's v2 adapter unless SYCL_UR_USE_LEVEL_ZERO_V2 is set (before any SYCL call)
+  if (!std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2")) setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "1", 1);
+  if (std::getenv("EKLOW_TRACE")) setenv("ZE_ENABLE_TRACING_LAYER", "1", 1);
   std::string model_path, q0_dir, profile, out_dir, band_dir, profile_from, profile_out;
   bool teacher_noattn = false, want_picks = false, use_qsa = false, profile_on = false, teacher_on = false, teacher_attn = false, use_extras = false, verbose = false;
   int64_t gen_steps = 0, gen_chunk = 1, gen_both = 0, kv_pool = 70000, prefill_bench = 0, chunk = 512, decode_bench = 0, logits = 0, epl = -1;
   int cpu_threads = 8;
+  std::string ab_opts;  // --ab a,b: interleaved rounds of --gen with the named engine options off, then on
+  int64_t ab_rounds = 4;
   std::vector<int64_t> layers;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -189,6 +284,8 @@ int main(int argc, char** argv) {
     else if (a == "--layers") layers = list(next());
     else if (a == "--experts-per-layer") epl = std::atoll(next().c_str());
     else if (a == "--experts") profile = next();
+    else if (a == "--ab") ab_opts = next();
+    else if (a == "--rounds") ab_rounds = std::atoll(next().c_str());
     else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
     else if (a == "--decode-bench") decode_bench = std::atoll(next().c_str());
     else if (a == "--logits") logits = std::atoll(next().c_str());
@@ -245,6 +342,7 @@ int main(int argc, char** argv) {
   try {
     Q0 q0(q0_dir);
     sycl::queue q(rt::pick_device(), sycl::property::queue::in_order());
+    if (std::getenv("EKLOW_TRACE")) tracer_start(q);
     model::Qwen4Model model(shards_of(model_path));
     const model::Qwen4Config& mc = model.config();
     engine::qwen4::Config cfg;
@@ -534,9 +632,14 @@ int main(int argc, char** argv) {
           c.start_pos = N + i;
           c.tokens.assign(ids.begin() + i, ids.begin() + i + n);
           c.logits_rows = n;
+          static bool traced = false;
+          const bool trace_now = std::getenv("EKLOW_TRACE") && !traced && i >= 10;
+          traced |= trace_now;
+          if (trace_now) q.wait(), g_tr.names.clear(), g_tr.on = true;
           const auto ts = std::chrono::steady_clock::now();
           const std::vector<float> lg = eng.step({c});
           ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
+          if (trace_now) q.wait(), g_tr.on = false, tracer_print();
           std::vector<float> ref(static_cast<size_t>(V * n));
           lf.seekg(std::streamoff((i + 1) * V * 4));
           lf.read(reinterpret_cast<char*>(ref.data()), std::streamsize(V * n * 4));
@@ -546,7 +649,36 @@ int main(int argc, char** argv) {
           agree += a, klsum += kl * double(n), done += n;
         }
       };
-      if (gen_both > 0) {
+      if (!ab_opts.empty()) {
+        // interleaved A/B of engine options in one process: the snapshot after the prompt, then per round the options off (A) and on (B), each 1-row run of the greedy tokens from it
+        engine::qwen4::Engine::Opt on = eng.opt(), off = on;
+        for (const std::string& n : split_csv(ab_opts)) {
+          if (n == "hc_fuse") on.hc_fuse = true, off.hc_fuse = false;
+          else if (n == "shared_early") on.shared_early = true, off.shared_early = false;
+          else if (n == "q8_threads") on.q8_threads = true, off.q8_threads = false;
+          else if (n == "route_pack") on.route_pack = true, off.route_pack = false;
+          else if (n == "up4") on.up4 = true, off.up4 = false;
+          else throw std::runtime_error("--ab: unknown option " + n);
+        }
+        auto snap = eng.snapshot(0);
+        std::vector<double> ma, mb;
+        int64_t ag_a = 0, ag_b = 0;
+        double kl_a = 0, kl_b = 0;
+        for (int64_t r = 0; r < ab_rounds; ++r) {
+          for (int side = 0; side < 2; ++side) {
+            eng.restore(0, snap);
+            eng.set_opt(side ? on : off);
+            run_gen(1);
+            auto& dst = side ? mb : ma;
+            dst.insert(dst.end(), ms.begin(), ms.end());
+            (side ? ag_b : ag_a) = agree, (side ? kl_b : kl_a) = klsum / double(std::max<int64_t>(done, 1));
+          }
+        }
+        std::sort(ma.begin(), ma.end()), std::sort(mb.begin(), mb.end());
+        std::printf("A/B (%s), %lld rounds of %lld steps: A (off) median %.2f ms, B (on) median %.2f ms (%+.1f%%); top-1 agrees A %lld B %lld of %lld, mean KL A %.3e B %.3e\n", ab_opts.c_str(), (long long)ab_rounds, (long long)done,
+                    ma[ma.size() / 2], mb[mb.size() / 2], 100.0 * (ma[ma.size() / 2] / mb[mb.size() / 2] - 1.0), (long long)ag_a, (long long)ag_b, (long long)done, kl_a, kl_b);
+        ms = mb;
+      } else if (gen_both > 0) {
         auto snap = eng.snapshot(0);
         run_gen(1);
         std::printf("decode fed llama.cpp's greedy tokens, ONE ROW a step, %lld steps: top-1 agrees at %lld, mean KL %.3e\n", (long long)done, (long long)agree, klsum / double(std::max<int64_t>(done, 1)));
@@ -554,7 +686,13 @@ int main(int argc, char** argv) {
         run_gen(gen_both);
         std::printf("decode fed llama.cpp's greedy tokens, CHUNKS OF %lld rows, %lld steps: top-1 agrees at %lld, mean KL %.3e\n", (long long)gen_both, (long long)done, (long long)agree, klsum / double(std::max<int64_t>(done, 1)));
       } else {
+        std::map<std::string, double> gprof;
+        if (profile_on) eng.set_profile(&gprof);  // with EKLOW_HOST_PROFILE=1 the host's time a stage, without waiting for the card
         run_gen(gen_chunk);
+        if (profile_on) {
+          eng.set_profile(nullptr);
+          for (const auto& [k, v] : gprof) std::printf("  %-12s %8.3f ms a step\n", k.c_str(), v * 1e3 / double(std::max<int64_t>(1, int64_t(ms.size()))));
+        }
       }
       std::sort(ms.begin(), ms.end());
       std::printf("decode fed llama.cpp's greedy tokens, %lld steps: top-1 agrees at %lld, mean KL %.3e, median step %.2f ms\n", (long long)done, (long long)agree, klsum / double(std::max<int64_t>(done, 1)), ms.empty() ? 0.0 : ms[ms.size() / 2]);

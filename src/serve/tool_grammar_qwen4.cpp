@@ -1,5 +1,8 @@
 #include "serve/tool_grammar_qwen4.hpp"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -491,6 +494,16 @@ class Qwen4GrammarProgram {
     return false;
   }
 
+  // Whether any stack of the set has a token element on top (only then can a token be named by id).
+  bool has_token_stack(uint32_t id) const {
+    for (const auto& stack : sets_[id]) {
+      if (stack.empty()) continue;
+      const uint32_t pos = stack.back();
+      if (elems_[pos].type == G_TOKEN || elems_[pos].type == G_TOKEN_NOT) return true;
+    }
+    return false;
+  }
+
   bool has_token_top(uint32_t id, int32_t token, const Pu& partial) const {
     if (partial.n_remain < 0) return false;
     for (const auto& stack : sets_[id]) {
@@ -720,8 +733,29 @@ const std::vector<int32_t>& Qwen4ToolGrammar::allowed() {
   }
   const Qwen4GrammarVocab& v = *v_;
   auto out = std::make_shared<std::vector<int32_t>>();
+  static const bool glog = std::getenv("EKLOW_GRAMMAR_LOG") != nullptr;  // each cold pass over the vocabulary, timed
+  const auto pass_t0 = std::chrono::steady_clock::now();
   const bool end_ok = p_->can_end(set_);
   std::vector<uint32_t> cps;
+  // The pass over the vocabulary is the cost of a state met for the first time. Most code points are ASCII and most steps stay in the same set:
+  // a table of the next set per (set, ASCII code point), built as met, replaces the memo's hash lookup, and the token elements are looked at only
+  // when a stack has one on top.
+  static const bool old_pass = std::getenv("EKLOW_GRAMMAR_OLD") != nullptr;  // for A/B timing: the pass as it was
+  const bool tok_top = old_pass || p_->has_token_stack(set_);
+  std::unordered_map<uint32_t, std::vector<uint32_t>> tabs;
+  uint32_t tab_state = UINT32_MAX;
+  std::vector<uint32_t>* tab = nullptr;
+  auto step = [&](uint32_t cur, uint32_t cp) -> uint32_t {
+    if (old_pass || cp >= 128) return p_->step_cp(cur, cp);
+    if (cur != tab_state) {
+      auto& t = tabs[cur];
+      if (t.empty()) t.assign(128, UINT32_MAX);
+      tab = &t, tab_state = cur;
+    }
+    uint32_t& n = (*tab)[cp];
+    if (n == UINT32_MAX) n = p_->step_cp(cur, cp);
+    return n;
+  };
   for (size_t id = 0; id < v.n; ++id) {
     if (v.is_eog[id]) {
       if (end_ok) out->push_back(int32_t(id));
@@ -741,7 +775,7 @@ const std::vector<int32_t>& Qwen4ToolGrammar::allowed() {
       nc = cps.size();
     }
     // a token a rule names by id may match a token element; any other by its text
-    if (p_->has_token_top(set_, int32_t(id), endp)) {
+    if (tok_top && p_->has_token_top(set_, int32_t(id), endp)) {
       out->push_back(int32_t(id));
       continue;
     }
@@ -749,11 +783,12 @@ const std::vector<int32_t>& Qwen4ToolGrammar::allowed() {
     uint32_t cur = set_;
     bool ok = true;
     for (size_t k = 0; k < nc && ok; ++k) {
-      cur = p_->step_cp(cur, c[k]);
+      cur = step(cur, c[k]);
       ok = !p_->set(cur).empty();
     }
     if (ok && p_->ends_here(cur, endp)) out->push_back(int32_t(id));
   }
+  if (glog) std::fprintf(stderr, "grammar: cold allowed set of %zu tokens in %.1f ms\n", out->size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pass_t0).count());
   p_->cached_ids += out->size();
   if (p_->cached_ids > (64u << 20)) {
     p_->allowed_cache.clear();
