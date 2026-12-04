@@ -6406,3 +6406,43 @@ The options' A/B (all five on against off, 4 rounds x 31 steps): 37.06 -> 36.22 
 **Margin with an image.** Production's shape with the 384 MiB default: 419 MB free after the experts; through serve_test, a 1,344 x 1,008 image (1,003 rows) and 10k-token tool prompts the
 lowest free memory was 332 MB (87 MB used after placement; the 2,048-row chunk is where it fell): the vision tower's buffers fit. Decode through the server on house-shaped
 requests: 35.9, 35.9 and 39.6 tok/s (1.82-1.97 tokens a verify).
+
+## 2026-12-04 — Qwen 4 prefill, layer-major groups; decode placement: the decode-only profile and a dynamic expert cache (branch qwen4/opt-prefill, continued)
+
+**Layer-major groups (ce9953f, db6c458) made correct.** Two bugs: a step of one sub-batch had lost `rows.slot_dev/pos_dev/rpos_dev` (the segfault in QSA's `keep_raw_keys`); and the n-gram
+embedding's lookups copy from one pinned buffer (`emb_host_`) on the queue, so the next sub-batch's gather at the same layer overwrote it before the card had read it (a host
+wait before each later sub-batch's `ple`). Before the second fix tools' KL was 0.56/0.61 (chunks 128/256) and the decode steps after it 0.28.
+**Checks** (fiona, production placement, `--qsa`, EKLOW_COLD_CARD_MIN=16 so that the card path runs, group = 4 x chunk): Q0 short chunk 128: top-1 50, KL 0.1459, decode KL 0.0203 (no group
+52, 0.1410, 0.0187); tools chunks 128/256/512: KL 0.268/0.285/0.257 (top-1 54/55/55), decode KL 0.047/0.040/0.046 (no group: 0.320/0.270/0.267, 52/55/53, decode 0.042/0.047/0.031): no
+shift. `eklow-engine-q3-qwen4` all modes: 27 PASS, pool passed, 0 failed (bit for bit as before; also with the cache on, below). `eklow-engine-mtp-qwen4 check` top-1 70/74 (71/74
+before: worst rel 0.179 against 0.14, noise), `accept` k=1/2/3 1.95/2.42/2.65 tokens a verify. `serve_test_qwen4.py` with groups and the cache off: see below.
+
+**Server prefill by group** (`tools/bench/qwen4-server.sh OUT 48 --batch 4096 --chunk 4096 --group N`, the cold 12,253-token prompt, production's arguments, prefill tok/s as the server logs it).
+fiona is shared: other workers' builds and tests (load 4-10) cut the numbers by up to half (decode with them 3.8-30), so read the best of several runs as the quiet figure:
+| --group | runs (tok/s) |
+|---|---|
+| 4,096 (off) | 871, 754, 515, 438 |
+| 8,192 | 729, 714, 567 |
+| 16,384 (whole prompt) | 1,381, 1,344, 1,321, 1,293, 1,238, 1,169, 1,058, 1,048, 1,006, 889, 791, 757, 717, 683, 661, 613, 590, 557 |
+The runs with the whole prompt in one group reach 1,000-1,380 tok/s whenever the machine is quiet (the 12,253 tokens in 8.9-12.2 s) where the ungrouped ones peak at 870; 8,192 was
+worse in the (noisy) pair I have. **Default stays `--group 16384`** (the server's default since ce9953f). Not measured at the engine level (the Q0 harness dumps the ungrouped steps).
+**Step 2, route_pack's host copy:** already absent on the staged path: `route_pack` runs only for `cold_cpu` (steps of 1,024 rows or fewer); a staged step calls the plain `route`
+(`cold_cpu = !cold_ref.empty() && !cold_card`), so nothing was left to skip. (If the 3 ms a layer was seen it was a small step.)
+
+**Decode-only profile (3a)**, interleaved with `profile-real.json`, 3 rounds of 16 warm requests each (12k prefix cached, temperature 1, tok/s as logged), mean of each round's mean:
+real 36.99 / 36.21 / 36.86 (36.69), decode 38.10 / 38.11 / 37.75 (37.99): **+1.3 tok/s, +3.5%**, every round. (Hot experts placed: 2,617 either way.)
+
+**Dynamic expert cache (3b)**, `EKLOW_EXPERT_CACHE=1` / `--expert-cache 1` (off by default). The two staging regions (idle in decode) hold each layer's extra slots: 11 a layer, 440 in all at production's
+placement (`moe::set_cache`: the hot tables get a second base for slots from `n_hot` on; Gemv/Gemm take `e < ncut ? data + e*bytes : cdata + (e-ncut)*bytes`, one uniform select, prefill speed
+unchanged). `slot_of` stays the one source of truth on the card, mirrored on the host (`slot_host`, `owner`, `cold_slot`: the CPU path skips every expert on the card, whichever slot).
+Policy as simulated: pick counts of decode-sized steps (<= 16 rows; prompt rows do not count) decayed by 0.999 a step (a growing weight, no pass over the table) plus the profile as a prior
+(256 x its share of the layer); every 4 such steps, if no swap is in flight, per layer up to 2 swaps: the likeliest non-resident in place of the least likely resident (an empty cache slot
+first) while it scores higher. The victim is unmapped at once (its slot is then unread, the CPU takes it over); a worker thread copies the newcomer's raw bytes through the stager's pinned ring on
+the copy engine and repacks it into the slot on the stager's queue (`ColdStager::stage_one`); a later step's start publishes it (maps it) once the repack's event is complete: an expert is used only
+after its copy. A prefill step that stages cold sets empties the cache first (cache residents unmapped, cold sets laid out again from what the layers' own slots hold: `cache_flush`), and it
+refills after the prefill. Q0 tools (chunk 2048, 40 decode steps, production placement): decode KL 0.0472 against 0.0500 without, top-1 38 against 37; q3 passes with it on.
+Server, interleaved with the cache off (profile-real, 3 rounds x 16 warm requests, mean of the round means): off 36.77 / 36.93 / 35.62 and 36.99 / 36.21 / 36.86 (36.57), on 37.34 / 36.29 / 38.60 and
+39.18 / 38.67 / 38.29 (38.06): **+1.5 tok/s, +4.1%** (-1.1 ms a token), the best requests 41-42 tok/s against 37-39. With the decode-only profile as well: off 37.99, on 37.90 (the
+cache's prior and the decode profile do the same job; the gains do not add). Prefill unchanged (cold 12k: on 1,321 / 1,058 / 1,307 and 1,238 / 752 / 825 / 1,169 against off 1,381 / 756 / 717).
+**It is not deterministic:** `serve_test_qwen4.py` fails 'stream equals whole at temperature 0' and 'same seed, same output' with it on (an expert that moves between the card (fp16 activations) and
+the CPU (int8) between two requests changes the rounding of a layer and flips a sampled token), so it stays off by default; the lead decides whether +4% is worth it.
