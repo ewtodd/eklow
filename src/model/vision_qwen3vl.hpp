@@ -37,6 +37,12 @@ struct QwenImageRows {
   int grid_w = 0, grid_h = 0;
 };
 
+// The same on the host (the engine takes an image's rows from host memory): fp32 [grid_w * grid_h][n_embd].
+struct QwenHostRows {
+  std::vector<float> rows;
+  int grid_w = 0, grid_h = 0;
+};
+
 struct QwenVisionOptions {
   bool reference = false;  // fp32 on the reference kernels, all weights on the card as stored
   bool resident = false;   // fast path: every layer's weights on the card (no streaming from host memory)
@@ -66,6 +72,17 @@ class VisionQwen3VL {
   // rows (the rows themselves, which the caller owns, excluded); card_bytes(tokens) is what the class holds while
   // encoding such an image; bytes() what it holds now; release() frees the staging and the activations.
   void reserve(int tokens);
+  // Encoding in memory someone else owns (the engine's idle step buffers, as Inkling's tower does, DECISIONS 2026-11-25): the activations, the
+  // two weight staging slots and the rows go into `regions` (device memory, each buffer in the first region with room, 4 KiB aligned),
+  // idle while an encode runs, `drain` called before each encode (the owner's queue finished). The card then holds only the small
+  // vectors and the patch kernel (~3 MiB). Streaming fast path only; encode() then returns rows that point into the workspace (valid until it
+  // is used again): encode_host() copies them out. Must be called before the first encode.
+  void use_workspace(std::vector<std::pair<void*, size_t>> regions, std::function<void()> drain);
+  // Bytes of workspace an encode of `tokens` output rows needs in the best case (the sum of its buffers), and whether it fits the regions given.
+  uint64_t workspace_bytes(int tokens) const;
+  bool fits(int tokens);
+  // Decode, prepare and encode, the rows copied to the host.
+  QwenHostRows encode_host(std::span<const uint8_t> bytes, const image::QwenSpec& spec);
   // Runs one synthetic image of `tokens` output rows through the encoder and drops the rows, so that the driver's scratch space for
   // its kernels exists before anything reads the card's free memory (reserve() first; the rows are not kept).
   void warm(int tokens);
@@ -96,6 +113,7 @@ class VisionQwen3VL {
   QwenImageRows encode_ref(const image::Rgb& picture);
   QwenImageRows encode_fast(const image::Rgb& picture);
   bool load_fast(const gguf::File& f);
+  bool place_workspace(int64_t n_patches, bool apply);
   void ensure(int64_t n_patches);
   void free_activations();
   uint64_t activation_bytes(int64_t n_patches) const;

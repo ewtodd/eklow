@@ -54,7 +54,7 @@ VisionQwen3VL::~VisionQwen3VL() {
   if (fast_) {
     free_activations();
     for (auto* s : fast_->stage)
-      if (s) sycl::free(s, q_);
+      if (s && fast_->ws.empty()) sycl::free(s, q_);
     for (auto& u : fast_->units)
       if (u.blob) sycl::free(u.blob, q_);
     xmx::free_weight(q_, fast_->patch_w);
@@ -234,6 +234,16 @@ uint64_t VisionQwen3VL::card_bytes(int tokens) const {
 void VisionQwen3VL::free_activations() {
   Fast& F = *fast_;
   q_.wait();
+  if (!F.ws.empty()) {  // the workspace's memory is its owner's
+    F.x = F.wide = nullptr;
+    F.act_main = F.act_ffn = F.qt = F.kt = F.vt = nullptr;
+    F.small = nullptr, F.rgb = nullptr;
+    F.out_buf.reset();
+    F.att = vattn::Scratch{};
+    F.n_cap = 0;
+    held_ = 0;
+    return;
+  }
   for (void* p : {static_cast<void*>(F.x), static_cast<void*>(F.wide), static_cast<void*>(F.act_main), static_cast<void*>(F.act_ffn),
                   static_cast<void*>(F.qt), static_cast<void*>(F.kt), static_cast<void*>(F.vt), static_cast<void*>(F.small), static_cast<void*>(F.rgb)})
     if (p) sycl::free(p, q_);
@@ -251,7 +261,10 @@ void VisionQwen3VL::release() {
   if (!fast_) return;
   free_activations();
   for (auto*& s : fast_->stage)
-    if (s) sycl::free(s, q_), s = nullptr;
+    if (s) {
+      if (fast_->ws.empty()) sycl::free(s, q_);
+      s = nullptr;
+    }
 }
 
 void VisionQwen3VL::ensure(int64_t n) {
@@ -313,6 +326,7 @@ void VisionQwen3VL::ensure(int64_t n) {
 void VisionQwen3VL::reserve(int tokens) {
   if (reference_) return;
   std::lock_guard lock(mu_);
+  if (!fast_->ws.empty()) return;
   ensure(int64_t(tokens) * merge_ * merge_);
 }
 
@@ -339,7 +353,18 @@ QwenImageRows VisionQwen3VL::encode_fast(const image::Rgb& pic) {
   const int side = int(std::lround(std::sqrt(double(n_pos_))));
   const int64_t chunk = round_up((n + (n + kRows - 1) / kRows - 1) / ((n + kRows - 1) / kRows), 256);
   const int64_t chunk_m = round_up((n_out + (n_out + kRows - 1) / kRows - 1) / ((n_out + kRows - 1) / kRows), 256);
-  ensure(n);
+  if (!F.ws.empty()) {
+    if (!place_workspace(n, true)) throw std::invalid_argument("vision encoder: the image does not fit the workspace");
+    if (F.drain) F.drain();
+    // as ensure() leaves them: the attention operands' padding zero, the scratch zero
+    q_.memset(F.qt, 0, size_t(H * R * Dp) * 2);
+    q_.memset(F.kt, 0, size_t(H * R * Dp) * 2);
+    q_.memset(F.vt, 0, size_t(H * R * Dp) * 2);
+    q_.memset(F.att.p, 0, F.att.p_halves * sizeof(sycl::half));
+    q_.memset(F.att.stat, 0, F.att.stat_floats * sizeof(float));
+  } else {
+    ensure(n);
+  }
   const sycl::context ctx = q_.get_context();
   static const char* pe = std::getenv("EKLOW_VISION_PROFILE");
   static const bool profile = pe && pe[0] != 'h', host_prof = pe && pe[0] == 'h';
@@ -657,6 +682,95 @@ QwenImageRows VisionQwen3VL::encode_fast(const image::Rgb& pic) {
                  std::chrono::duration<double, std::milli>(t_end - t_begin).count());
   }
   return {{out, n_out, n_out_}, int(oxm), int(oym)};
+}
+
+}  // namespace eklow::model
+
+namespace eklow::model {
+
+// ---- the workspace -----------------------------------------------------------------------------------------------------------
+// The buffers an encode of n patches uses (as ensure() allocates them, and the two weight staging slots and the rows), largest first, each
+// into the first region with room (4 KiB aligned): the engine's step buffers, idle while an encode runs (as VisionInkling2V's).
+bool VisionQwen3VL::place_workspace(int64_t n, bool apply) {
+  Fast& F = *fast_;
+  const int64_t R = vattn::rows_padded(n), E = n_embd_, H = n_head_;
+  const int64_t wide = std::max(kRows * 3 * E, kRows * (F.Fp + E));
+  const int64_t rot_half = (d_head_ / 2) / 2;
+  const vattn::ScratchSizes ss = vattn::scratch_sizes(R, F.Dp, H);
+  const size_t out_floats = size_t(n / 4 + 1) * size_t(n_out_);
+  struct Item {
+    uint64_t bytes;
+    std::function<void(uint8_t*)> set;
+  };
+  auto as = [](auto*& p) { return [&p](uint8_t* a) { p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(a); }; };
+  std::vector<Item> items = {
+      {uint64_t(R * E) * 4, as(F.x)},
+      {uint64_t(wide) * 4, as(F.wide)},
+      {uint64_t(R * E) * 2, as(F.act_main)},
+      {uint64_t(kRows * F.Kp) * 2, as(F.act_ffn)},
+      {uint64_t(H * R * F.Dp) * 2, as(F.qt)},
+      {uint64_t(H * R * F.Dp) * 2, as(F.kt)},
+      {uint64_t(H * R * F.Dp) * 2, as(F.vt)},
+      {uint64_t(n_pos_ * E + 2 * n * rot_half) * 4, as(F.small)},
+      {uint64_t(n * patch_ * patch_ * 3), as(F.rgb)},
+      {uint64_t(ss.p_halves) * 2, as(F.att.p)},
+      {uint64_t(ss.stat_floats) * 4, as(F.att.stat)},
+      {uint64_t(out_floats) * 4, [&F](uint8_t* a) { F.out_buf = std::shared_ptr<float>(reinterpret_cast<float*>(a), [](float*) {}); }},
+  };
+  for (int i = 0; i < Fast::kStages; ++i) items.push_back({F.blob_bytes, [&F, i](uint8_t* a) { F.stage[i] = a; }});
+  std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.bytes > b.bytes; });
+  std::vector<uint64_t> used(F.ws.size(), 0);
+  std::vector<uint8_t*> at;
+  for (const Item& it : items) {
+    size_t r = 0;
+    for (; r < F.ws.size() && used[r] + it.bytes > F.ws[r].second; ++r) {
+    }
+    if (r == F.ws.size()) return false;
+    at.push_back(static_cast<uint8_t*>(F.ws[r].first) + used[r]);
+    used[r] = (used[r] + it.bytes + 4095) / 4096 * 4096;
+  }
+  if (apply) {
+    for (size_t i = 0; i < items.size(); ++i) items[i].set(at[i]);
+    F.att.p_halves = ss.p_halves, F.att.stat_floats = ss.stat_floats;
+    F.wide_floats = wide;
+    F.out_floats = out_floats;
+    F.n_cap = n;
+    held_ = 0;
+  }
+  return true;
+}
+
+void VisionQwen3VL::use_workspace(std::vector<std::pair<void*, size_t>> regions, std::function<void()> drain) {
+  std::lock_guard lock(mu_);
+  if (reference_ || !fast_ || resident_) throw std::runtime_error("vision encoder: a workspace needs the streaming fast path");
+  if (fast_->n_cap || fast_->stage[0]) throw std::runtime_error("vision encoder: the encoder has buffers of its own already");
+  fast_->ws = std::move(regions);
+  fast_->drain = std::move(drain);
+}
+
+uint64_t VisionQwen3VL::workspace_bytes(int tokens) const {
+  const Fast& F = *fast_;
+  const int64_t n = int64_t(tokens) * merge_ * merge_;
+  const int64_t R = vattn::rows_padded(n), E = n_embd_, H = n_head_;
+  const vattn::ScratchSizes ss = vattn::scratch_sizes(R, F.Dp, H);
+  const int64_t wide = std::max(kRows * 3 * E, kRows * (F.Fp + E)), rot_half = (d_head_ / 2) / 2;
+  return uint64_t(R * E) * 4 + uint64_t(wide) * 4 + uint64_t(R * E) * 2 + uint64_t(kRows * F.Kp) * 2 + 3 * uint64_t(H * R * F.Dp) * 2 +
+         uint64_t(n_pos_ * E + 2 * n * rot_half) * 4 + uint64_t(n * patch_ * patch_ * 3) + uint64_t(ss.p_halves) * 2 + uint64_t(ss.stat_floats) * 4 +
+         uint64_t(size_t(n / 4 + 1) * size_t(n_out_)) * 4 + uint64_t(Fast::kStages) * F.blob_bytes;
+}
+
+bool VisionQwen3VL::fits(int tokens) {
+  if (!fast_ || fast_->ws.empty()) return true;
+  return place_workspace(int64_t(tokens) * merge_ * merge_, false);
+}
+
+QwenHostRows VisionQwen3VL::encode_host(std::span<const uint8_t> bytes, const image::QwenSpec& spec) {
+  QwenImageRows r = encode(bytes, spec);
+  QwenHostRows h;
+  h.grid_w = r.grid_w, h.grid_h = r.grid_h;
+  h.rows.resize(size_t(r.rows.n * r.rows.dim));
+  q_.memcpy(h.rows.data(), r.rows.data.get(), h.rows.size() * sizeof(float)).wait();
+  return h;
 }
 
 }  // namespace eklow::model

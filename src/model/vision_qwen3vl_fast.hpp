@@ -68,6 +68,8 @@ struct VisionQwen3VL::Fast {
   float* small = nullptr;            // per-image: position table and RoPE angles
   uint8_t* rgb = nullptr;            // per-image: the pixels
   std::shared_ptr<float> out_buf;    // per-image: the rows, handed out while no caller holds the last ones
+  std::vector<std::pair<void*, size_t>> ws;  // use_workspace: regions the activations, the staging and the rows are placed in
+  std::function<void()> drain;
   size_t out_floats = 0;
   int64_t wide_floats = 0;
   uint64_t held() const { return stage[0] ? uint64_t(kStages) * blob_bytes : 0; }

@@ -28,6 +28,7 @@ int main(int argc, char** argv) {
   std::vector<std::string> images, prefixes{"patch_bias", "inp_pos_emb", "layer_out-", "embeddings"};
   int max_tokens = 1024, min_tokens = 8, runs = 1;
   bool ref = false, resident = false, prepared_only = false;
+  std::vector<double> ws_mib;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -45,6 +46,13 @@ int main(int argc, char** argv) {
         e = s.find(',', b);
         if (e == std::string::npos) e = s.size();
         prefixes.push_back(s.substr(b, e - b));
+      }
+    } else if (a == "--workspace") {  // regions of the given sizes (MiB), as the engine's idle step buffers would be
+      std::string s = next();
+      for (size_t b = 0, e; b <= s.size(); b = e + 1) {
+        e = s.find(',', b);
+        if (e == std::string::npos) e = s.size();
+        ws_mib.push_back(std::atof(s.substr(b, e - b).c_str()));
       }
     } else if (a == "--ref") ref = true;
     else if (a == "--resident") resident = true;
@@ -68,6 +76,18 @@ int main(int argc, char** argv) {
     model::VisionQwen3VL v(q, f, model::QwenVisionOptions{ref, resident});
     std::printf("%s path%s, card bytes at rest: %.1f MiB; reserve(%d) would hold %.1f MiB\n", v.reference() ? "reference" : "fast",
                 v.resident() ? " (resident weights)" : "", double(v.bytes()) / 1048576.0, max_tokens, double(v.card_bytes(max_tokens)) / 1048576.0);
+    if (!ws_mib.empty()) {
+      std::vector<std::pair<void*, size_t>> regions;
+      for (double m : ws_mib) {
+        const size_t b = size_t(m * 1048576.0);
+        void* p = sycl::malloc_device(b, q);
+        if (!p) throw std::runtime_error("out of device memory for the workspace");
+        regions.push_back({p, b});
+      }
+      v.use_workspace(regions, [&q] { q.wait(); });
+      std::printf("workspace: %zu regions, an encode of %d tokens needs %.1f MiB of buffers (fits: %s)\n", regions.size(), max_tokens,
+                  double(v.workspace_bytes(max_tokens)) / 1048576.0, v.fits(max_tokens) ? "yes" : "no");
+    }
     const image::QwenSpec spec = v.spec(max_tokens, min_tokens);
     if (!taps.empty())
       v.set_tap([&](std::string_view name, const float* dev, int64_t rows, int64_t dim) {

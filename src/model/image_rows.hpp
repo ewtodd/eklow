@@ -63,6 +63,12 @@ inline int64_t mrope_positions(int64_t start_pos, int64_t n, int64_t rope_delta,
   return delta;
 }
 
+// The rope_delta after a chunk of `images` spans (what mrope_positions returns), without the positions.
+inline int64_t rope_delta_after(int64_t rope_delta, const std::vector<ImageRows>& images) {
+  for (const ImageRows& im : images) rope_delta += im.n - im.n_pos();
+  return rope_delta;
+}
+
 // Prompt ids with one image pad (<|image_pad|>, 248056) between <|vision_start|> and <|vision_end|> for each image (what the
 // chat template renders; llama-server's rendering has its media marker there and mtmd puts <|vision_start|>, the rows and
 // <|vision_end|> in its place: the same ids) to the ids the engine takes: each pad repeated for the image's rows. `grids` is
