@@ -1128,18 +1128,30 @@ struct AttnX {
 };
 
 sycl::event merge_x(sycl::queue& q, const float* gate, int64_t grs, int64_t ghs, const float* pm, const float* pl, const float* po, int R, int S, float* att) {
-  return q.parallel_for(sycl::nd_range<1>(size_t(R) * kHeads * kDim, kDim), [=](sycl::nd_item<1> it) {
-    const int64_t rh = int64_t(it.get_group(0));
-    const int d = int(it.get_local_id(0));
-    float M = -INFINITY;
-    for (int s = 0; s < S; ++s) M = sycl::fmax(M, pm[rh * S + s]);
-    float L = 0, o = 0;
-    for (int s = 0; s < S; ++s) {
-      const float w = sycl::exp(pm[rh * S + s] - M);
-      L += w * pl[rh * S + s];
-      o += w * po[(rh * S + s) * kDim + d];
-    }
-    att[rh * kDim + d] = o / L * sigmoidf(gate[(rh / kHeads) * grs + (rh % kHeads) * ghs + d]);
+  return q.submit([&](sycl::handler& h) {
+    sycl::local_accessor<float, 1> wts(sycl::range<1>(kMaxSplits), h);
+    h.parallel_for(sycl::nd_range<1>(size_t(R) * kHeads * kDim, kDim), [=](sycl::nd_item<1> it) {
+      const auto grp = it.get_group();
+      const int64_t rh = int64_t(it.get_group(0));
+      const int d = int(it.get_local_id(0));
+      // the splits' weights, once a head: exp(m_s - M) with M the largest maximum; the sum of weights times l
+      const float ms = d < S ? pm[rh * S + d] : -INFINITY;
+      const float M = sycl::reduce_over_group(grp, ms, sycl::maximum<float>());
+      const float w = d < S ? sycl::exp(ms - M) : 0.0f;
+      if (d < S) wts[d] = w;
+      const float L = sycl::reduce_over_group(grp, d < S ? w * pl[rh * S + d] : 0.0f, sycl::plus<float>());
+      sycl::group_barrier(grp);
+      float o0 = 0, o1 = 0, o2 = 0, o3 = 0;
+      int s = 0;
+      for (; s + 4 <= S; s += 4) {
+        o0 += wts[s] * po[(rh * S + s) * kDim + d];
+        o1 += wts[s + 1] * po[(rh * S + s + 1) * kDim + d];
+        o2 += wts[s + 2] * po[(rh * S + s + 2) * kDim + d];
+        o3 += wts[s + 3] * po[(rh * S + s + 3) * kDim + d];
+      }
+      for (; s < S; ++s) o0 += wts[s] * po[(rh * S + s) * kDim + d];
+      att[rh * kDim + d] = ((o0 + o1) + (o2 + o3)) / L * sigmoidf(gate[(rh / kHeads) * grs + (rh % kHeads) * ghs + d]);
+    });
   });
 }
 }  // namespace
