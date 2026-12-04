@@ -145,7 +145,7 @@ struct Rig {
   HostPool host;
   std::vector<int32_t> ptab;
   int32_t* d_ptab = nullptr;
-  float* pooled = nullptr;
+  sycl::half* pooled = nullptr;
   Indexer idx;
   Rig(sycl::queue& q_, const Layer& l, int pages_, uint64_t seed) : q(q_), L(l), pages(pages_) {
     w.q_norm = dev_copy(q, L.qn);
@@ -159,8 +159,8 @@ struct Rig {
     std::mt19937_64 g(seed);
     std::shuffle(ptab.begin(), ptab.end(), g);  // a sequence's logical block b is some page
     d_ptab = dev_copy(q, ptab);
-    pooled = sycl::malloc_device<float>(size_t(pages) * 128, q);
-    q.memset(pooled, 0, size_t(pages) * 128 * 4).wait();
+    pooled = sycl::malloc_device<sycl::half>(size_t(pages) * 128, q);
+    q.memset(pooled, 0, size_t(pages) * 128 * 2).wait();
     idx = alloc_indexer(q, pooled);
   }
 };
@@ -256,7 +256,9 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
       const float amp = nd(g);
       for (int i = 0; i < 128; ++i) pk[size_t(rig.ptab[size_t(b)]) * 128 + size_t(i)] = nd(g) + 1.5f * amp * dir[size_t(i)];
     }
-    q.memcpy(rig.pooled, pk.data(), pk.size() * 4).wait();
+    std::vector<uint16_t> pkh(pk.size());
+    for (size_t i = 0; i < pk.size(); ++i) pkh[i] = float_to_half_bits(pk[i]);
+    q.memcpy(rig.pooled, pkh.data(), pkh.size() * 2).wait();
   }
   const int64_t pos0 = depth;
   const int total = steps + 5;
@@ -490,7 +492,9 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
     ok &= std::sqrt(se / sr) < 1e-5;
   }
   // pooled keys
-  auto pooled_h = host_copy(q, rig.pooled, size_t(rig.pages) * 128);
+  auto pooled_bits = host_copy(q, reinterpret_cast<const uint16_t*>(rig.pooled), size_t(rig.pages) * 128);
+  std::vector<float> pooled_h(pooled_bits.size());
+  for (size_t i = 0; i < pooled_bits.size(); ++i) pooled_h[i] = half_bits_to_float(pooled_bits[i]);
   std::vector<float> ref_pooled(size_t((pos0 + R + decode_steps) / 4 + 1) * 128, 0.f);
   const int nb_filled = (pos0 + R) / 4;
   {
@@ -506,14 +510,14 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
       }
       rms_ref(m, L.ikn.data(), 128);
       rope_ref(m, 4.0 * b);
-      std::memcpy(&ref_pooled[size_t(b) * 128], m, 512);
+      for (int i = 0; i < 128; ++i) ref_pooled[size_t(b) * 128 + i] = pooled_h[size_t(rig.ptab[size_t(b)]) * 128 + i];  // the kernel's fp16 key: the scores are held to it
       for (int i = 0; i < 128; ++i) {
         const double e = double(pooled_h[size_t(rig.ptab[size_t(b)]) * 128 + i]) - m[i];
         se += e * e, sr += double(m[i]) * m[i];
       }
     }
     std::printf("  pooled keys (%d blocks): rms err/rms ref %.2e\n", nb_filled, std::sqrt(se / sr));
-    ok &= std::sqrt(se / sr) < 1e-5;
+    ok &= std::sqrt(se / sr) < 1e-3;
   }
   // scores and the selection, for a spread of queries
   {

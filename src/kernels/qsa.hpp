@@ -6,7 +6,7 @@
 // What lives where (DECISIONS 2026-12-03):
 //   host (pinned)  the K/V of every cell, int8 with an fp16 scale per 64 values: one 4,224-byte PAGE a block of 4 cells,
 //                  per layer, in one pool the sequences share (a sequence's logical block b is page ptab[b])
-//   card           the pooled indexer keys (fp32 [pages][128], indexed by page, so sequences share them too), the 4 raw keys of
+//   card           the pooled indexer keys (fp16 [pages][128], indexed by page, so sequences share them too), the 4 raw keys of
 //                  the block in progress, and a CACHE of pages per (layer, sequence): the blocks a decode step picks are looked
 //                  up there and only the missing ones cross PCIe (one work-group a block, reading host memory as kvgather does)
 //
@@ -96,13 +96,13 @@ void reset_cache(sycl::queue& q, Cache& c);
 void free_cache(sycl::queue& q, Cache& c);
 
 // The card-side indexer state of one (layer, sequence): the 4 raw keys of the block in progress, by position % 4.
-// The pooled keys are the layer's, indexed by page (`pooled` of `pages` rows of 128 fp32).
+// The pooled keys are the layer's, indexed by page (`pooled` of `pages` rows of 128 fp16).
 struct Indexer {
   float* ring = nullptr;      // [4][128]
-  float* pooled = nullptr;    // [pages][128]
+  sycl::half* pooled = nullptr;  // [pages][128] fp16
   int32_t* ring_pos = nullptr;  // [3]: the M-RoPE position (t, row, column) of the first member of the block in progress (RPos calls only)
 };
-Indexer alloc_indexer(sycl::queue& q, float* pooled_shared);  // only the ring; the pooled array is the layer's, shared
+Indexer alloc_indexer(sycl::queue& q, sycl::half* pooled_shared);  // only the ring; the pooled array is the layer's, shared
 void free_indexer(sycl::queue& q, Indexer& i);
 
 // Where a call's K/V go besides the host: the cache (slot = map[block], skipped when -1) or a stage (identity slots).

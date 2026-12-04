@@ -48,7 +48,7 @@ struct LayerState {
   Weights w;
   xmx::Weight idx_q, idx_k;  // F16 tiles: 2048 -> 512 and 2048 -> 128
   HostPool host;
-  float* pooled = nullptr;   // [pages][128]
+  sycl::half* pooled = nullptr;  // [pages][128] fp16
   std::vector<Cache> cache;  // per slot
   std::vector<Indexer> idx;  // per slot
   std::vector<int32_t> step; // per slot
@@ -78,9 +78,9 @@ class Qsa final : public Extras {
         s.idx_q = bf16_matrix(q, need(m, b + "indexer.q_proj.weight"));
         s.idx_k = bf16_matrix(q, need(m, b + "indexer.k_proj.weight"));
         s.host = alloc_host_pool(q, pages_);
-        s.pooled = sycl::malloc_device<float>(size_t(pages_) * kIdxDim, q);
+        s.pooled = sycl::malloc_device<sycl::half>(size_t(pages_) * kIdxDim, q);
         if (!s.pooled) throw std::runtime_error("qwen4 qsa extras: out of device memory for the pooled keys");
-        q.memset(s.pooled, 0, size_t(pages_) * kIdxDim * 4);
+        q.memset(s.pooled, 0, size_t(pages_) * kIdxDim * 2);
         for (int sl = 0; sl < c.n_slots; ++sl) {
           s.cache.push_back(alloc_cache(q, c.cache_blocks, max_blocks_));
           reset_cache(q, s.cache.back());
@@ -379,10 +379,15 @@ class Qsa final : public Extras {
         keep_raw_keys(L, ch, rows);
         for (int64_t b0 = 0; b0 < ch.n; b0 += kBatch) {
           const int nb = int(std::min<int64_t>(kBatch, ch.n - b0));
-          std::vector<int32_t> ts(static_cast<size_t>(nb)), tc(static_cast<size_t>(nb));
-          for (int i = 0; i < nb; ++i) ts[size_t(i)] = int32_t((pos0 + b0 + i) / kBlock), tc[size_t(i)] = int32_t((pos0 + b0 + i + 1) % kBlock);
-          q.memcpy(ts_, ts.data(), size_t(nb) * 4);
-          q.memcpy(tc_, tc.data(), size_t(nb) * 4);
+          {  // the rows' tail blocks (a block of the chunk: the stage's slot is the block) and valid cells, on the card
+            int32_t *ts = ts_, *tc = tc_;
+            const int64_t p0 = pos0 + b0;
+            q.parallel_for(sycl::range<1>(size_t(nb)), [=](sycl::id<1> id) {
+              const int64_t p = p0 + int64_t(id[0]);
+              ts[id[0]] = int32_t(p / kBlock);
+              tc[id[0]] = int32_t((p + 1) % kBlock);
+            });
+          }
           idx_scores(q, L.w, rope_, qraw_ + (ch.row0 + b0) * 512, pos0 + b0, nb, ptab, idx, scores_, stride_, RPos{rows.rpos_dev + ch.row0 + b0, rows.n});
           select(q, scores_, stride_, pos0 + b0, nb, sel_, nsel_);
           Picks pk{sel_, kTop, nsel_, ts_, tc_};
