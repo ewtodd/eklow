@@ -266,6 +266,7 @@ class Engine {
   // Decode optimizations (qwen4/opt-decode), each switchable for interleaved A/B runs (EKLOW_Q4_OPT="-name,+name" at construction, or set_opt).
   struct Opt {
     bool hc_fuse = true;       // the combine folded into the next hyper-connection mix (steps of up to 16 rows)
+    bool hc_prefill_fuse = true;  // the same at prefill rows (needs the MTP buffers)
     bool shared_early = true;  // the shared expert queued before the host waits for the cold experts' rows
     bool q8_threads = true;    // one-row Q8_0 GEMVs with 16,384 threads, not 4,096 (xmx::g_q8_threads1; process-wide)
     bool route_pack = true;    // the routing and the cold path's host copies in one launch

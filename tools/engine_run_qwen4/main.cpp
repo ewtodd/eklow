@@ -658,6 +658,7 @@ int main(int argc, char** argv) {
         engine::qwen4::Engine::Opt on = eng.opt(), off = on;
         for (const std::string& n : split_csv(ab_opts)) {
           if (n == "hc_fuse") on.hc_fuse = true, off.hc_fuse = false;
+          else if (n == "hc_prefill_fuse") on.hc_prefill_fuse = true, off.hc_prefill_fuse = false;
           else if (n == "shared_early") on.shared_early = true, off.shared_early = false;
           else if (n == "q8_threads") on.q8_threads = true, off.q8_threads = false;
           else if (n == "route_pack") on.route_pack = true, off.route_pack = false;

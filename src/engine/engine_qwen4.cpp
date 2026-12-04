@@ -270,6 +270,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
       const bool on = t[0] != '-';
       const std::string n = (t[0] == '-' || t[0] == '+') ? t.substr(1) : t;
       if (n == "hc_fuse") opt_.hc_fuse = on;
+      else if (n == "hc_prefill_fuse") opt_.hc_prefill_fuse = on;
       else if (n == "shared_early") opt_.shared_early = on;
       else if (n == "q8_threads") opt_.q8_threads = on;
       else if (n == "route_pack") opt_.route_pack = on;
@@ -716,9 +717,12 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   const auto t_work0 = std::chrono::steady_clock::now();
   // Decode-sized steps fold each block's combine into the next mix (hc_mix_fused): the streams ping-pong between x_ and xalt_, `pend` is the
   // block (with inj_) whose combine into xc is still to do. Dumps, teachers and taps want every combine as a stage of its own.
-  const bool fuse = opt_.hc_fuse && T <= kFuseRows && !dump && !teacher && !tap_ && extras_->hc_fused();
+  // Prefill chunks too (opt hc_prefill_fuse), with the MTP draft's idle buffer mh_ as the second stream buffer (a step has no draft pass inside it): the combine pass over
+  // the streams (0.7 ms a call at 4,096 rows) goes into the mix's first kernel (+0.34 ms there).
+  float* const alt = T <= kFuseRows ? xalt_ : (opt_.hc_prefill_fuse && c_.mtp && T * HCD <= c_.max_batch * HCD ? mh_ : nullptr);
+  const bool fuse = opt_.hc_fuse && alt && !dump && !teacher && !tap_ && extras_->hc_fused();
   float* xc = x_;
-  float* xo = xalt_;
+  float* xo = alt;
   const float* pend = nullptr;
   auto mixin = [&](int il, bool ffn) {
     if (fuse && pend) {

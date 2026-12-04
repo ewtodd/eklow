@@ -117,11 +117,11 @@ void matmul_q6(sycl::queue& q, const Q6& w, const float* x, int64_t rows, float*
 }
 
 void matmul_f32(sycl::queue& q, const float* w, int64_t n, int64_t k, const float* x, int64_t n_tok, float* out) {
-  constexpr int kTok = 4, kChunk = 256;  // tokens per work-group; floats of K per staged chunk
+  constexpr int kTok = 16, kChunk = 256;  // tokens per work-group (4 read each weight row four times as often: 2.0 ms for the router at 4,096 tokens); floats of K per staged chunk
   if (k % 4 || n > 256 || n % 32) throw std::runtime_error("fast::matmul_f32: unsupported shape");
   const int32_t K = int32_t(k), N = int32_t(n), M = int32_t(n_tok);
   const int32_t groups = (M + kTok - 1) / kTok;
-  // One work-group per 4 tokens, one work-item per output column: the tokens' chunk of K is staged in
+  // One work-group per 16 tokens, one work-item per output column: the tokens' chunk of K is staged in
   // shared memory and read by all the columns, each item reading its weight row in float4s.
   q.submit([&](sycl::handler& h) {
     sycl::local_accessor<float, 1> xs(sycl::range<1>(kTok * kChunk), h);
