@@ -268,6 +268,9 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   act_ssm_ = xmx::alloc_activations(q_, B, INNER);
   act_sh_ = xmx::alloc_activations(q_, B, cfg_.n_ff_shexp);
   moe_scratch_ = moe::reserve(q_, B, cfg_.n_expert_used, E, cfg_.n_ff_exp);
+  if (const char* s = std::getenv("EKLOW_COLD_STAGE")) stage_cold_ = std::atoi(s) != 0;
+  if (const char* s = std::getenv("EKLOW_COLD_CARD_MIN")) cold_card_min_ = std::atoll(s);
+  if (c_.max_batch <= cold_card_min_) stage_cold_ = false;  // no step would use it
   place_experts(m);
   if (n_cold_ > 0) {
     const int64_t NU = cfg_.n_expert_used;
@@ -282,6 +285,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
 }
 
 Engine::~Engine() {
+  if (staged_.valid()) staged_.wait();
   q_.wait();
   snaps_.clear();  // their pages go back to the Extras
   for (auto& L : layers_)
@@ -352,8 +356,14 @@ void Engine::place_experts(const model::Qwen4Model& m) {
   const uint64_t keep = c_.card_margin_bytes + c_.card_reserve_bytes;
   auto per = [&](int l) { return moe::expert_card_bytes(src[size_t(l)].g->type, src[size_t(l)].d->type, E, F) + 4096; };
   std::vector<std::vector<bool>> hot(size_t(NL), std::vector<bool>(size_t(NE), false));
-  {
-    uint64_t budget = free_mem > keep ? free_mem - keep : 0;
+  // With prefill's cold staging, two regions for the largest cold set and the stager's ring come out of the same memory, and the cold set's
+  // size depends on the placement: grow the reserve until the placement it allows needs no more.
+  uint64_t stage = 0, ring = 0;
+  if (stage_cold_)
+    for (const Src& s : src) ring = std::max(ring, uint64_t(kStageGroup) * kStageRing * (s.gs + s.us + s.ds + 1024));
+  for (int round = 0; round < 8; ++round) {
+    for (auto& row : hot) std::fill(row.begin(), row.end(), false);
+    uint64_t budget = free_mem > keep + 2 * stage + ring ? free_mem - keep - 2 * stage - ring : 0;
     std::vector<int64_t> placed(size_t(NL), 0);
     for (const Cand& c : cand) {
       if (c_.experts_per_layer >= 0 && c_.expert_profile.empty() && placed[size_t(c.layer)] >= c_.experts_per_layer) continue;
@@ -364,6 +374,11 @@ void Engine::place_experts(const model::Qwen4Model& m) {
       hot[size_t(c.layer)][size_t(c.expert)] = true;
       ++placed[size_t(c.layer)];
     }
+    if (!stage_cold_) break;
+    uint64_t need = 0;
+    for (int l = 0; l < int(NLp); ++l) need = std::max(need, uint64_t(std::count(hot[size_t(l)].begin(), hot[size_t(l)].end(), false)) * per(l) + (1 << 20));
+    if (need <= stage) break;
+    stage = need;
   }
   for (int l = 0; l < NL; ++l) {
     Layer& L = layers_[size_t(l)];
@@ -399,6 +414,40 @@ void Engine::place_experts(const model::Qwen4Model& m) {
       for (uint64_t o = 0; o < sr.us; o += 4096) sink ^= r.up[o];
       for (uint64_t o = 0; o < sr.ds; o += 4096) sink ^= r.dn[o];
       host_expert_bytes_ += sr.gs + sr.us + sr.ds;
+    }
+    // the cold set's layout, and its sources in the GGUF's mapping, for prefill steps that run the cold experts on the card
+    if (stage_cold_ && l < int(NLp) && !L.cold_ref.empty()) {
+      std::vector<bool> cold(static_cast<size_t>(NE));
+      for (int64_t e = 0; e < NE; ++e) cold[size_t(e)] = !hot[size_t(l)][size_t(e)];
+      L.gate_w = ref::Weight{sr.g->type, E, F, sr.g->data, sr.gs / uint64_t(F)};
+      L.down_w = ref::Weight{sr.d->type, F, E, sr.d->data, sr.ds / uint64_t(E)};
+      L.gate_stride = sr.gs, L.down_stride = sr.ds;
+      if (sr.us != sr.gs) throw std::runtime_error("qwen4 engine: gate and up experts of different sizes");
+      L.cold_set = moe::plan_split(q_, L.gate_w, ref::Weight{sr.u->type, E, F, sr.u->data, sr.us / uint64_t(F)}, L.down_w, NE, cold);
+      L.cold_slot_host = sycl::malloc_host<int32_t>(size_t(NE), q_);
+      if (!L.cold_slot_host) throw std::runtime_error("qwen4 engine: out of pinned host memory");
+      owned_.push_back(L.cold_slot_host);
+      int32_t rank = 0;
+      for (int64_t e = 0; e < NE; ++e) {
+        L.cold_slot_host[e] = cold[size_t(e)] ? rank++ : -1;
+        if (cold[size_t(e)]) L.cold_src.push_back({sr.g->data + uint64_t(e) * sr.gs, sr.u->data + uint64_t(e) * sr.us, sr.d->data + uint64_t(e) * sr.ds});
+      }
+    }
+  }
+  if (stage_cold_) {
+    uint64_t region = 0, mg = 0, md = 0;
+    for (const Layer& L : layers_)
+      if (L.cold_set.bytes) region = std::max(region, L.cold_set.bytes), mg = std::max(mg, 2 * L.gate_stride), md = std::max(md, L.down_stride);
+    if (region > 0) {
+      for (auto& s : staging_) {
+        s = sycl::malloc_device<uint8_t>(region, q_);
+        if (!s) throw std::runtime_error("qwen4 engine: out of device memory for the cold experts' staging regions");
+        owned_.push_back(s);
+      }
+      copy_ = std::make_unique<rt::CopyEngine>(q_);
+      stager_ = std::make_unique<moe::ColdStager>(q_, *copy_, mg, md, kStageGroup, kStageRing);
+    } else {
+      stage_cold_ = false;
     }
   }
   if (std::getenv("EKLOW_PLACEMENT_LOG")) {
@@ -646,6 +695,21 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   };
   mark("embed");
   const auto t_work0 = std::chrono::steady_clock::now();
+  // Prefill's cold sets on the card: the first cold layer's set is staged now, each one's successor while it runs (start_stage)
+  const bool card_cold = stage_cold_ && T > cold_card_min_;
+  int cur_b = 0;
+  auto start_stage = [&](int from, int b) {
+    for (int l2 = from; l2 < NL; ++l2) {
+      const Layer& S = layers_[size_t(l2)];
+      if (S.cold_set.bytes == 0) continue;
+      const sycl::event free_ev = used_[b];
+      staged_ = std::async(std::launch::async, [this, &S, b, free_ev] {
+        return stager_->stage(S.cold_set, staging_[b], S.gate_w, S.down_w, S.gate_stride, S.down_stride, S.cold_src, S.cold_slot_host, free_ev);
+      });
+      return;
+    }
+  };
+  if (card_cold) start_stage(0, 0);
   for (int il = 0; il < NL; ++il) {
     const Layer& L = layers_[size_t(il)];
     // ---- the token mixer
@@ -719,12 +783,27 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       q_.memcpy(h.data(), ids_, h.size() * 4).wait();
       dump->put(nm("ffn_moe_topk", il), std::vector<float>(h.begin(), h.end()), {NU, T});
     }
-    // experts: the cold ones on the host while the card runs the hot ones
-    const bool cold_cpu = !L.cold_ref.empty();
+    // experts: the cold ones on the host while the card runs the hot ones, or (a long step) the cold set copied onto the card a layer ahead and run there
+    const bool cold_card = card_cold && L.cold_set.bytes > 0;
+    const bool cold_cpu = !L.cold_ref.empty() && !cold_card;
     sycl::event packed;
     if (cold_cpu) packed = ik::pack_host(q_, ids_, wts_, cur_, T, NU, E, hids_, hw_, hx_);
-    if (L.experts.base) moe::ffn(q_, L.experts, cur_, T, ids_, wts_, NU, 0.0f, 0.0f, *moe_scratch_, fm_);
-    else q_.memset(fm_, 0, size_t(T * E) * sizeof(float));
+    const float* cold_rows = nullptr;
+    if (cold_card) {
+      const sycl::event staged = staged_.get();
+      q_.ext_oneapi_submit_barrier({staged});
+      moe::Layer cs = L.cold_set;
+      moe::rebase(q_, cs, staging_[cur_b]);
+      moe::ffn(q_, cs, cur_, T, ids_, wts_, NU, 0.0f, 0.0f, *moe_scratch_, L.experts.base ? e0_ : fm_);
+      used_[cur_b] = q_.ext_oneapi_submit_barrier();
+      cold_rows = L.experts.base ? e0_ : nullptr;
+      // the next layer's cold set into the other region, while this one's experts run
+      start_stage(il + 1, 1 - cur_b);
+      cur_b = 1 - cur_b;
+      mark("moe_cold");
+    }
+    if (L.experts.base) moe::ffn(q_, L.experts, cur_, T, ids_, wts_, NU, 0.0f, 0.0f, *moe_scratch_, fm_, cold_rows);
+    else if (!cold_card) q_.memset(fm_, 0, size_t(T * E) * sizeof(float));
     mark("moe_hot");
     if (cold_cpu) cold(L, T, packed);
     mark("moe_cold");

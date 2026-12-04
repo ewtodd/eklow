@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -268,6 +269,12 @@ class Engine {
     moe::Layer experts;                 // the hot experts on the card
     std::vector<int32_t> cold_slot;     // per expert: its index in cold_ref, or -1
     std::vector<cpu::ExpertRef> cold_ref;
+    // prefill's cold set: copied from the GGUF's mapping onto the card for a step (stage_cold_) and run there instead of on the CPU
+    moe::Layer cold_set;                // the tables of the cold experts, laid out for a staging region (base set when a step uses it)
+    std::vector<moe::ExpertSrc> cold_src;
+    int32_t* cold_slot_host = nullptr;  // pinned: the cold set's slot_of
+    ref::Weight gate_w{}, down_w{};
+    uint64_t gate_stride = 0, down_stride = 0;
   };
 
   float* dev(int64_t n);
@@ -332,6 +339,17 @@ class Engine {
   int32_t* hids_ = nullptr;
   float *hw_ = nullptr, *hx_ = nullptr, *hrows_ = nullptr;
   std::vector<float> cold_y_;
+
+  // Prefill's cold experts on the card (DECISIONS 2026-12-04, qwen4/opt-prefill): two regions of the largest cold set, filled a layer ahead by a
+  // worker thread (ColdStager) while the card computes the layer before.
+  static constexpr int kStageGroup = 16, kStageRing = 3;
+  bool stage_cold_ = true;
+  int64_t cold_card_min_ = 1024;  // steps of more tokens run the cold sets on the card
+  uint8_t* staging_[2] = {nullptr, nullptr};
+  std::unique_ptr<rt::CopyEngine> copy_;
+  std::unique_ptr<moe::ColdStager> stager_;
+  sycl::event used_[2];
+  std::future<sycl::event> staged_;  // the layer being staged, joined when its step reaches it
   std::unique_ptr<cpu::Pool> pool_;
 
   // Workspace, sized for max_batch tokens.
