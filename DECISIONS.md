@@ -5285,7 +5285,7 @@ weights, MoE and shared-expert outputs, `indexer_top_k`, `result_norm`, logits; 
 tensors (indexer q/k/scores, Q/K/V, conv, beta/alpha); a greedy continuation (64/64/32/32 tokens) with each step's
 indexer and router picks. short and tools in reference mode (fp32 K/V, no flash attention, all 42 layers on the card,
 `--ngl 99`; only the n-gram table's rows are looked up on the CPU); long and deep `--fast` (flash attention, f16 K/V),
-the last 256 / 128 positions dumped. 19 GB. Two changes to the oracle: names a graph gives twice (the hc tensors of
+the last 256 / 128 positions dumped. 11 GB, and 6 GB more of the CPU backend's short and tools in `cpu/` (the band). Two changes to the oracle: names a graph gives twice (the hc tensors of
 attention and FFN) are `NAME` and `NAME#1`, and strided views are read row by row; `--tokenize` also writes the pieces'
 bytes (a byte-level BPE piece can end inside a character, which crashed the json dump).
 
