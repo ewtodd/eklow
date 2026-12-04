@@ -1,3 +1,10 @@
+      // EKLOW_TRACE=1 EKLOW_TRACE_PREFILL=k: the kernels of the k-th chunk of the prompt (v1 adapter; the same table as the decode step's)
+      static int chunk_no = 0;
+      static const char* tp = std::getenv("EKLOW_TRACE_PREFILL");
+      const bool trace_chunk = std::getenv("EKLOW_TRACE") && tp && chunk_no == std::atoi(tp);
+      if (trace_chunk) q.wait(), g_tr.names.clear(), g_tr.on = true;
+      if (trace_chunk) q.wait(), g_tr.on = false, tracer_print();
+      ++chunk_no;
 // eklow-engine-run-qwen4: Qwen 4 35B-A3B's serving engine (engine/engine_qwen4) over one of Q0's prompts (llama.cpp 59b71652's
 // dumps, ~/Software/eklow-data/qwen4/q0/fwd/CASE), with every module held to llama.cpp's tensors.
 //

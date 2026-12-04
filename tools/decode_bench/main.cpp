@@ -143,7 +143,7 @@ void bench_hc(sycl::queue& q) {
 // The hyper-connection mix and combine at prefill rows (4,096 a chunk): each kernel's device time from the events (profiling queue), as hc::mix logs them
 // and xmx::matmul does (the two GEMMs).
 void bench_hc_prefill() {
-  sycl::queue q(rt::pick_device(), sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{});
+  sycl::queue q(rt::pick_device(), sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
   std::mt19937 rng(5);
   const uint64_t rb_down = uint64_t(hc::kDim / 32) * 34, rb_up = uint64_t(hc::kRank / 32) * 34;
   std::vector<uint8_t> down(rb_down * hc::kDownRows), up(rb_up * hc::kDim);
