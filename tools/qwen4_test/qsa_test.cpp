@@ -71,8 +71,31 @@ Seq make_seq(int T, uint64_t seed) {
   return s;
 }
 
+// The page formats (qsa.hpp kKvMode): where a cell of K (isv 0) or V (isv 1) of a kv head lies, and whether it is fp16.
+constexpr bool f16_of(int isv) { return isv ? kVf16 : kKf16; }
+constexpr int cell_off(int kvh, int isv, int cell) { return kvh * (kKb + kVb) + isv * kKb + cell * (f16_of(isv) ? 512 : 256); }
+constexpr int cell_bytes(int isv) { return f16_of(isv) ? 512 : 256; }
+
+// llama.cpp's rotation (kHadamard): n-point Hadamard on blocks of n, normalized
+void hadamard_ref(float* x, int n) {
+  for (int b = 0; b < 256; b += n) {
+    for (int h = 1; h < n; h <<= 1)
+      for (int i = 0; i < n; ++i)
+        if (!(i & h)) {
+          const float a = x[b + i], c = x[b + i + h];
+          x[b + i] = a + c, x[b + i + h] = a - c;
+        }
+    for (int i = 0; i < n; ++i) x[b + i] /= std::sqrt(float(n));
+  }
+}
+
 void dequant_page_cell(const uint8_t* page, int kvh, int isv, int cell, float* out) {
-  const int8_t* d = reinterpret_cast<const int8_t*>(page + kvh * 2048 + isv * 1024 + cell * 256);
+  if (f16_of(isv)) {
+    const uint16_t* d = reinterpret_cast<const uint16_t*>(page + cell_off(kvh, isv, cell));
+    for (int i = 0; i < 256; ++i) out[i] = half_bits_to_float(d[i]);
+    return;
+  }
+  const int8_t* d = reinterpret_cast<const int8_t*>(page + cell_off(kvh, isv, cell));
   const uint16_t* sc = reinterpret_cast<const uint16_t*>(page + kScaleOffset) + ((kvh * 2 + isv) * 4 + cell) * 4;
   for (int i = 0; i < 256; ++i) out[i] = float(d[i]) * half_bits_to_float(sc[i / 64]);
 }
@@ -102,6 +125,12 @@ void attend_ref(const uint8_t* host, const std::vector<int32_t>& ptab, const std
     for (size_t i = 0; i < cells.size(); ++i) {
       dequant_page_cell(host + size_t(ptab[size_t(cells[i].first)]) * kPageBytes, kvh, 1, cells[i].second, vd.data());
       for (int d = 0; d < 256; ++d) out[size_t(h) * 256 + d] += s[i] / l * vd[d];
+    }
+    if (kHadamard) {  // the output side of the V rotation
+      std::vector<float> o(256);
+      for (int d = 0; d < 256; ++d) o[size_t(d)] = float(out[size_t(h) * 256 + d]);
+      hadamard_ref(o.data(), 64);
+      for (int d = 0; d < 256; ++d) out[size_t(h) * 256 + d] = o[size_t(d)];
     }
     for (int d = 0; d < 256; ++d) out[size_t(h) * 256 + d] *= sigmoid(gate[h * 256 + d]);
   }
@@ -206,9 +235,19 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
     uint8_t* h = rig.host.data;
     for (int64_t p = 0; p < n_blocks; ++p) {
       uint8_t* pg = h + size_t(p) * kPageBytes;
-      for (int i = 0; i < 4096; ++i) pg[i] = uint8_t(int8_t(int(g() % 255) - 127));
+      for (int kvh = 0; kvh < 2; ++kvh)
+        for (int isv = 0; isv < 2; ++isv)
+          for (int c = 0; c < 4; ++c) {
+            uint8_t* cell = pg + cell_off(kvh, isv, c);
+            if (f16_of(isv)) {
+              for (int i = 0; i < 256; ++i) reinterpret_cast<uint16_t*>(cell)[i] = float_to_half_bits(0.5f * float(int(g() % 255) - 127) / 127.0f);
+            } else {
+              for (int i = 0; i < 256; ++i) cell[i] = uint8_t(int8_t(int(g() % 255) - 127));
+            }
+          }
+      if (kKf16 && kVf16) continue;
       uint16_t* sc = reinterpret_cast<uint16_t*>(pg + kScaleOffset);
-      for (int i = 0; i < 64; ++i) sc[i] = float_to_half_bits(0.02f);
+      for (int i = 0; i < 64; ++i) sc[i] = float_to_half_bits(0.02f);  // (unused where both are fp16)
     }
     std::vector<float> pk(size_t(n_blocks) * 128);
     std::vector<float> dir = randn(128, 3, 1.f);
@@ -382,6 +421,20 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
           float x[256];
           std::memcpy(x, &(isv ? S.v : S.k)[size_t(p) * 512 + kvh * 256], 1024);
           if (!isv) { rms_ref(x, L.kn.data(), 256); rope_ref(x, p); }
+          if (kHadamard) hadamard_ref(x, isv ? 64 : 256);
+          if (f16_of(isv)) {  // fp16 cells: the value rounded to half
+            const uint16_t* got = reinterpret_cast<const uint16_t*>(hp + cell_off(kvh, isv, p % 4));
+            for (int i = 0; i < 256; ++i) {
+              const uint16_t want = float_to_half_bits(x[i]);
+              ++total;
+              if (got[i] != want) (std::abs(int(got[i]) - int(want)) == 1 ? ++off_by_one : ++bad_bytes);
+              const double dq = half_bits_to_float(got[i]);
+              max_dq_err = std::max(max_dq_err, std::fabs(dq - x[i]));
+              sum_sq += (dq - x[i]) * (dq - x[i]);
+              sum_ref += double(x[i]) * x[i];
+            }
+            continue;
+          }
           for (int g = 0; g < 4; ++g) {
             float am = 0;
             for (int i = 0; i < 64; ++i) am = std::max(am, std::fabs(x[g * 64 + i]));
@@ -390,7 +443,7 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
             if (half_bits_to_float(dsc[g]) != sc) ++bad_scale;
             for (int i = 0; i < 64; ++i) {
               const int8_t want = sc > 0 ? int8_t(std::max(-127.f, std::min(127.f, std::round(x[g * 64 + i] / sc)))) : 0;
-              const int8_t got = reinterpret_cast<const int8_t*>(hp + kvh * 2048 + isv * 1024 + (p % 4) * 256)[g * 64 + i];
+              const int8_t got = reinterpret_cast<const int8_t*>(hp + cell_off(kvh, isv, p % 4))[g * 64 + i];
               ++total;
               if (got != want) (std::abs(int(got) - int(want)) == 1 ? ++off_by_one : ++bad_bytes);
               const double dq = double(got) * half_bits_to_float(dsc[g]);
@@ -402,7 +455,7 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
         }
       if (std::memcmp(hp, sp, kPageBytes) != 0 && p % 4 == 3) { std::printf("  host page and stage differ at block %d\n", p / 4); ok = false; }
     }
-    std::printf("  K/V store: %zu values, %zu differ by 1 (rounding), %zu by more, %zu scales wrong; int8 error rms/rms %.2e, max %.2e\n", total, off_by_one,
+    std::printf("  K/V store: %zu values, %zu differ by 1 (rounding), %zu by more, %zu scales wrong; K/V error against the unrounded value rms/rms %.2e, max %.2e\n", total, off_by_one,
                 bad_bytes, bad_scale, std::sqrt(sum_sq / sum_ref), max_dq_err);
     ok &= bad_bytes == 0 && bad_scale * 500 < total / 64 && off_by_one * 1000 < total;
   }
@@ -423,6 +476,7 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
         std::memcpy(x, &S.qfull[size_t(p) * 16 * 512 + h * 512], 1024);
         rms_ref(x, L.qn.data(), 256);
         rope_ref(x, p);
+        if (kHadamard) hadamard_ref(x, 256);
         for (int d = 0; d < 256; ++d) {
           const double e = double(qo[size_t(p - pos0) * 4096 + h * 256 + d]) - x[d];
           se += e * e, sr += double(x[d]) * x[d];
@@ -587,7 +641,7 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
         for (int kvh = 0; kvh < 2; ++kvh)
           for (int isv = 0; isv < 2; ++isv)
             for (int c = 0; c <= int(pos % 4); ++c)
-              if (std::memcmp(hp + kvh * 2048 + isv * 1024 + c * 256, &cdata[size_t(s) * kPageBytes + kvh * 2048 + isv * 1024 + c * 256], 256) != 0) { ok = false; std::printf("  step %d: tail slot differs\n", i); }
+              if (std::memcmp(hp + cell_off(kvh, isv, c), &cdata[size_t(s) * kPageBytes + size_t(cell_off(kvh, isv, c))], size_t(cell_bytes(isv))) != 0) { ok = false; std::printf("  step %d: tail slot differs\n", i); }
       } else if (std::memcmp(hp, &cdata[size_t(s) * kPageBytes], kPageBytes) != 0) {
         ok = false;
         std::printf("  step %d: slot %d does not hold block %lld\n", i, s, (long long)b);
