@@ -110,6 +110,12 @@ void tracer_print() {
     const double us = double(g_tr.ts[i] - g_tr.ts[i - 1]) * g_tr.ns_per_tick * 1e-3;
     agg[nm].n++, agg[nm].us += us, total += us;
   }
+  if (const char* full = std::getenv("EKLOW_TRACE_FULL")) {  // every command in order: the time since the previous one (us), the kernel
+    if (FILE* fp = std::fopen(full, "w")) {
+      for (size_t i = 1; i < g_tr.names.size(); ++i) std::fprintf(fp, "%8.1f  %s\n", double(g_tr.ts[i] - g_tr.ts[i - 1]) * g_tr.ns_per_tick * 1e-3, g_tr.names[i].substr(0, 90).c_str());
+      std::fclose(fp);
+    }
+  }
   std::vector<std::pair<std::string, Agg>> v(agg.begin(), agg.end());
   std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.us > b.second.us; });
   std::printf("trace: %zu commands, %.1f us from the first to the last\n", g_tr.names.size(), total);
@@ -643,6 +649,8 @@ int main(int argc, char** argv) {
           if (n == "hc_fuse") on.hc_fuse = true, off.hc_fuse = false;
           else if (n == "shared_early") on.shared_early = true, off.shared_early = false;
           else if (n == "q8_threads") on.q8_threads = true, off.q8_threads = false;
+          else if (n == "route_pack") on.route_pack = true, off.route_pack = false;
+          else if (n == "up4") on.up4 = true, off.up4 = false;
           else throw std::runtime_error("--ab: unknown option " + n);
         }
         auto snap = eng.snapshot(0);

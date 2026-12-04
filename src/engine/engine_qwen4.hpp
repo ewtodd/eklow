@@ -35,6 +35,7 @@
 
 #include "cpu/expert.hpp"
 #include "kernels/gdn.hpp"
+#include "kernels/hc.hpp"
 #include "kernels/moe.hpp"
 #include "kernels/xmx.hpp"
 #include "model/dump.hpp"
@@ -264,11 +265,14 @@ class Engine {
     bool hc_fuse = true;       // the combine folded into the next hyper-connection mix (steps of up to 16 rows)
     bool shared_early = true;  // the shared expert queued before the host waits for the cold experts' rows
     bool q8_threads = true;    // one-row Q8_0 GEMVs with 16,384 threads, not 4,096 (xmx::g_q8_threads1; process-wide)
+    bool route_pack = true;    // the routing and the cold path's host copies in one launch
+    bool up4 = true;           // the hyper-connection mix's second kernel with a sub-group a stream (hc::g_up4; process-wide)
   };
   const Opt& opt() const { return opt_; }
   void set_opt(const Opt& o) {
     opt_ = o;
     xmx::g_q8_threads1 = o.q8_threads ? 16384 : 4096;
+    hc::g_up4 = o.up4;
   }
   void drain() { q_.wait(); }
   Extras& extras() { return *extras_; }

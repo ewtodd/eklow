@@ -437,5 +437,5 @@ eklow_sycl(eklow-engine-mtp-qwen4)
 
 # eklow-decode-bench: Qwen 4's one-row decode kernels alone (the Q8_0 GEMVs by thread target, the hyper-connection mix).
 add_executable(eklow-decode-bench tools/decode_bench/main.cpp)
-target_link_libraries(eklow-decode-bench PRIVATE eklow_qwen4_engine)
+target_link_libraries(eklow-decode-bench PRIVATE eklow_qwen4_engine eklow_spec eklow_grammar_qwen4)
 eklow_sycl(eklow-decode-bench)

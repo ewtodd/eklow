@@ -13,6 +13,12 @@ namespace eklow::qwen4 {
 // 2^-14). ids[t][n_used] int32 and weights[t][n_used] fp32. One sub-group a token; n_expert a multiple of 32, at most 256.
 void route(sycl::queue& q, const float* logits, int64_t n_tok, int64_t n_expert, int64_t n_used, int32_t* ids, float* weights);
 
+// route() and the cold path's host copies in one launch (the engine's pack_host: ids, weights and the token's input row x [t][n_embd] into pinned host
+// memory): the first n_tok work-groups route (writing ids and weights to the card's arrays and the host's), the rest copy x. Returns the event the host
+// waits on.
+sycl::event route_pack(sycl::queue& q, const float* logits, int64_t n_tok, int64_t n_expert, int64_t n_used, int32_t* ids, float* weights, const float* x,
+                       int64_t n_embd, int32_t* hids, float* hw, float* hx);
+
 // x[t][s][:] = e[t][:] for the hc streams s < n_stream (the embedding, repeated into the residual streams).
 void replicate_streams(sycl::queue& q, const float* e, int64_t n_tok, int64_t n_embd, int64_t n_stream, float* x);
 

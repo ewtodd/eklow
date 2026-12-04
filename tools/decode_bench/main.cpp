@@ -4,6 +4,7 @@
 // Times are host-timed batches of N dependent launches (an in-order queue), so a launch's gap is in them, as in the engine.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +16,9 @@
 #include "kernels/xmx.hpp"
 #include "kernels/xmx_fmt_gemv.hpp"
 #include "rt/device.hpp"
+#include "serve/sampler.hpp"
+#include "serve/tool_grammar_qwen4.hpp"
+#include "model/gguf.hpp"
 
 using namespace eklow;
 
@@ -109,11 +113,75 @@ void bench_hc(sycl::queue& q) {
     q.memcpy(x, xh.data(), xh.size() * 4).wait();
     q.memcpy(blk, xh.data(), size_t(16) * hc::kEmbd * 4).wait();
     q.memset(inj, 0, size_t(16) * 16).wait();
+    {  // the two second kernels agree
+      std::vector<float> a(size_t(rows) * hc::kEmbd), b(a.size()), ia(size_t(rows) * 4), ib(ia.size());
+      for (int up4 = 0; up4 < 2; ++up4) {
+        hc::g_up4 = up4 != 0;
+        hc::mix(q, ms[0], x, nullptr, rows, s, mixed, inj);
+        q.wait();
+        q.memcpy((up4 ? b : a).data(), mixed, a.size() * 4).wait();
+        q.memcpy((up4 ? ib : ia).data(), inj, ia.size() * 4).wait();
+      }
+      double md = 0, mx2 = 0;
+      for (size_t i = 0; i < a.size(); ++i) md = std::max(md, double(std::fabs(a[i] - b[i]))), mx2 = std::max(mx2, double(std::fabs(a[i])));
+      double mi2 = 0;
+      for (size_t i = 0; i < ia.size(); ++i) mi2 = std::max(mi2, double(std::fabs(ia[i] - ib[i])));
+      std::printf("hc mix, %d row(s): the two second kernels differ by at most %.3g (outputs up to %.3g), injects by %.3g\n", rows, md, mx2, mi2);
+    }
     int mi = 0;
+    for (int up4 = 0; up4 < 2; ++up4) {
+    hc::g_up4 = up4 != 0;
     const double plain = us_per(q, 300, [&] { hc::mix(q, ms[size_t(mi++ % 24)], x, nullptr, rows, s, mixed, inj); });
     hc::Pre pre{blk, inj, xo};
     const double fused = us_per(q, 300, [&] { hc::mix(q, ms[size_t(mi++ % 24)], x, &pre, rows, s, mixed, inj); });
-    std::printf("hc mix, %d row(s): %.1f us alone, %.1f us with the combine folded in\n", rows, plain, fused);
+    std::printf("hc mix, %d row(s), %s: %.1f us alone, %.1f us with the combine folded in\n", rows, up4 ? "stream-parallel second kernel" : "first version", plain, fused);
+    }
+  }
+}
+
+// The sampler on a verify row: production's chain (top_k 20, top_p 0.95, temperature 1, penalties over the last 64) over 248,320 logits, with no grammar,
+// with a grammar that allows nearly the whole vocabulary (a free-text value) and with one that allows 50 tokens. No card.
+void bench_sample() {
+  const int V = 248320;
+  std::mt19937 rng(3);
+  std::vector<float> lg(static_cast<size_t>(V));
+  for (auto& v : lg) v = float(rng() % 20000) / 1000.0f - 10.0f;
+  serve::SamplingParams p;
+  p.temperature = 1.0f, p.top_k = 20, p.top_p = 0.95f, p.min_p = 0.0f;
+  serve::Sampler s(p);
+  std::vector<int32_t> hist;
+  for (int i = 0; i < 64; ++i) hist.push_back(int32_t(rng() % V));
+  s.accept(std::span<const int32_t>(hist));
+  std::vector<int32_t> most, few;
+  for (int i = 0; i < V; ++i)
+    if (i % 25 != 0) most.push_back(i);
+  for (int i = 0; i < 50; ++i) few.push_back(i * 997);
+  const std::vector<int32_t>* sets[] = {nullptr, &most, &few};
+  const char* names[] = {"no grammar", "grammar allowing 96% of the vocabulary", "grammar allowing 50 tokens"};
+  for (int k = 0; k < 3; ++k) {
+    std::vector<std::pair<int32_t, double>> out;
+    for (int i = 0; i < 3; ++i) s.distribution(lg, sets[k], nullptr, {}, out);
+    const auto t0 = std::chrono::steady_clock::now();
+    const int n = 20;
+    for (int i = 0; i < n; ++i) s.distribution(lg, sets[k], nullptr, {}, out);
+    std::printf("sampler.distribution, %s: %.2f ms (%zu candidates left)\n", names[k], std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / n, out.size());
+  }
+}
+
+// A cold allowed set of the tool grammar machinery: the first pass over the vocabulary in a state (free text, then one inside a JSON object). No card.
+void bench_grammar(const std::string& model) {
+  auto f = gguf::File::open(model);
+  const auto tok = text::QwenTokenizer::from_gguf(f);
+  auto vocab = std::make_shared<const serve::Qwen4GrammarVocab>(tok);
+  for (const char* gbnf : {"root ::= [^\"\\\\]*", "root ::= \"{\" ([a-z\" :,0-9]|\"}\")* \"}\""}) {
+    auto prog = serve::Qwen4ToolGrammar::program(gbnf, vocab);
+    serve::Qwen4ToolGrammar g(vocab, prog);
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<int32_t> a = g.allowed();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    uint64_t h = 1469598103934665603ull;
+    for (int32_t id : a) h = (h ^ uint64_t(id)) * 1099511628211ull;
+    std::printf("cold allowed set of %s: %.1f ms, %zu tokens, hash %016llx\n", gbnf, ms, a.size(), (unsigned long long)h);
   }
 }
 
@@ -122,6 +190,8 @@ void bench_hc(sycl::queue& q) {
 int main(int argc, char** argv) {
   if (!std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2")) setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "1", 1);
   const std::string what = argc > 1 ? argv[1] : "gemv";
+  if (what == "sample") return bench_sample(), 0;
+  if (what == "grammar") return bench_grammar(argc > 2 ? argv[2] : ""), 0;
   sycl::queue q(rt::pick_device(), sycl::property::queue::in_order());
   if (what == "gemv") bench_gemv(q);
   else if (what == "hc") bench_hc(q);

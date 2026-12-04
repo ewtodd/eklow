@@ -254,9 +254,12 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
       if (n == "hc_fuse") opt_.hc_fuse = on;
       else if (n == "shared_early") opt_.shared_early = on;
       else if (n == "q8_threads") opt_.q8_threads = on;
+      else if (n == "route_pack") opt_.route_pack = on;
+      else if (n == "up4") opt_.up4 = on;
       else throw std::runtime_error("EKLOW_Q4_OPT: unknown option " + n);
     }
     xmx::g_q8_threads1 = opt_.q8_threads ? 16384 : 4096;
+    hc::g_up4 = opt_.up4;
   }
   cur_ = dev(B * E);
   inj_ = dev(B * cfg_.hc);
@@ -766,7 +769,11 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     mark("hc_mix");
     // router
     mm32(L.router, cfg_.n_expert, E, cur_, lg_);
-    eklow::qwen4::route(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_);
+    const bool cold_cpu = !L.cold_ref.empty();
+    sycl::event packed;
+    // with cold experts the routing and the cold path's host copies are one launch (Opt::route_pack), else two
+    if (cold_cpu && opt_.route_pack && E % 256 == 0) packed = eklow::qwen4::route_pack(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_, cur_, E, hids_, hw_, hx_);
+    else eklow::qwen4::route(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_);
     emit(nm("ffn_moe_logits", il), lg_, {cfg_.n_expert, T});
     emit(nm("ffn_moe_weights_norm", il), wts_, {NU, T});
     mark("router");
@@ -776,9 +783,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       dump->put(nm("ffn_moe_topk", il), std::vector<float>(h.begin(), h.end()), {NU, T});
     }
     // experts: the cold ones on the host while the card runs the hot ones
-    const bool cold_cpu = !L.cold_ref.empty();
-    sycl::event packed;
-    if (cold_cpu) packed = ik::pack_host(q_, ids_, wts_, cur_, T, NU, E, hids_, hw_, hx_);
+    if (cold_cpu && !(opt_.route_pack && E % 256 == 0)) packed = ik::pack_host(q_, ids_, wts_, cur_, T, NU, E, hids_, hw_, hx_);
     if (L.experts.base) moe::ffn(q_, L.experts, cur_, T, ids_, wts_, NU, 0.0f, 0.0f, *moe_scratch_, fm_);
     else q_.memset(fm_, 0, size_t(T * E) * sizeof(float));
     mark("moe_hot");
@@ -812,6 +817,14 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   q_.wait();
   gdn::free_plan(q_, plan);
   (void)t_work0;
+  // EKLOW_PLACEMENT_LOG: the card's lowest free memory after a step (what the driver and the kernels took after the experts' placement)
+  if (static const bool mem_track = std::getenv("EKLOW_PLACEMENT_LOG") != nullptr; mem_track) {
+    static uint64_t lowest = UINT64_MAX;
+    if (const std::optional<uint64_t> fr = rt::free_memory(q_.get_device()); fr && *fr < lowest) {
+      lowest = *fr;
+      std::fprintf(stderr, "engine memory: %.0f MB free after a step of %lld rows (a new low)\n", double(*fr) / 1e6, (long long)T);
+    }
+  }
   for (const auto& c : chunks) length_[size_t(c.slot)] += int64_t(c.tokens.size());
   for (const auto& [sl, d] : rd_after) rope_delta_[size_t(sl)] = d;
   if (R == 0) {
