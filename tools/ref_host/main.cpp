@@ -6,7 +6,7 @@
 // Writes the format of tools/ref/oracle (llama.cpp's CPU run), so tools/ref/compare_dumps.py sets the two side by side:
 //   index.json   {"n_tokens", "n_vocab", "logits_rows", "tensors": [{name, type, ne, file}, ...]}
 //   NAME.f32     the tensor as float32 in ggml order (ne[0] fastest); a name that repeats (hc_norm-0 for the attention
-//                mixer and again for the feed-forward one) is one file holding the last, as in the oracle's
+//                mixer, hc_norm-0#1 for the feed-forward one) is numbered as in the oracle's
 //   logits.f32   n_vocab logits for each of the last --logits-last positions (default all)
 // --tokens-json is the oracle's tokens.json (an "ids" array of token ids). --tensors takes name prefixes (a trailing $
 // makes one an exact name; "all" takes everything); the default is the oracle's: l_last-, result_norm, result_output.
@@ -21,6 +21,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -139,7 +140,11 @@ int main(int argc, char** argv) {
       }
       return false;
     };
-    sink.put = [&](const std::string& name, const std::vector<float>& data, const std::vector<int64_t>& ne) {
+    std::map<std::string, int> seen;
+    sink.put = [&](const std::string& base, const std::vector<float>& data, const std::vector<int64_t>& ne) {
+      // a name that repeats (the hc_* tensors of a layer's attention and then its FFN) is NAME, NAME#1, as the oracle's
+      const int occ = seen[base]++;
+      const std::string name = occ ? base + "#" + std::to_string(occ) : base;
       const std::string file = name + ".f32";
       std::ofstream(out + "/" + file, std::ios::binary).write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size() * sizeof(float)));
       int64_t n[4] = {1, 1, 1, 1};

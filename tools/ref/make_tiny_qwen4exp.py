@@ -37,7 +37,7 @@ n_vocab = len(r.fields["tokenizer.ggml.tokens"].data)
 w = GGUFWriter(a.out, "qwen4exp")
 SKIP = ("tokenizer.ggml.normalizer.nfc", "tokenizer.ggml.add_eos_token")
 for key, f in r.fields.items():
-    if key.startswith("GGUF.") or key.startswith("qwen35moe.") or key in ("general.architecture", "general.file_type", *SKIP):
+    if key.startswith("GGUF.") or key.startswith(("qwen35moe.", "qwen4exp.", "split.", "quantize.")) or key in ("general.architecture", "general.file_type", *SKIP):
         continue
     vt = f.types[0]
     if vt == GGUFValueType.ARRAY:
