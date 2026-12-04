@@ -455,11 +455,11 @@ void Engine::release(int slot) {
 namespace {
 // The engine thread has nothing else to do while it waits for the card (the routing of a layer's cold experts, the end of a step, the logits):
 // it polls the event instead of sleeping on it (a blocking wait costs a wake-up each time: 29 cold layers a step, 33.9 -> 30.9 ms a step on
-// fiona). EKLOW_COLD_SPIN=0 sleeps as before.
+// fiona in one session, no change in the next: not a default). EKLOW_COLD_SPIN=1 / 2 polls.
 int spin_mode() {
   static const int on = [] {
     const char* e = std::getenv("EKLOW_COLD_SPIN");
-    return e ? std::atoi(e) : 1;  // 0 sleeps, 1 polls the cold routing, 2 polls the step end and the logits too
+    return e ? std::atoi(e) : 0;  // 0 sleeps (the default), 1 polls the cold routing, 2 polls the step end and the logits too
   }();
   return on;
 }
