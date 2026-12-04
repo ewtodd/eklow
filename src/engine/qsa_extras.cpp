@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -124,7 +125,9 @@ class Qsa final : public Extras {
     miss_ = sycl::malloc_device<int32_t>(size_t(2) * kResolveRows * kEntries, q);
     asx_ = alloc_attn_scratch(q, kBatch);
     act_ = xmx::alloc_activations(q, R, mc.n_embd);
-    stage_blocks_ = std::min<int64_t>(max_blocks_, std::max<int64_t>(c.stage_blocks, 64));  // a chunk reaching past it goes through the stage a window at a time
+    int64_t want_blocks = c.stage_blocks;
+    if (const char* e = std::getenv("EKLOW_QSA_STAGE_BLOCKS")) want_blocks = std::atoll(e);  // (a test: the windows at a depth the stage would hold)
+    stage_blocks_ = std::min<int64_t>(max_blocks_, std::max<int64_t>(want_blocks, 64));  // a chunk reaching past it goes through the stage a window at a time
     stage_ = sycl::malloc_device<uint8_t>(size_t(stage_blocks_) * kPageBytes, q);
     if (stage_blocks_ < max_blocks_) {  // the windows share the whole chunk's picks and keep a running maximum and sum a row and head
       sel_all_ = sycl::malloc_device<int32_t>(size_t(R) * kTop, q), nsel_all_ = sycl::malloc_device<int32_t>(size_t(R), q);
