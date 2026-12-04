@@ -123,6 +123,12 @@ void Engine::mtp_pass(const std::vector<int32_t>& tok, const std::vector<int64_t
   }
   mm32(L.router, cfg_.n_expert, E, cur_, lg_);
   eklow::qwen4::route(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_);
+  if (mtp_count_) {  // the block's routing, for a placement profile (EKLOW_MTP_ROUTING / set_mtp_routing_count)
+    std::vector<int32_t> h(size_t(T * NU));
+    q_.memcpy(h.data(), ids_, h.size() * 4).wait();
+    if (mtp_counts_.empty()) mtp_counts_.assign(size_t(cfg_.n_expert), 0);
+    for (int32_t e : h) ++mtp_counts_[size_t(e)];
+  }
   const bool cold_cpu = !L.cold_ref.empty();
   sycl::event packed;
   if (cold_cpu) packed = ik::pack_host(q_, ids_, wts_, cur_, T, NU, E, hids_, hw_, hx_);

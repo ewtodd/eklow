@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -22,6 +23,9 @@
 #include "text/tokenizer_qwen.hpp"
 
 namespace eklow::serve {
+
+// Tests and A/B timing: the first pass over the vocabulary as it was before 2026-12-04 (every token stepped), for allowed() sets not yet cached.
+extern bool g_grammar_old_pass;
 
 // What the grammar needs from the vocabulary, built once per tokenizer and shared by every request.
 struct Qwen4GrammarVocab {
@@ -38,6 +42,7 @@ struct Qwen4GrammarVocab {
   std::vector<uint8_t> dead;       // empty text, or one that starts with NUL: never allowed
   std::vector<uint32_t> cp_off;    // each token's code points when no character is pending, in cp_pool (n + 1 offsets)
   std::vector<uint32_t> cp_pool;
+  std::map<uint32_t, std::vector<uint32_t>> cp_index;  // each code point the vocabulary holds: the tokens that contain it
   std::vector<Pu> end_pu;          // the pending character after it
   std::vector<uint8_t> is_eog;
   std::vector<int32_t> eog;

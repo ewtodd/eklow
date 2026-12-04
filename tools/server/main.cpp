@@ -518,7 +518,7 @@ int main(int argc, char** argv) {
   // Qwen 4's experts: the routing profile that ranks them for the card, the card memory left free after them, and the CPU
   // pool that runs the cold ones.
   std::string expert_profile;
-  int64_t card_margin_mib = 1024;
+  int64_t card_margin_mib = -1;  // -1: Qwen 4's own, 384 MiB (its lowest free memory under traffic was 82 MB under the experts' placement, DECISIONS 2026-12-04)
   int cpu_threads = 8;
   bool mtp = false;                   // Qwen 4: speculative decoding with the model's own MTP head (in the main GGUF)
   int mtp_k = 1;                      // drafted tokens a verify round
@@ -848,7 +848,7 @@ int main(int argc, char** argv) {
       qcfg.max_chunk = chunk;
       qcfg.max_logits = std::max<int64_t>(slots, 4);
       qcfg.expert_profile = expert_profile;
-      qcfg.card_margin_bytes = uint64_t(std::max<int64_t>(0, card_margin_mib)) << 20;
+      qcfg.card_margin_bytes = uint64_t(card_margin_mib >= 0 ? card_margin_mib : 384) << 20;
       qcfg.cpu_threads = cpu_threads;
       qeng = std::make_unique<engine::qwen4::Engine>(q, *qmodel, qcfg, std::move(extras));
       std::fprintf(stderr, "eklow-server: %s on %s, %.2f GiB of weights on the card, %lld cold experts (%.2f GiB) on the CPU with %d threads, %d slots of %lld sharing a K/V pool of %lld positions, %.1f s\n",
