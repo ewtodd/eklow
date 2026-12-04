@@ -1,6 +1,8 @@
 #include "engine/qsa_extras.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -41,6 +43,7 @@ xmx::Weight bf16_matrix(sycl::queue& q, const gguf::Tensor& t) {
 }
 
 constexpr int kBatch = 256;
+constexpr int64_t kDecodePathRows = 8;  // chunks of up to this many rows take the decode path (cache, resolve_rows, the same split count as one row)
 constexpr int kHist = 32;  // raw indexer keys kept per (layer, slot) for rollbacks  // prefill queries a batch (its scores: [kBatch][stride] floats)
 
 struct LayerState {
@@ -48,7 +51,7 @@ struct LayerState {
   Weights w;
   xmx::Weight idx_q, idx_k;  // F16 tiles: 2048 -> 512 and 2048 -> 128
   HostPool host;
-  float* pooled = nullptr;   // [pages][128]
+  sycl::half* pooled = nullptr;  // [pages][128] fp16
   std::vector<Cache> cache;  // per slot
   std::vector<Indexer> idx;  // per slot
   std::vector<int32_t> step; // per slot
@@ -78,9 +81,9 @@ class Qsa final : public Extras {
         s.idx_q = bf16_matrix(q, need(m, b + "indexer.q_proj.weight"));
         s.idx_k = bf16_matrix(q, need(m, b + "indexer.k_proj.weight"));
         s.host = alloc_host_pool(q, pages_);
-        s.pooled = sycl::malloc_device<float>(size_t(pages_) * kIdxDim, q);
+        s.pooled = sycl::malloc_device<sycl::half>(size_t(pages_) * kIdxDim, q);
         if (!s.pooled) throw std::runtime_error("qwen4 qsa extras: out of device memory for the pooled keys");
-        q.memset(s.pooled, 0, size_t(pages_) * kIdxDim * 4);
+        q.memset(s.pooled, 0, size_t(pages_) * kIdxDim * 2);
         for (int sl = 0; sl < c.n_slots; ++sl) {
           s.cache.push_back(alloc_cache(q, c.cache_blocks, max_blocks_));
           reset_cache(q, s.cache.back());
@@ -107,20 +110,49 @@ class Qsa final : public Extras {
     mtp_layer_ = c.mtp ? mc.n_layer : -1;
     mtp_written_.assign(size_t(c.n_slots), 0);
     const int64_t R = c.max_rows;
-    qfull_ = dev(R * 8192), k_ = dev(R * 512), v_ = dev(R * 512), kraw_ = dev(R * 128), qraw_ = dev(R * 512);
-    qo_ = dev(R * 4096), go_ = dev(R * 4096);
-    scores_ = dev(int64_t(kBatch) * stride_);
+    kraw_ = dev(R * 128), qraw_ = dev(R * 512);
+    qo_ = kKvMode == 4 && !c.on_stage ? nullptr : dev(R * 4096);  // fp32 q: the hook, or the scalar kernel
+    go_ = kKvMode == 4 ? nullptr : dev(R * 4096);  // the gate is read from the projections where it lies (the scalar kernel wants it packed)
+    qb_ = static_cast<sycl::half*>(sycl::malloc_device(size_t(R) * 4096 * sizeof(sycl::half), q));
+    if (!qb_) throw std::runtime_error("qwen4 qsa extras: out of device memory");
+    owned_.push_back(qb_);
+    scores_ = dev(score_cap_);
     sel_ = sycl::malloc_device<int32_t>(size_t(kBatch) * kTop, q);
     nsel_ = sycl::malloc_device<int32_t>(kBatch, q);
     ts_ = sycl::malloc_device<int32_t>(kBatch, q);
     tc_ = sycl::malloc_device<int32_t>(kBatch, q);
-    slots_ = sycl::malloc_device<int32_t>(kEntries, q);
-    miss_ = sycl::malloc_device<int32_t>(2 * kEntries, q);
+    slots_ = sycl::malloc_device<int32_t>(size_t(kResolveRows) * kEntries, q);
+    tslot_ = sycl::malloc_device<int32_t>(kResolveRows, q);
+    miss_ = sycl::malloc_device<int32_t>(size_t(2) * kResolveRows * kEntries, q);
     asx_ = alloc_attn_scratch(q, kBatch);
     act_ = xmx::alloc_activations(q, R, mc.n_embd);
-    const int64_t stage_blocks = max_blocks_;
-    stage_ = sycl::malloc_device<uint8_t>(size_t(stage_blocks) * kPageBytes, q);
+    int64_t want_blocks = c.stage_blocks;
+    if (const char* e = std::getenv("EKLOW_QSA_STAGE_BLOCKS")) want_blocks = std::atoll(e);  // (a test: the windows at a depth the stage would hold)
+    stage_blocks_ = std::min<int64_t>(max_blocks_, std::max<int64_t>(want_blocks, 64));  // a chunk reaching past it goes through the stage a window at a time
+    stage_ = sycl::malloc_device<uint8_t>(size_t(stage_blocks_) * kPageBytes, q);
+    if (stage_blocks_ < max_blocks_) {  // the windows share the whole chunk's picks and keep a running maximum and sum a row and head
+      sel_all_ = sycl::malloc_device<int32_t>(size_t(R) * kTop, q), nsel_all_ = sycl::malloc_device<int32_t>(size_t(R), q);
+      ts_all_ = sycl::malloc_device<int32_t>(size_t(R), q), tc_all_ = sycl::malloc_device<int32_t>(size_t(R), q);
+      cm_ = dev(R * kHeads), cl_ = dev(R * kHeads);
+      if (!sel_all_ || !nsel_all_ || !ts_all_ || !tc_all_) throw std::runtime_error("qwen4 qsa extras: out of device memory for the windowed prefill");
+    }
     if (!stage_) throw std::runtime_error("qwen4 qsa extras: out of device memory for the prefill stage");
+    {  // what the extras hold on the card, and in pinned host memory
+      const double MiB = 1048576.0;
+      const double nl = double(layers_.size());
+      const double pooled_b = nl * double(pages_) * kIdxDim * 2, cache_b = nl * c.n_slots * (double(c.cache_blocks) * kPageBytes + double(max_blocks_) * 4 + c.cache_blocks * 8.0),
+                   stage_b = double(stage_blocks_) * kPageBytes + (stage_blocks_ < max_blocks_ ? double(R) * (kTop * 4 + 8 + 2 * kHeads * 4) : 0.0),
+                   rows_b = double(R) * (128 * 4 + 512 * 4 + 4096 * 2 + 2048 * 2 + (qo_ ? 4096 * 4 : 0) + (go_ ? 4096 * 4 : 0)), scores_b = double(score_cap_) * 4,
+                   weights_b = nl * 2048.0 * (512 + 128) * 2,
+                   attn_b = double(std::min<int64_t>(kMaxSplitRows, kBatch * kMaxSplits)) * kHeads * (kDim + 2) * 4,
+                   other_b = double(kBatch) * (kTop * 4 + 12) + double(kResolveRows) * kEntries * 12 + c.n_slots * double(max_blocks_) * 4 + nl * c.n_slots * (kHist * (kIdxDim * 4 + 12) + 4 * kIdxDim * 4);
+      std::fprintf(stderr,
+                   "qwen4 qsa extras: %.0f MiB on the card (pooled keys %.0f, decode caches %.0f, prefill stage %.0f for %lld blocks, per-row buffers %.0f for %lld rows, scores %.0f, "
+                   "indexer weights %.0f, attention partials %.0f, other %.0f); %.2f GiB of pinned host memory for the K/V of %lld positions\n",
+                   (pooled_b + cache_b + stage_b + rows_b + scores_b + weights_b + attn_b + other_b) / MiB, pooled_b / MiB, cache_b / MiB, stage_b / MiB, (long long)stage_blocks_, rows_b / MiB,
+                   (long long)R, scores_b / MiB, weights_b / MiB, attn_b / MiB, other_b / MiB, double(layers_.size()) * double(pages_) * kPageBytes / double(1ull << 30),
+                   (long long)c.pool_positions);
+    }
     q.wait();
   }
   ~Qsa() override {
@@ -136,7 +168,8 @@ class Qsa final : public Extras {
     for (auto p : ptab_dev_) sycl::free(p, q_);
     for (void* p : owned_) sycl::free(p, q_);
     free_attn_scratch(q_, asx_);
-    sycl::free(sel_, q_), sycl::free(nsel_, q_), sycl::free(ts_, q_), sycl::free(tc_, q_), sycl::free(slots_, q_), sycl::free(miss_, q_), sycl::free(stage_, q_);
+    sycl::free(sel_, q_), sycl::free(nsel_, q_), sycl::free(ts_, q_), sycl::free(tc_, q_), sycl::free(slots_, q_), sycl::free(tslot_, q_), sycl::free(miss_, q_), sycl::free(stage_, q_);
+    for (int32_t* p : {sel_all_, nsel_all_, ts_all_, tc_all_}) if (p) sycl::free(p, q_);
   }
 
   void ple(sycl::queue&, int, const Rows&, float*) override { no("ple"); }
@@ -302,9 +335,6 @@ class Qsa final : public Extras {
     const int64_t T = rows.n, E = 2048;
     if (T > c_.max_rows) throw std::runtime_error("qwen4 qsa extras: more rows than max_rows");
     // the raw projections apart (prep wants [R][16][512], [R][2][256], [R][2][256] contiguous) and the indexer's
-    eklow::qwen4::copy_cols(q, qkv, 9216, T, 8192, qfull_);
-    eklow::qwen4::copy_cols(q, qkv + 8192, 9216, T, 512, k_);
-    eklow::qwen4::copy_cols(q, qkv + 8704, 9216, T, 512, v_);
     for (const auto& ch : rows.chunks) {
       // pages for the blocks the chunk reaches, the slot's page table
       ensure_pages(ch.slot, ch.start_pos + ch.n);
@@ -317,69 +347,109 @@ class Qsa final : public Extras {
       xmx::matmul(q, act_, L.idx_q, qraw_ + ch.row0 * 512);
       xmx::matmul(q, act_, L.idx_k, kraw_ + ch.row0 * 128);
       Indexer& idx = L.idx[size_t(ch.slot)];
-      // A single row, or a verify block's few rows one after the other as decode steps (the picks and the card cache as a straight decode
-      // run has them: a block's rows then equal that many decode steps, and no layer's whole K/V is staged for a handful of rows).
-      if (ch.n == 1 || ch.verify) {
+      // A single row, or a verify block's few rows together as one decode step (kResolveRows at a time: their scores and picks in one pass, the
+      // cache looked up once for all, one attend; the picks of each row are what a decode run would have picked, and no layer's whole K/V is staged
+      // for a handful of rows).
+      // (a handful of plain rows goes the same way: a row's bits are the same as a verify row's, which the speculative paths rely on; Q3 "verify")
+      if (ch.n == 1 || ch.verify || ch.n <= kDecodePathRows) {
         Cache& cache = L.cache[size_t(ch.slot)];
-        for (int64_t i = 0; i < ch.n; ++i) {
-          const int64_t r = ch.row0 + i, pos = ch.start_pos + i;
-          const RPos rp{rows.rpos_dev + r, rows.n};
-          const float* qf = qfull_ + r * 8192;
-          const float *kk = k_ + r * 512, *vv = v_ + r * 512;
-          float* qo = qo_ + r * 4096;
-          float* go = go_ + r * 4096;
-          float* out = att + r * 4096;
-          prep(q, L.w, rope_, qf, kk, vv, pos, 1, ptab, L.host, Mirror{cache.data, cache.map}, qo, go, rp);
-          idx_pool(q, L.w, rope_, kraw_ + r * 128, pos, 1, ptab, idx, rp);
-          idx_scores(q, L.w, rope_, qraw_ + r * 512, pos, 1, ptab, idx, scores_, stride_, rp);
-          select(q, scores_, stride_, pos, 1, sel_, nsel_);
-          resolve(q, cache, sel_, nsel_, pos, ++L.step[size_t(ch.slot)], slots_, tc_, miss_);
-          gather(q, cache, miss_, ptab, L.host);
-          Picks pk{slots_, kEntries, nsel_, slots_ + kTop, tc_};
-          attend(q, cache.data, qo, go, pk, 1, asx_, out);
-          stage_hook(q, layer, ch.slot, pos, 1, qo, out);
+        for (int64_t i0 = 0; i0 < ch.n; i0 += kResolveRows) {
+          const int nr = int(std::min<int64_t>(kResolveRows, ch.n - i0));
+          const int64_t r0 = ch.row0 + i0, pos0 = ch.start_pos + i0;
+          const RPos rp{rows.rpos_dev + r0, rows.n};
+          const float* qf = qkv + r0 * 9216;
+          const float *kk = qf + 8192, *vv = qf + 8704;
+          float* qo = qo_ ? qo_ + r0 * 4096 : nullptr;
+          float* go = go_ ? go_ + r0 * 4096 : nullptr;
+          float* out = att + r0 * 4096;
+          prep(q, L.w, rope_, qf, kk, vv, pos0, nr, ptab, L.host, Mirror{cache.data, cache.map}, qo, go, rp, qb_ + r0 * 4096, 9216, 9216);
+          idx_pool(q, L.w, rope_, kraw_ + r0 * 128, pos0, nr, ptab, idx, rp);
+          const int64_t sst = (pos0 + nr) / kBlock + 8;  // the scores rows only as long as the context
+          idx_scores(q, L.w, rope_, qraw_ + r0 * 512, pos0, nr, ptab, idx, scores_, sst, rp);
+          select(q, scores_, sst, pos0, nr, sel_, nsel_);
+          if (nr == 1) {
+            resolve(q, cache, sel_, nsel_, pos0, ++L.step[size_t(ch.slot)], slots_, tc_, miss_);
+            gather(q, cache, miss_, ptab, L.host);
+          } else {
+            resolve_rows(q, cache, sel_, nsel_, pos0, nr, ++L.step[size_t(ch.slot)], slots_, tslot_, tc_, miss_);
+            gather(q, cache, miss_, ptab, L.host, nr * kEntries);
+          }
+          Picks pk{slots_, kEntries, nsel_, nr == 1 ? slots_ + kTop : tslot_, tc_};
+          attend(q, cache.data, qo, go ? go : qf + 256, pk, nr, asx_, out, qb_ + r0 * 4096, int(std::min<int64_t>(kTop, (pos0 + nr) / kBlock)), go ? kHeads * kDim : 9216,
+                 go ? kDim : 512);
+          stage_hook(q, layer, ch.slot, pos0, nr, qo, out);
           if (c_.on_picks || c_.on_misses) {
-            int32_t n = 0, m = 0;
-            std::vector<int32_t> sel(kTop);
-            q.memcpy(&n, nsel_, 4);
-            q.memcpy(sel.data(), sel_, kTop * 4);
+            std::vector<int32_t> n(static_cast<size_t>(nr)), sel(static_cast<size_t>(nr) * kTop);
+            int32_t m = 0;
+            q.memcpy(n.data(), nsel_, size_t(nr) * 4);
+            q.memcpy(sel.data(), sel_, sel.size() * 4);
             q.memcpy(&m, cache.ctl, 4).wait();
-            if (c_.on_picks) c_.on_picks(layer, ch.slot, pos, sel.data(), n);
-            if (c_.on_misses) c_.on_misses(layer, ch.slot, pos, m);
+            for (int i = 0; i < nr; ++i) {
+              if (c_.on_picks) c_.on_picks(layer, ch.slot, pos0 + i, &sel[size_t(i) * kTop], n[size_t(i)]);
+              if (c_.on_misses) c_.on_misses(layer, ch.slot, pos0 + i, i == 0 ? m : 0);
+            }
           }
         }
         keep_raw_keys(L, ch, rows);
       } else {
-        const float* qf = qfull_ + ch.row0 * 8192;
-        const float *kk = k_ + ch.row0 * 512, *vv = v_ + ch.row0 * 512;
-        float* qo = qo_ + ch.row0 * 4096;
-        float* go = go_ + ch.row0 * 4096;
+        const float* qf = qkv + ch.row0 * 9216;
+        const float *kk = qf + 8192, *vv = qf + 8704;
+        float* qo = qo_ ? qo_ + ch.row0 * 4096 : nullptr;
+        float* go = go_ ? go_ + ch.row0 * 4096 : nullptr;
         float* out = att + ch.row0 * 4096;
         const int64_t pos0 = ch.start_pos;
         invalidate_blocks(L.cache[size_t(ch.slot)], ch.start_pos / kBlock, (ch.start_pos + ch.n + kBlock - 1) / kBlock + 1);
+        // The layer's K/V of the blocks the chunk reaches go through the stage whole, or, where they do not fit it, a window at a time
+        // (after the scores and picks of all the chunk's rows: the picks of a window's blocks are what its attend uses).
+        const int64_t total_blocks = (pos0 + ch.n + kBlock - 1) / kBlock;
+        const bool windowed = total_blocks > stage_blocks_;
         const int64_t before = (pos0 + kBlock - 1) / kBlock;
-        if (before > 0) stage_from_host(q, stage_, ptab, before, L.host);
+        if (!windowed && before > 0) stage_from_host(q, stage_, ptab, before, L.host);
         const RPos rp{rows.rpos_dev + ch.row0, rows.n};
-        prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{stage_, nullptr}, qo, go, rp);
+        prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{windowed ? nullptr : stage_, nullptr}, qo, go, rp, qb_ + ch.row0 * 4096, 9216, 9216);
         idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos0, int(ch.n), ptab, idx, rp);
         keep_raw_keys(L, ch, rows);
-        for (int64_t b0 = 0; b0 < ch.n; b0 += kBatch) {
-          const int nb = int(std::min<int64_t>(kBatch, ch.n - b0));
-          std::vector<int32_t> ts(static_cast<size_t>(nb)), tc(static_cast<size_t>(nb));
-          for (int i = 0; i < nb; ++i) ts[size_t(i)] = int32_t((pos0 + b0 + i) / kBlock), tc[size_t(i)] = int32_t((pos0 + b0 + i + 1) % kBlock);
-          q.memcpy(ts_, ts.data(), size_t(nb) * 4);
-          q.memcpy(tc_, tc.data(), size_t(nb) * 4);
-          idx_scores(q, L.w, rope_, qraw_ + (ch.row0 + b0) * 512, pos0 + b0, nb, ptab, idx, scores_, stride_, RPos{rows.rpos_dev + ch.row0 + b0, rows.n});
-          select(q, scores_, stride_, pos0 + b0, nb, sel_, nsel_);
-          Picks pk{sel_, kTop, nsel_, ts_, tc_};
-          attend(q, stage_, qo + b0 * 4096, go + b0 * 4096, pk, nb, asx_, out + b0 * 4096);
+        const int64_t sst = (pos0 + ch.n) / kBlock + 8;  // a scores row as long as the context at the chunk's end; the batch as many rows as the scores buffer holds
+        const int64_t nbat = std::max<int64_t>(1, std::min<int64_t>(kBatch, score_cap_ / sst));
+        for (int64_t b0 = 0; b0 < ch.n; b0 += nbat) {
+          const int nb = int(std::min<int64_t>(nbat, ch.n - b0));
+          int32_t *selp = windowed ? sel_all_ + b0 * kTop : sel_, *nselp = windowed ? nsel_all_ + b0 : nsel_, *tsp = windowed ? ts_all_ + b0 : ts_,
+                  *tcp = windowed ? tc_all_ + b0 : tc_;
+          {  // the rows' tail blocks (a block of the chunk: the stage's slot is the block) and valid cells, on the card
+            const int64_t p0 = pos0 + b0;
+            q.parallel_for(sycl::range<1>(size_t(nb)), [=](sycl::id<1> id) {
+              const int64_t p = p0 + int64_t(id[0]);
+              tsp[id[0]] = int32_t(p / kBlock);
+              tcp[id[0]] = int32_t((p + 1) % kBlock);
+            });
+          }
+          idx_scores(q, L.w, rope_, qraw_ + (ch.row0 + b0) * 512, pos0 + b0, nb, ptab, idx, scores_, sst, RPos{rows.rpos_dev + ch.row0 + b0, rows.n});
+          select(q, scores_, sst, pos0 + b0, nb, selp, nselp);
+          if (!windowed) {
+            Picks pk{selp, kTop, nselp, tsp, tcp};
+            attend(q, stage_, qo ? qo + b0 * 4096 : nullptr, go ? go + b0 * 4096 : qf + b0 * 9216 + 256, pk, nb, asx_, out + b0 * 4096, qb_ + (ch.row0 + b0) * 4096,
+                   int(std::min<int64_t>(kTop, (pos0 + b0 + nb) / kBlock)), go ? kHeads * kDim : 9216, go ? kDim : 512);
+            stage_hook(q, layer, ch.slot, pos0 + b0, nb, qo ? qo + b0 * 4096 : nullptr, out + b0 * 4096);
+          }
           if (c_.on_picks) {
             std::vector<int32_t> sel(static_cast<size_t>(nb) * kTop), ns(static_cast<size_t>(nb));
-            q.memcpy(sel.data(), sel_, sel.size() * 4);
-            q.memcpy(ns.data(), nsel_, ns.size() * 4).wait();
+            q.memcpy(sel.data(), selp, sel.size() * 4);
+            q.memcpy(ns.data(), nselp, ns.size() * 4).wait();
             for (int i = 0; i < nb; ++i) c_.on_picks(layer, ch.slot, pos0 + b0 + i, &sel[size_t(i) * kTop], ns[size_t(i)]);
           }
-          stage_hook(q, layer, ch.slot, pos0 + b0, nb, qo + b0 * 4096, out + b0 * 4096);
+        }
+        if (windowed) {
+          const int64_t nw = (total_blocks + stage_blocks_ - 1) / stage_blocks_, wsz = (total_blocks + nw - 1) / nw;
+          for (int64_t w = 0; w < nw; ++w) {
+            const int64_t w0 = w * wsz, wn = std::min(wsz, total_blocks - w0);
+            stage_from_host(q, stage_, ptab + w0, wn, L.host);
+            AttnWindow win;
+            win.w0 = int32_t(w0), win.wn = int32_t(wn), win.carry_in = w > 0, win.carry_out = w + 1 < nw, win.cm = cm_, win.cl = cl_;
+            Picks pk{sel_all_, kTop, nsel_all_, ts_all_, tc_all_};
+            attend(q, stage_, nullptr, go ? go : qf + 256, pk, int(ch.n), asx_, out, qb_ + ch.row0 * 4096, int(std::min<int64_t>(kTop, total_blocks)),
+                   go ? kHeads * kDim : 9216, go ? kDim : 512, &win);
+          }
+          stage_hook(q, layer, ch.slot, pos0, int(ch.n), qo, out);
         }
       }
     }
@@ -451,7 +521,7 @@ class Qsa final : public Extras {
   sycl::queue& q_;
   QsaConfig c_;
   Rope rope_;
-  int64_t pages_ = 0, max_blocks_ = 0, stride_ = 0;
+  int64_t pages_ = 0, max_blocks_ = 0, stride_ = 0, score_cap_ = int64_t(4) << 20;  // floats of the scores buffer (16 MiB)
   std::vector<LayerState> layers_;
   std::map<int, int> layer_index_;
   std::vector<int32_t*> ptab_dev_;
@@ -461,9 +531,13 @@ class Qsa final : public Extras {
   std::vector<int64_t> mtp_written_;  // per slot: cells the MTP layer holds (its pairs: cell j is the pair of position j)
   int mtp_layer_ = -1, n_trunk_ = 0;
   std::vector<void*> owned_;
-  float *qfull_, *k_, *v_, *kraw_, *qraw_, *qo_, *go_, *scores_;
-  int32_t *sel_, *nsel_, *ts_, *tc_, *slots_, *miss_;
+  float *kraw_, *qraw_, *qo_, *go_, *scores_;
+  sycl::half* qb_;
+  int32_t *sel_, *nsel_, *ts_, *tc_, *slots_, *tslot_, *miss_;
   uint8_t* stage_;
+  int64_t stage_blocks_ = 0;
+  int32_t *sel_all_ = nullptr, *nsel_all_ = nullptr, *ts_all_ = nullptr, *tc_all_ = nullptr;
+  float *cm_ = nullptr, *cl_ = nullptr;
   AttnScratch asx_;
   xmx::Activations act_;
 };
