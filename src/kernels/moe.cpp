@@ -1586,7 +1586,7 @@ void ffn(sycl::queue& q, const Layer& L, const float* x, int64_t n_tok, const in
     const int64_t tc = std::min(s.slab, n_tok - t0), P = tc * n_used;
     const bool use_gemm = tc > gemm_min;
     const bool fuse = use_gemm && P > kExperts && env_int("EKLOW_MOE_FUSE", 1) != 0;  // the GEMM gathers its A rows itself
-    const bool classes = use_gemm && P > kExperts && wm == 8 && env_int("EKLOW_MOE_TAILS", 1) != 0;  // tails of up to 64 rows as tiles of 64
+    const bool classes = use_gemm && P > kExperts && wm == 8 && env_int("EKLOW_MOE_TAILS", 0) != 0;  // tails of up to 64 rows as tiles of 64
     int64_t n_big = 0, n_tail = 0;
     const int T = use_gemm ? 16 * wm : kGemvRows;
     // at most one partial tile an expert on the card; the work-groups past the list repeat its last tile
