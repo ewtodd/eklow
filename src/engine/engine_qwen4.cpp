@@ -853,8 +853,8 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     const int slot0 = rows.chunks[0].slot;
     for (int64_t k = 0; k < nsub; ++k) {
       Sub sb;
-      sb.r0 = T_all * k / nsub;
-      sb.n = T_all * (k + 1) / nsub - sb.r0;
+      sb.r0 = group ? k * c_.max_batch : 0;  // the pieces a prompt of separate steps would have: max_batch rows each, the rest in the last
+      sb.n = group ? std::min<int64_t>(c_.max_batch, T_all - sb.r0) : T_all;
       if (group) {
         const int64_t r0 = sb.r0, n = sb.n;
         sb.rows.n = n;
@@ -1012,7 +1012,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     for (size_t ks = 0; ks < subs.size(); ++ks) {
       if (subs.size() > 1) {
         const Sub& sub = subs[ks];
-        T = sub.n, rows = sub.rows, plan = sub.plan, xc = x_ + sub.r0 * HC * E;
+        T = sub.n, rows = sub.rows, plan = sub.plan, xc = x_ + sub.r0 * HC * E, xo = alt, pend = nullptr;  // each sub-batch's streams and pending combine are its own
       }
     // ---- the token mixer
     const bool forced_mix = has_teacher(nm("hc_mixed", il));
@@ -1179,6 +1179,8 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     else if (!forced(nm("l_last", il), xc, T * HC * E)) extras_->hc_combine(q_, f_, inj_, T, xc);
     if (tap_) tap_(il, xc, rows);
     emit(nm("l_last", il), xc, {E, HC, T});
+    // a sub-batch's last combine lands in its own rows of x_ now: f_, o_ and inj_ are the next sub-batch's scratch (the streams may sit in the second buffer)
+    if (subs.size() > 1 && pend) extras_->hc_combine_to(q_, xc, pend, inj_, T, x_ + subs[ks].r0 * HC * E), pend = nullptr;
     mark("hc_combine");
     }  // the sub-batches
   }
