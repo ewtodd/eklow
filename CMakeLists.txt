@@ -362,6 +362,10 @@ add_executable(eklow-qsa-test tools/qwen4_test/qsa_test.cpp)
 target_link_libraries(eklow-qsa-test PRIVATE eklow_qwen4)
 eklow_sycl(eklow-qsa-test)
 
+add_executable(eklow-qsa-mrope-test tools/qwen4_test/qsa_mrope_test.cpp)
+target_link_libraries(eklow-qsa-mrope-test PRIVATE eklow_qwen4)
+eklow_sycl(eklow-qsa-mrope-test)
+
 # Qwen 4 35B-A3B (llama.cpp's qwen4exp, DECISIONS 2026-12-03): the reference's GGUF reader (shards) and ggml's dequantization,
 # and the experts' formats on the card against them.
 add_executable(eklow-moe-qwen4-test tools/moe_qwen4_test/main.cpp)

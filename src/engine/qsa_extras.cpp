@@ -175,9 +175,10 @@ class Qsa final : public Extras {
       if (ch.n == 1) {
         Cache& cache = L.cache[size_t(ch.slot)];
         const int64_t pos = ch.start_pos;
-        prep(q, L.w, rope_, qf, kk, vv, pos, 1, ptab, L.host, Mirror{cache.data, cache.map}, qo, go);
-        idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos, 1, ptab, idx);
-        idx_scores(q, L.w, rope_, qraw_ + ch.row0 * 512, pos, 1, ptab, idx, scores_, stride_);
+        const RPos rp{rows.rpos_dev + ch.row0, rows.n};
+        prep(q, L.w, rope_, qf, kk, vv, pos, 1, ptab, L.host, Mirror{cache.data, cache.map}, qo, go, rp);
+        idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos, 1, ptab, idx, rp);
+        idx_scores(q, L.w, rope_, qraw_ + ch.row0 * 512, pos, 1, ptab, idx, scores_, stride_, rp);
         select(q, scores_, stride_, pos, 1, sel_, nsel_);
         resolve(q, cache, sel_, nsel_, pos, ++L.step[size_t(ch.slot)], slots_, tc_, miss_);
         gather(q, cache, miss_, ptab, L.host);
@@ -196,15 +197,16 @@ class Qsa final : public Extras {
         const int64_t pos0 = ch.start_pos;
         const int64_t before = (pos0 + kBlock - 1) / kBlock;
         if (before > 0) stage_from_host(q, stage_, ptab, before, L.host);
-        prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{stage_, nullptr}, qo, go);
-        idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos0, int(ch.n), ptab, idx);
+        const RPos rp{rows.rpos_dev + ch.row0, rows.n};
+        prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{stage_, nullptr}, qo, go, rp);
+        idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos0, int(ch.n), ptab, idx, rp);
         for (int64_t b0 = 0; b0 < ch.n; b0 += kBatch) {
           const int nb = int(std::min<int64_t>(kBatch, ch.n - b0));
           std::vector<int32_t> ts(static_cast<size_t>(nb)), tc(static_cast<size_t>(nb));
           for (int i = 0; i < nb; ++i) ts[size_t(i)] = int32_t((pos0 + b0 + i) / kBlock), tc[size_t(i)] = int32_t((pos0 + b0 + i + 1) % kBlock);
           q.memcpy(ts_, ts.data(), size_t(nb) * 4);
           q.memcpy(tc_, tc.data(), size_t(nb) * 4);
-          idx_scores(q, L.w, rope_, qraw_ + (ch.row0 + b0) * 512, pos0 + b0, nb, ptab, idx, scores_, stride_);
+          idx_scores(q, L.w, rope_, qraw_ + (ch.row0 + b0) * 512, pos0 + b0, nb, ptab, idx, scores_, stride_, RPos{rows.rpos_dev + ch.row0 + b0, rows.n});
           select(q, scores_, stride_, pos0 + b0, nb, sel_, nsel_);
           Picks pk{sel_, kTop, nsel_, ts_, tc_};
           attend(q, stage_, qo + b0 * 4096, go + b0 * 4096, pk, nb, asx_, out + b0 * 4096);

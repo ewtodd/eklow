@@ -37,6 +37,7 @@
 #include "kernels/moe.hpp"
 #include "kernels/xmx.hpp"
 #include "model/dump.hpp"
+#include "model/image_rows.hpp"
 #include "model/qwen4.hpp"
 #include "rt/copy_engine.hpp"
 
@@ -63,13 +64,23 @@ struct Chunk {
   int64_t start_pos;  // position of tokens[0]
   std::vector<int32_t> tokens;
   int64_t logits_rows = 1;
+  // Images (Qwen3-VL's family: model/image_rows.hpp, DECISIONS "Qwen 4 images"). Spans of `tokens` whose input rows are given (host fp32
+  // [n][n_embd], unscaled) in place of embedding lookups; the tokens of a span are the image pad (248056), which is what the n-gram embedding
+  // hashes for them as llama.cpp does. The spans are in order, never split by a chunk, and an image takes max(nx, ny) positions of the text
+  // for its nx * ny rows: the rotary positions are (t, row, column) = (p, p + i / nx, p + i % nx) from its first, the text after it continues at
+  // p + max(nx, ny). rope_delta is the slot's sequence index minus its rotary position at start_pos (0 until an image has passed; the caller
+  // adds each image's n - max(nx, ny) as `model::mrope_positions` returns it for the chunk). K/V cells and the attention mask stay by the
+  // sequence index start_pos + i.
+  std::vector<model::ImageRows> images = {};
+  int64_t rope_delta = 0;
 };
 
 // A step's rows, chunk after chunk, for the Extras.
 struct Rows {
   int64_t n = 0;
   std::vector<int32_t> token, slot;  // per row, host
-  std::vector<int64_t> pos;          // per row: position in its slot's sequence
+  std::vector<int64_t> pos;          // per row: position in its slot's sequence (the K/V cell)
+  std::vector<int32_t> rpos;         // [3][n]: the rotary positions (time, row, column; all equal for text), model::mrope_positions
   struct Span {
     int slot;
     int64_t row0, n, start_pos;
@@ -77,6 +88,7 @@ struct Rows {
   std::vector<Span> chunks;
   const int32_t* slot_dev = nullptr;  // the same on the card (pos as int32)
   const int32_t* pos_dev = nullptr;
+  const int32_t* rpos_dev = nullptr;  // rpos on the card, [3][n]
 };
 
 // What Qwen 4 adds to Qwen3.6's family. Every method only enqueues on the in-order queue the engine runs on.
