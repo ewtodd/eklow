@@ -241,6 +241,9 @@ class Engine {
   // Feeds the rows of the last step() and drafts. Rows are read from that step's final residuals, so no other step may come between. Returns
   // one MtpDraft per feed (empty for k == 0 or an inactive slot). Rolls the previous round's provisional pairs back first.
   std::vector<MtpDraft> mtp_draft(const std::vector<MtpFeed>& feeds, const MtpPick& pick);
+  // Counts how often the MTP block routes to each expert (per token and expert, over every pass from now on): the profile its experts are placed by.
+  void set_mtp_routing_count(bool on) { mtp_count_ = on; }
+  const std::vector<int64_t>& mtp_expert_counts() const { return mtp_counts_; }
   bool mtp_active(int slot) const { return c_.mtp && mtp_ok_[size_t(slot)]; }
   int64_t mtp_cells(int slot) const { return mtp_len_[size_t(slot)]; }
   // Tests: the logits [pair][vocab] and output streams [pair][hc][E] of every pair the feeds run (appended; null: off).
@@ -365,6 +368,8 @@ class Engine {
 
   // Workspace, sized for max_batch tokens.
   Opt opt_;
+  bool mtp_count_ = false;
+  std::vector<int64_t> mtp_counts_;
   double cold_wait_ms_ = 0, cold_cpu_ms_ = 0;  // EKLOW_STEP_TIMING: a step's host time waiting for the routing, and in the CPU experts
   float* xalt_ = nullptr;  // the second residual buffer of the fused mixes (kFuseRows rows)
   static constexpr int64_t kFuseRows = 16;

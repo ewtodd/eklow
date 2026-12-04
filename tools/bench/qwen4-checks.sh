@@ -19,6 +19,6 @@ flock "$HOME/eklow-perf/gpu.lock" timeout 600 nix develop path:. -c bash -c '
   ./build/eklow-engine-q3-qwen4 --model $M --q0 $Q --experts $P --tests straight,two,snapshot,verify > $out/q3.txt 2>&1
   ./build/eklow-engine-q3-qwen4 --model $M --q0 $Q --pool 4096 --experts $P --tests pool > $out/q3-pool.txt 2>&1
   ./build/eklow-engine-mtp-qwen4 check --model $M --tokens $Q/short --pool 4096 --experts $P --q0h $Q/short-l_last-39.f32 > $out/mtp-check.txt 2>&1
-  for k in 1 2 3; do ./build/eklow-engine-mtp-qwen4 accept --model $M --ids $HOME/qwen4/ids/gsm8k-00.ids,$HOME/qwen4/ids/gsm8k-01.ids,$HOME/qwen4/ids/house-01.ids --k $k --max 256 --pool 70000 --experts $P > $out/mtp-accept-k$k.txt 2>&1; done
+  EKLOW_MTP_ROUTING_OUT=$out/mtp-routing.json ./build/eklow-engine-mtp-qwen4 accept --model $M --ids $HOME/qwen4/ids/gsm8k-00.ids,$HOME/qwen4/ids/gsm8k-01.ids,$HOME/qwen4/ids/house-01.ids,$HOME/qwen4/ids/house-02.ids --ks 1,2,3 --max 256 --pool 70000 --experts $P > $out/mtp-accept.txt 2>&1
 ' || true
 fi

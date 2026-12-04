@@ -97,6 +97,7 @@ struct Rig {
     auto qsa = engine::qwen4::make_qsa(q, *model, qc);
     auto extras = std::make_unique<engine::qwen4::KernelExtras>(q, *model, slots, cfg.max_batch, shards_of(path).back(), 8, std::move(qsa), true);
     eng = std::make_unique<Engine>(q, *model, cfg, std::move(extras));
+    if (std::getenv("EKLOW_MTP_ROUTING_OUT")) eng->set_mtp_routing_count(true);
     V = model->config().n_vocab;
   }
 };
@@ -287,6 +288,13 @@ int main(int argc, char** argv) {
         for (size_t ki = 0; ki < ks.size(); ++ki)
           std::printf("TOTAL k=%lld: %.0f tokens in %.0f steps = %.3f tokens a verify, %.1f ms a step, %.2f tok/s\n", (long long)ks[ki], tot[ki].tok, tot[ki].steps,
                       tot[ki].tok / std::max(tot[ki].steps, 1.0), 1000.0 * tot[ki].dt / std::max(tot[ki].steps, 1.0), tot[ki].tok / std::max(tot[ki].dt, 1e-9));
+        if (const char* ro = std::getenv("EKLOW_MTP_ROUTING_OUT")) {  // the MTP block's routing counts, for a layer-40 row of the placement profile
+          std::ofstream o(ro);
+          o << "{\"mtp\": [";
+          const auto& c = eng->mtp_expert_counts();
+          for (size_t e = 0; e < c.size(); ++e) o << (e ? "," : "") << c[e];
+          o << "]}\n";
+        }
         return 0;
       }
       if (cmd == "two") {
