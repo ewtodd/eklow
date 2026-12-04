@@ -1030,13 +1030,14 @@ void idx_scores(sycl::queue& q, const Weights& w, const Rope& rope, const float*
   const int64_t n_vis_max = (pos0 + R) / kBlock;
   if (n_vis_max < 1) return;
   if (n_vis_max > stride) throw std::runtime_error("qsa: score stride too small");
-  if (!g_score_scalar) note(score_xmx(q, w.idx_q_norm, rope.theta_scale, qraw, pos0, R, ptab, idx.pooled, scores, stride, n_vis_max, rpos.p, rpos.stride));
+  // (a decode row's tiles are latency-bound: no gain over the vector kernel below 16 rows)
+  if (R >= 16 && !g_score_scalar) note(score_xmx(q, w.idx_q_norm, rope.theta_scale, qraw, pos0, R, ptab, idx.pooled, scores, stride, n_vis_max, rpos.p, rpos.stride));
   else note(score_kernel(q, w.idx_q_norm, rope.theta_scale, qraw, pos0, R, ptab, idx.pooled, scores, stride, n_vis_max, rpos.p, rpos.stride));
 }
 
 void select(sycl::queue& q, const float* scores, int64_t stride, int64_t pos0, int R, int32_t* sel, int32_t* n_sel) {
   // a few rows far past the sample size: the several-work-group pass (its candidates may be fewer than 512 if every slice scored low: it then falls back to the whole row)
-  if (R <= kMaxSelRows && pos0 / kBlock > 8192 && !g_select_single) select_multi(q, scores, stride, pos0, R, sel, n_sel);
+  if (R <= kMaxSelRows && pos0 / kBlock > 16384 && !g_select_single) select_multi(q, scores, stride, pos0, R, sel, n_sel);
   else note(select_kernel(q, scores, stride, pos0, R, sel, n_sel));
 }
 
