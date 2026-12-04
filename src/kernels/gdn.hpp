@@ -77,6 +77,7 @@ struct SlotBook {
 struct Plan {
   const SlotStep* dev = nullptr;
   int32_t n_slots = 0, n_tokens = 0, n_rows = 0, max_n = 0;
+  bool plain = true;  // every slot has accept 0 and commit n (plain prefill and decode): the chunkwise scan applies
 };
 // Uploads (to a device allocation that free_plan frees) / frees.
 Plan make_plan(sycl::queue& q, const std::vector<SlotStep>& slots);
@@ -119,13 +120,25 @@ struct Weights {
   float eps;             // the norms' epsilon
 };
 
+// Chunkwise scan (gdn_chunk.cpp): chunks of 64 tokens, the intra-chunk work on the matrix units. A prefill step's scan runs in
+// rounds of kChunkEntries chunks (all slots together), each a prep kernel (the UT transform and the operand tiles, parallel
+// over chunks) and a scan kernel (the state carried chunk to chunk, a thread per head and 8 value rows).
+constexpr int kChunkTokens = 64;
+constexpr int kChunkEntries = 16;           // chunks a round holds
+constexpr int kChunkMinTokens = 128;        // the shortest slot step (its longest slot) that uses the chunkwise form
+constexpr int64_t kChunkRecHalves = 36864;  // fp16 operands of one (chunk, head)
+
 // Per-step buffers shared by all layers (every kernel of a layer runs before the next layer's). Their rows are the step's tokens
 // with each slot's accepted pending tokens in front of its own (prepare copies their saved inputs there), so that the scan walks
 // one run of rows: slot s's token j is row tok0 + shift + j, preceded by its `accept` replayed ones. Plan::n_rows rows are needed.
 struct Scratch {
+  int64_t max_rows = 0;  // the rows allocated
   float* in = nullptr;  // [n_rows][8192]: q | k | v after conv, silu, l2 norm (q scaled)
   float* gb = nullptr;  // [n_rows][64]: exp(g) | beta
   float* o = nullptr;   // [n_rows][4096]: the scan's output
+  // The chunkwise scan's operands (gdn_chunk.cpp); null for scratch of fewer than kChunkMinTokens rows.
+  sycl::half* rec = nullptr;  // [kChunkEntries][32 heads][kChunkRecHalves]
+  float* glast = nullptr;     // [kChunkEntries][32]: exp of a chunk's total log decay
 };
 Scratch alloc_scratch(sycl::queue& q, int64_t max_rows);
 void free_scratch(sycl::queue& q, Scratch& s);
@@ -138,7 +151,12 @@ struct Inputs {
 
 // The kernels, one layer. They only enqueue (the queue must be in order) and return the kernel's event, for timing.
 sycl::event prepare(sycl::queue& q, const Weights& w, const Cache& c, int layer, const Plan& p, const Inputs& in, const Scratch& s);
+// The recurrence: the chunkwise kernels for a plain step of kChunkMinTokens+ tokens a slot (EKLOW_GDN_SCAN=seq forces the sequential
+// one), else the sequential kernel.
 sycl::event scan(sycl::queue& q, const Cache& c, int layer, const Plan& p, const Scratch& s);
+sycl::event scan_seq(sycl::queue& q, const Cache& c, int layer, const Plan& p, const Scratch& s);
+sycl::event scan_chunked(sycl::queue& q, const Cache& c, int layer, const Plan& p, const Scratch& s, int stages = 3);  // stages: 1 prep, 2 scan (bench)
+bool chunked_ok(const Plan& p, const Scratch& s);
 // y = rmsnorm(o_h) * norm_w * sigmoid(z_h) into `out` (set_rows(out, n_tokens, 4096): int8 up to xmx::kFp16Rows rows, fp16
 // above), and the tokens left pending saved into the pending buffers.
 sycl::event gated_norm(sycl::queue& q, const Weights& w, const Cache& c, int layer, const Plan& p, const Inputs& in, const Scratch& s,

@@ -2,7 +2,7 @@
 # Interleaved A/B of Qwen 4 decode options, engine level, on fiona, from the tree's directory (qwen4/opt-decode):
 #   tools/bench/qwen4-decode-ab.sh CASE OPTS [ROUNDS] [extra eklow-engine-run-qwen4 arguments]
 # CASE long (12k) or deep (33k) of ~/qwen4/q0; OPTS the Engine::Opt names switched (A: off, B: on), e.g. hc_fuse,shared_early (the names:
-# hc_fuse shared_early q8_threads route_pack up4). One process, one prompt: the snapshot after it, then ROUNDS times the 31 greedy steps with
+# hc_fuse shared_early q8_threads route_pack up4 router_fused). One process, one prompt: the snapshot after it, then ROUNDS times the 31 greedy steps with
 # the options off, restored, on, restored (median step of each side, and each side's top-1 and KL against llama.cpp's logits).
 # Production placement: the experts of ~/qwen4/profile-real.json, as many as fit with production's side models (EKLOW_PLACEMENT_FREE_MB
 # stands in for them: 3,559 of 10,496 hot, as eklow-server reports). Holds the card's lock for the run (at most 10 minutes) unless NOLOCK is set

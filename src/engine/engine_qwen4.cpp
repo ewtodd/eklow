@@ -55,7 +55,19 @@ float* Engine::dev(int64_t n) {
   auto* p = sycl::malloc_device<float>(size_t(std::max<int64_t>(n, 1)), q_);
   if (!p) throw std::runtime_error("qwen4 engine: out of device memory");
   owned_.push_back(p);
+  if (n * 4 >= (int64_t(8) << 20)) idle_regions_.push_back({p, size_t(n) * 4});  // a step buffer: idle between steps (idle_workspace)
   return p;
+}
+
+std::vector<std::pair<void*, size_t>> Engine::idle_workspace() const {
+  std::vector<std::pair<void*, size_t>> r = idle_regions_;
+  for (const xmx::Activations* a : {&act_, &act_ssm_}) {
+    r.push_back({a->q, size_t(a->capacity)});
+    r.push_back({a->h, size_t(a->capacity) * 2});
+  }
+  r.push_back({gscratch_.in, size_t(gscratch_.max_rows) * (gdn::kChannels + 64 + gdn::kInner) * 4});
+  std::stable_sort(r.begin(), r.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+  return r;
 }
 
 cpu::QType Engine::cpu_type(gguf::Type t) {
@@ -164,6 +176,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   };
 
   head_w_ = matrix({&need("output.weight")});
+  mem("the LM head (Q8_0)");
   act_head_ = xmx::alloc_activations(q_, xmx::kFp16Rows, E);
   embd_ = &need("token_embd.weight");
   emb_host_ = sycl::malloc_host<float>(size_t(B * E), q_);
@@ -209,6 +222,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
     L.shexp_gate = vec(b + "ffn_gate_inp_shexp.weight");
     layers_.push_back(std::move(L));
   }
+  mem("the 40 trunk layers' dense weights (DeltaNet and attention projections, shared experts, routers)");
   if (c_.mtp) {
     // the MTP block's own tensors (llama.cpp's graph_mtp): eh_proj [2 n_embd -> n_embd] over [enorm(e); hnorm_s(h_s)] a stream, the norms
     const std::string b = "blk." + std::to_string(NL) + ".nextn.";
@@ -244,7 +258,11 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   // Workspace.
   const int64_t G = c_.max_group;  // rows of a layer-major group: the streams and the step's index arrays hold all of them
   x_ = dev(G * HCD);
-  xalt_ = dev(kFuseRows * HCD);
+  xalt_ = dev(c_.mtp ? kFuseRows * HCD : G * HCD);  // without the MTP block's buffers (mh_) the prefill rows' second stream buffer is its own
+  rcount_ = sycl::malloc_device<int32_t>(16, q_);
+  if (!rcount_) throw std::runtime_error("qwen4 engine: out of device memory");
+  q_.memset(rcount_, 0, 16 * sizeof(int32_t)).wait();
+  owned_.push_back(rcount_);
   if (const char* v = std::getenv("EKLOW_MTP_VOCAB")) c_.mtp_vocab = std::atoll(v);  // experiments: the draft's head over the first N ids
   if (const char* o = std::getenv("EKLOW_Q4_OPT")) {
     std::stringstream ss(o);
@@ -253,9 +271,11 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
       const bool on = t[0] != '-';
       const std::string n = (t[0] == '-' || t[0] == '+') ? t.substr(1) : t;
       if (n == "hc_fuse") opt_.hc_fuse = on;
+      else if (n == "hc_prefill_fuse") opt_.hc_prefill_fuse = on;
       else if (n == "shared_early") opt_.shared_early = on;
       else if (n == "q8_threads") opt_.q8_threads = on;
       else if (n == "route_pack") opt_.route_pack = on;
+      else if (n == "router_fused") opt_.router_fused = on;
       else if (n == "up4") opt_.up4 = on;
       else throw std::runtime_error("EKLOW_Q4_OPT: unknown option " + n);
     }
@@ -873,9 +893,12 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   if (card_cold) start_stage(0, 0);
   // Decode-sized steps fold each block's combine into the next mix (hc_mix_fused): the streams ping-pong between x_ and xalt_, `pend` is the
   // block (with inj_) whose combine into xc is still to do. Dumps, teachers and taps want every combine as a stage of its own.
-  const bool fuse = opt_.hc_fuse && T <= kFuseRows && !dump && !teacher && !tap_ && extras_->hc_fused();
+  // Prefill chunks too (opt hc_prefill_fuse), with the MTP draft's idle buffer mh_ as the second stream buffer (a step has no draft pass inside it; xalt_ without the draft): the combine pass over
+  // the streams (0.7 ms a call at 4,096 rows) goes into the mix's first kernel (+0.34 ms there).
+  float* const alt = T <= kFuseRows ? xalt_ : (opt_.hc_prefill_fuse ? (c_.mtp ? mh_ : xalt_) : nullptr);
+  const bool fuse = opt_.hc_fuse && alt && !dump && !teacher && !tap_ && extras_->hc_fused();
   float* xc = x_;
-  float* xo = xalt_;
+  float* xo = alt;
   const float* pend = nullptr;
   auto mixin = [&](int il, bool ffn) {
     if (fuse && pend) {
@@ -961,12 +984,16 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     emit(nm("hc_inject", il, true), inj_, {HC, T});
     mark("hc_mix");
     // router
-    mm32(L.router, cfg_.n_expert, E, cur_, lg_);
     const bool cold_card = card_cold && L.cold_set.bytes > 0;
     const bool cold_cpu = !L.cold_ref.empty() && !cold_card;
     sycl::event packed;
+    // the router's matmul, the routing and the host copies as one launch (Opt::router_fused), else the matmul and then route_pack or route
+    const bool fused_router = cold_cpu && opt_.router_fused && T <= 16 && E % 256 == 0 && E % 128 == 0;
+    if (fused_router) packed = eklow::qwen4::router_pack(q_, L.router, cur_, T, cfg_.n_expert, E, NU, lg_, ids_, wts_, hids_, hw_, hx_, rcount_);
+    else mm32(L.router, cfg_.n_expert, E, cur_, lg_);
     // with cold experts the routing and the cold path's host copies are one launch (Opt::route_pack), else two
-    if (cold_cpu && opt_.route_pack && E % 256 == 0) packed = eklow::qwen4::route_pack(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_, cur_, E, hids_, hw_, hx_);
+    if (fused_router) {
+    } else if (cold_cpu && opt_.route_pack && E % 256 == 0) packed = eklow::qwen4::route_pack(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_, cur_, E, hids_, hw_, hx_);
     else eklow::qwen4::route(q_, lg_, T, cfg_.n_expert, NU, ids_, wts_);
     emit(nm("ffn_moe_logits", il), lg_, {cfg_.n_expert, T});
     emit(nm("ffn_moe_weights_norm", il), wts_, {NU, T});
@@ -977,7 +1004,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       dump->put(nm("ffn_moe_topk", il), std::vector<float>(h.begin(), h.end()), {NU, T});
     }
     // experts: the cold ones on the host while the card runs the hot ones, or (a long step) the cold set copied onto the card a layer ahead and run there
-    if (cold_cpu && !(opt_.route_pack && E % 256 == 0)) packed = ik::pack_host(q_, ids_, wts_, cur_, T, NU, E, hids_, hw_, hx_);
+    if (cold_cpu && !fused_router && !(opt_.route_pack && E % 256 == 0)) packed = ik::pack_host(q_, ids_, wts_, cur_, T, NU, E, hids_, hw_, hx_);
     const float* cold_rows = nullptr;
     if (cold_card) {
       if (ks == 0) {  // the layer's cold set is staged once for every sub-batch
@@ -1053,16 +1080,20 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   float* mixed = rows_ + R * HC * E;
   extras_->hc_head(q_, rows_, R, mixed);
   emit("result_norm", mixed, {E, R});
+  mark("head_mix");
   for (int64_t r0 = 0; r0 < R; r0 += xmx::kFp16Rows) {
     const int64_t rc = std::min<int64_t>(xmx::kFp16Rows, R - r0);
     act_head_.k = E;
     xmx::quantize(q_, mixed + r0 * E, rc, act_head_);
     xmx::matmul(q_, act_head_, head_w_, logits_ + r0 * V);
   }
+  mark("head_gemv");
   std::vector<float> out(size_t(R * V));
   spin_wait_event(q_.memcpy(out.data(), logits_, out.size() * sizeof(float)), 2);
+  mark("logits_copy");
   if (dump && dump->wants("result_output")) dump->put("result_output", out, {V, R});
   if (step_timing) {
+    std::fprintf(stderr, "step: %.2f ms from the step's start to the first layer (rows, uploads, plan, embeddings)\n", std::chrono::duration<double, std::milli>(t_work0 - t_step0).count());
     std::fprintf(stderr, "step: the layers were submitted after %.2f ms\n", std::chrono::duration<double, std::milli>(t_submitted - t_step0).count());
     std::fprintf(stderr, "step: cold rows: the host waited %.2f ms for the card's routing and spent %.2f ms on the CPU experts\n", cold_wait_ms_, cold_cpu_ms_);
     std::fprintf(stderr, "step: of %d layers with cold experts the CPU finished last in %d; the CPU's rows waited %.2f ms for the card\n", cold_layers_, cold_cpu_last_, cold_card_late_ms_);
