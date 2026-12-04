@@ -456,15 +456,15 @@ namespace {
 // The engine thread has nothing else to do while it waits for the card (the routing of a layer's cold experts, the end of a step, the logits):
 // it polls the event instead of sleeping on it (a blocking wait costs a wake-up each time: 29 cold layers a step, 33.9 -> 30.9 ms a step on
 // fiona). EKLOW_COLD_SPIN=0 sleeps as before.
-bool spin_waits_on() {
-  static const bool on = [] {
+int spin_mode() {
+  static const int on = [] {
     const char* e = std::getenv("EKLOW_COLD_SPIN");
-    return !(e && e[0] == '0');
+    return e ? std::atoi(e) : 1;  // 0 sleeps, 1 polls the cold routing, 2 polls the step end and the logits too
   }();
   return on;
 }
-void spin_wait_event(sycl::event e) {
-  if (!spin_waits_on()) return e.wait();
+void spin_wait_event(sycl::event e, int need = 1) {
+  if (spin_mode() < need) return e.wait();
   while (e.get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete) _mm_pause();
   e.wait();  // (the completed event's bookkeeping)
 }
@@ -846,7 +846,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   }
   if (pend) extras_->hc_combine_to(q_, xc, pend, inj_, T, x_);  // the last layer's combine, into x_ whichever buffer the streams are in
   const auto t_submitted = std::chrono::steady_clock::now();
-  spin_wait_event(q_.ext_oneapi_submit_barrier());
+  spin_wait_event(q_.ext_oneapi_submit_barrier(), 2);
   gdn::free_plan(q_, plan);
   (void)t_work0;
   // EKLOW_PLACEMENT_LOG: the card's lowest free memory after a step (what the driver and the kernels took after the experts' placement)
@@ -876,7 +876,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     xmx::matmul(q_, act_head_, head_w_, logits_ + r0 * V);
   }
   std::vector<float> out(size_t(R * V));
-  spin_wait_event(q_.memcpy(out.data(), logits_, out.size() * sizeof(float)));
+  spin_wait_event(q_.memcpy(out.data(), logits_, out.size() * sizeof(float)), 2);
   if (dump && dump->wants("result_output")) dump->put("result_output", out, {V, R});
   if (step_timing) {
     std::fprintf(stderr, "step: the layers were submitted after %.2f ms\n", std::chrono::duration<double, std::milli>(t_submitted - t_step0).count());
