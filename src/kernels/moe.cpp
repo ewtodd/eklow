@@ -1220,6 +1220,7 @@ sycl::event ColdStager::stage(const Layer& L, uint8_t* dst, const ref::Weight& g
                               uint64_t down_stride, const std::vector<ExpertSrc>& src, const int32_t* slot_of_pinned, sycl::event region_free) {
   Impl& m = *p_;
   region_free.wait();
+  static const int skip = env_int("EKLOW_STAGER_SKIP", 0);  // timing only: 1 no host copy, 2 no repack, 4 no DMA
   if (L.slot_of_offset) m.ce.copy(dst + L.slot_of_offset, slot_of_pinned, size_t(L.n_expert) * 4);
   const uint64_t gu_stride = 2 * gate_stride;
   const int64_t n = int64_t(src.size());
@@ -1239,20 +1240,26 @@ sycl::event ColdStager::stage(const Layer& L, uint8_t* dst, const ref::Weight& g
         std::memcpy(h + m.gu_bytes + uint64_t(i) * down_stride, x.down, down_stride);
       }
     };
+    if (!(skip & 1)) {
     const int nt = std::min(cnt, 4);
     std::vector<std::thread> th;
     for (int t = 1; t < nt; ++t) th.emplace_back(task, cnt * t / nt, cnt * (t + 1) / nt);
     task(0, cnt / nt);
     for (auto& t : th) t.join();
-    m.ce.copy(d, h, size_t(cnt) * gu_stride);
-    m.ce.copy(d + m.gu_bytes, h + m.gu_bytes, size_t(cnt) * down_stride);
+    }
+    if (!(skip & 4)) {
+      m.ce.copy(d, h, size_t(cnt) * gu_stride);
+      m.ce.copy(d + m.gu_bytes, h + m.gu_bytes, size_t(cnt) * down_stride);
+    }
     const int f = m.ce.fence();
     m.fence[size_t(s)] = f;
     m.q.ext_oneapi_submit_barrier({m.ce.event(f)});
+    if (!(skip & 2)) {
     repack_dispatch(m.q, L.gate_up.format, d, gu_stride, gate_raw.row_bytes, L.gate_up.k, L.gate_up.n, L.gate_up.cg, true,
                     dst + L.gate_up.offset + uint64_t(e0) * L.gate_up.expert_bytes, L.gate_up.expert_bytes, cnt);
     repack_dispatch(m.q, L.down.format, d + m.gu_bytes, down_stride, down_raw.row_bytes, L.down.k, L.down.n, L.down.cg, false,
                     dst + L.down.offset + uint64_t(e0) * L.down.expert_bytes, L.down.expert_bytes, cnt);
+    }
     last = m.rep[size_t(s)] = m.q.ext_oneapi_submit_barrier();
   }
   if (n == 0) {
