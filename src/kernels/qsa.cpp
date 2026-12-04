@@ -91,7 +91,7 @@ sycl::event prep_kernel(sycl::queue& q, const Weights& w, float theta_scale, con
         sycl::group_barrier(grp);
       }
       if (kind < kHeads) {
-        q_out[(int64_t(r) * kHeads + kind) * kDim + i] = x;
+        if (q_out) q_out[(int64_t(r) * kHeads + kind) * kDim + i] = x;
         // the B tile of the scores' dpas: [r][kv head][k step of 16 dims][(dim pair) * 16 + head * 2 + dim % 2], q / 16 (an exact scaling) as fp16
         if (qb_out)
           qb_out[((int64_t(r) * kKvHeads + kind / kGroup) * 16 + i / 16) * 128 + ((i % 16) / 2) * 16 + (kind % kGroup) * 2 + (i % 2)] = sycl::half(x * 0.0625f);
@@ -924,24 +924,24 @@ struct AttnX {
           sv.select<4, 1>(0) = scv.select<4, 4>(g);
           sv.select<4, 1>(4) = scv.select<4, 4>(16 + g);
           const simd<float, 8> svf = sv;
-          S += ag * svf.replicate_vs_w_hs<8, 1, 8, 0>();
+          S += ag * svf.replicate_vs_w_hs<8, 1, 8, 0>(0);
         }
         // keys that are not there: -inf
         simd<int32_t, 8> ccv = simd<int32_t, 8>(0, 1) & 3, nv8;
-        nv8.select<4, 1>(0) = nvv[tl * 2];
-        nv8.select<4, 1>(4) = nvv[tl * 2 + 1];
+        nv8.select<4, 1>(0) = int32_t(nvv[tl * 2]);
+        nv8.select<4, 1>(4) = int32_t(nvv[tl * 2 + 1]);
         simd<int32_t, 8> bad8 = 0;
         bad8.merge(1, ccv >= nv8);
-        const simd<int32_t, 64> bad64 = bad8.replicate_vs_w_hs<8, 1, 8, 0>();
+        const simd<int32_t, 64> bad64 = bad8.replicate_vs_w_hs<8, 1, 8, 0>(0);
         S.merge(simd<float, 64>(-std::numeric_limits<float>::infinity()), bad64 != 0);
         St[tl] = S;
       }
       // softmax over the chunk's 16 keys, per head (a column)
-      simd<float, 32> a0 = esimd::max(St[0].select<32, 1>(0), St[0].select<32, 1>(32));
-      simd<float, 32> a1 = esimd::max(St[1].select<32, 1>(0), St[1].select<32, 1>(32));
-      const simd<float, 32> a2 = esimd::max(a0, a1);
-      const simd<float, 16> a3 = esimd::max(a2.select<16, 1>(0), a2.select<16, 1>(16));
-      const simd<float, 8> cm = esimd::max(a3.select<8, 1>(0), a3.select<8, 1>(8));
+      simd<float, 32> a0 = esimd::max(simd<float, 32>(St[0].select<32, 1>(0)), simd<float, 32>(St[0].select<32, 1>(32)));
+      simd<float, 32> a1 = esimd::max(simd<float, 32>(St[1].select<32, 1>(0)), simd<float, 32>(St[1].select<32, 1>(32)));
+      simd<float, 32> a2 = esimd::max(a0, a1);
+      simd<float, 16> a3 = esimd::max(simd<float, 16>(a2.select<16, 1>(0)), simd<float, 16>(a2.select<16, 1>(16)));
+      const simd<float, 8> cm = esimd::max(simd<float, 8>(a3.select<8, 1>(0)), simd<float, 8>(a3.select<8, 1>(8)));
       const simd<float, 8> mn = esimd::max(m, cm);
       const simd<float, 8> alpha = esimd::exp(m - mn);
       m = mn;
@@ -950,25 +950,25 @@ struct AttnX {
       P[0] = esimd::exp(St[0] - mb);
       P[1] = esimd::exp(St[1] - mb);
       {
-        const simd<float, 64> ps = P[0] + P[1];
-        const simd<float, 32> b0 = ps.select<32, 1>(0) + ps.select<32, 1>(32);
-        const simd<float, 16> b1 = b0.select<16, 1>(0) + b0.select<16, 1>(16);
-        l = l * alpha + (b1.select<8, 1>(0) + b1.select<8, 1>(8));
+        simd<float, 64> ps = P[0] + P[1];
+        simd<float, 32> b0 = simd<float, 32>(ps.select<32, 1>(0)) + simd<float, 32>(ps.select<32, 1>(32));
+        simd<float, 16> b1 = simd<float, 16>(b0.select<16, 1>(0)) + simd<float, 16>(b0.select<16, 1>(16));
+        l = l * alpha + (simd<float, 8>(b1.select<8, 1>(0)) + simd<float, 8>(b1.select<8, 1>(8)));
       }
-      const simd<float, 64> ap = alpha.replicate_vs_w_hs<8, 1, 8, 0>();
+      const simd<float, 64> ap = alpha.replicate_vs_w_hs<8, 1, 8, 0>(0);
 #pragma unroll
       for (int d = 0; d < 8; ++d) O[d] *= ap;
       // P^T [key][head] -> P [head][key] as the A operand of P.V
       simd<sycl::half, 128> AP;
 #pragma unroll
       for (int tl = 0; tl < 2; ++tl) {
-        const simd<sycl::half, 64> Ph = P[tl];
-        const auto Pu = Ph.bit_cast_view<uint32_t>();
+        simd<sycl::half, 64> Ph = P[tl];
+        auto Pu = Ph.bit_cast_view<uint32_t>();
         simd<sycl::half, 128> Tb = 0;
         auto Tbu = Tb.bit_cast_view<uint32_t>();
 #pragma unroll
         for (int p = 0; p < 4; ++p) Tbu.select<8, 1>(p * 8) = Pu.select<8, 4>(p);
-        const simd<float, 64> Ct = xmxd::dpas<8, 8, float>(simd<float, 64>(0), Tb, eye);
+        simd<float, 64> Ct = xmxd::dpas<8, 8, float>(simd<float, 64>(0), Tb, eye);
 #pragma unroll
         for (int h = 0; h < 8; ++h) AP.select<8, 1>(h * 16 + tl * 8) = simd<sycl::half, 8>(Ct.select<8, 1>(h * 8));
       }
@@ -995,10 +995,10 @@ struct AttnX {
     // the head's rows: O [head][dim]
     if (S == 1) {
       const simd<float, 8> inv = simd<float, 8>(1.0f) / l;
-      const simd<float, 64> invp = inv.replicate_vs_w_hs<8, 1, 8, 0>();
+      const simd<float, 64> invp = inv.replicate_vs_w_hs<8, 1, 8, 0>(0);
 #pragma unroll
       for (int d = 0; d < 8; ++d) {
-        const simd<float, 64> v = O[d] * invp;
+        simd<float, 64> v = O[d] * invp;
 #pragma unroll
         for (int h = 0; h < 8; ++h) {
           const int64_t at = (int64_t(r) * kHeads + kvh * kGroup + h) * kDim + q4 * 64 + d * 8;

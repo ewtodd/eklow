@@ -108,7 +108,11 @@ class Qsa final : public Extras {
     mtp_written_.assign(size_t(c.n_slots), 0);
     const int64_t R = c.max_rows;
     qfull_ = dev(R * 8192), k_ = dev(R * 512), v_ = dev(R * 512), kraw_ = dev(R * 128), qraw_ = dev(R * 512);
-    qo_ = dev(R * 4096), go_ = dev(R * 4096);
+    qo_ = kKvMode == 4 && !c.on_stage ? nullptr : dev(R * 4096);  // fp32 q: the hook, or the scalar kernel
+    go_ = dev(R * 4096);
+    qb_ = static_cast<sycl::half*>(sycl::malloc_device(size_t(R) * 4096 * sizeof(sycl::half), q));
+    if (!qb_) throw std::runtime_error("qwen4 qsa extras: out of device memory");
+    owned_.push_back(qb_);
     scores_ = dev(int64_t(kBatch) * stride_);
     sel_ = sycl::malloc_device<int32_t>(size_t(kBatch) * kTop, q);
     nsel_ = sycl::malloc_device<int32_t>(kBatch, q);
@@ -326,17 +330,17 @@ class Qsa final : public Extras {
           const RPos rp{rows.rpos_dev + r, rows.n};
           const float* qf = qfull_ + r * 8192;
           const float *kk = k_ + r * 512, *vv = v_ + r * 512;
-          float* qo = qo_ + r * 4096;
+          float* qo = qo_ ? qo_ + r * 4096 : nullptr;
           float* go = go_ + r * 4096;
           float* out = att + r * 4096;
-          prep(q, L.w, rope_, qf, kk, vv, pos, 1, ptab, L.host, Mirror{cache.data, cache.map}, qo, go, rp);
+          prep(q, L.w, rope_, qf, kk, vv, pos, 1, ptab, L.host, Mirror{cache.data, cache.map}, qo, go, rp, qb_ + r * 4096);
           idx_pool(q, L.w, rope_, kraw_ + r * 128, pos, 1, ptab, idx, rp);
           idx_scores(q, L.w, rope_, qraw_ + r * 512, pos, 1, ptab, idx, scores_, stride_, rp);
           select(q, scores_, stride_, pos, 1, sel_, nsel_);
           resolve(q, cache, sel_, nsel_, pos, ++L.step[size_t(ch.slot)], slots_, tc_, miss_);
           gather(q, cache, miss_, ptab, L.host);
           Picks pk{slots_, kEntries, nsel_, slots_ + kTop, tc_};
-          attend(q, cache.data, qo, go, pk, 1, asx_, out);
+          attend(q, cache.data, qo, go, pk, 1, asx_, out, qb_ + r * 4096, int(std::min<int64_t>(kTop, (pos + 1) / kBlock)));
           stage_hook(q, layer, ch.slot, pos, 1, qo, out);
           if (c_.on_picks || c_.on_misses) {
             int32_t n = 0, m = 0;
@@ -352,7 +356,7 @@ class Qsa final : public Extras {
       } else {
         const float* qf = qfull_ + ch.row0 * 8192;
         const float *kk = k_ + ch.row0 * 512, *vv = v_ + ch.row0 * 512;
-        float* qo = qo_ + ch.row0 * 4096;
+        float* qo = qo_ ? qo_ + ch.row0 * 4096 : nullptr;
         float* go = go_ + ch.row0 * 4096;
         float* out = att + ch.row0 * 4096;
         const int64_t pos0 = ch.start_pos;
@@ -360,7 +364,7 @@ class Qsa final : public Extras {
         const int64_t before = (pos0 + kBlock - 1) / kBlock;
         if (before > 0) stage_from_host(q, stage_, ptab, before, L.host);
         const RPos rp{rows.rpos_dev + ch.row0, rows.n};
-        prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{stage_, nullptr}, qo, go, rp);
+        prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{stage_, nullptr}, qo, go, rp, qb_ + ch.row0 * 4096);
         idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos0, int(ch.n), ptab, idx, rp);
         keep_raw_keys(L, ch, rows);
         for (int64_t b0 = 0; b0 < ch.n; b0 += kBatch) {
@@ -372,14 +376,15 @@ class Qsa final : public Extras {
           idx_scores(q, L.w, rope_, qraw_ + (ch.row0 + b0) * 512, pos0 + b0, nb, ptab, idx, scores_, stride_, RPos{rows.rpos_dev + ch.row0 + b0, rows.n});
           select(q, scores_, stride_, pos0 + b0, nb, sel_, nsel_);
           Picks pk{sel_, kTop, nsel_, ts_, tc_};
-          attend(q, stage_, qo + b0 * 4096, go + b0 * 4096, pk, nb, asx_, out + b0 * 4096);
+          attend(q, stage_, qo ? qo + b0 * 4096 : nullptr, go + b0 * 4096, pk, nb, asx_, out + b0 * 4096, qb_ + (ch.row0 + b0) * 4096,
+                 int(std::min<int64_t>(kTop, (pos0 + b0 + nb) / kBlock)));
           if (c_.on_picks) {
             std::vector<int32_t> sel(static_cast<size_t>(nb) * kTop), ns(static_cast<size_t>(nb));
             q.memcpy(sel.data(), sel_, sel.size() * 4);
             q.memcpy(ns.data(), nsel_, ns.size() * 4).wait();
             for (int i = 0; i < nb; ++i) c_.on_picks(layer, ch.slot, pos0 + b0 + i, &sel[size_t(i) * kTop], ns[size_t(i)]);
           }
-          stage_hook(q, layer, ch.slot, pos0 + b0, nb, qo + b0 * 4096, out + b0 * 4096);
+          stage_hook(q, layer, ch.slot, pos0 + b0, nb, qo ? qo + b0 * 4096 : nullptr, out + b0 * 4096);
         }
       }
     }
@@ -462,6 +467,7 @@ class Qsa final : public Extras {
   int mtp_layer_ = -1, n_trunk_ = 0;
   std::vector<void*> owned_;
   float *qfull_, *k_, *v_, *kraw_, *qraw_, *qo_, *go_, *scores_;
+  sycl::half* qb_;
   int32_t *sel_, *nsel_, *ts_, *tc_, *slots_, *miss_;
   uint8_t* stage_;
   AttnScratch asx_;
