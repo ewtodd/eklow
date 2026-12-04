@@ -151,8 +151,7 @@ struct Inputs {
 
 // The kernels, one layer. They only enqueue (the queue must be in order) and return the kernel's event, for timing.
 sycl::event prepare(sycl::queue& q, const Weights& w, const Cache& c, int layer, const Plan& p, const Inputs& in, const Scratch& s);
-// The recurrence: the chunkwise kernels for a plain step of kChunkMinTokens+ tokens a slot (EKLOW_GDN_SCAN=seq forces the sequential
-// one), else the sequential kernel.
+// The recurrence: the sequential kernel, or with EKLOW_GDN_SCAN=chunk (a plain step of kChunkMinTokens+ tokens a slot) the chunkwise kernels (DECISIONS 2026-12-05: slower so far).
 sycl::event scan(sycl::queue& q, const Cache& c, int layer, const Plan& p, const Scratch& s);
 sycl::event scan_seq(sycl::queue& q, const Cache& c, int layer, const Plan& p, const Scratch& s);
 sycl::event scan_chunked(sycl::queue& q, const Cache& c, int layer, const Plan& p, const Scratch& s, int stages = 3);  // stages: 1 prep, 2 scan (bench)
