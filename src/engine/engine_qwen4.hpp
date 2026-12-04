@@ -374,6 +374,7 @@ class Engine {
   // The DeltaNet state.
   gdn::Cache gcache_;
   gdn::Scratch gscratch_;
+  xmx::F32Split rsplit_;  // the router on the matrix units at prefill rows (fp16 hi/lo split of both operands); n == 0 when off
   std::vector<gdn::SlotBook> gbook_;
 
   // The cold path (pinned host memory the card writes the routing and inputs to, and the cold rows come back through).

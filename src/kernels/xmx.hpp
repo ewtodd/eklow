@@ -129,6 +129,26 @@ extern std::vector<sycl::event>* g_event_log;
 // queue must be in order); the caller waits.
 void matmul(sycl::queue& q, const Activations& a, const Weight& w, float* out);
 
+// hc's mix epilogue (xmx.cpp): the up matrix has 4 streams x S rows [stream][feature]; mixed[m][S] = 0.25 sum_s x[m][s][f] inv[m][s] gamma[s][f] sigmoid(a . w^T)
+// (x fp32 [m][4 S], inv [m][4], gamma [4 S]). fp16 activations, a Q8_0I weight; enqueues only.
+struct HcMixArgs {
+  const float* x;
+  const float* inv;
+  const float* gamma;
+  float* mixed;
+};
+// fp32 matrices at prefill rows on the matrix units (xmx.cpp): the router.
+struct F32Split {
+  int64_t n = 0, k = 0;
+  Weight w;       // K 3k, N n, F16 tiles rebuilt by every call
+  Activations a;  // K 3k fp16 tiles: [hi | lo | hi]
+};
+F32Split alloc_f32_split(sycl::queue& q, int64_t max_rows, int64_t n, int64_t k);
+void free_f32_split(sycl::queue& q, F32Split& s);
+void matmul_f32_split(sycl::queue& q, F32Split& s, const float* w, const float* x, int64_t m, float* out);
+
+void matmul_hcmix(sycl::queue& q, const Activations& a, const Weight& w, const HcMixArgs& hc);
+
 // The activation of the fused GLU kernels: the GeGLU (gelu_tanh(gate) * up) or Qwen's SwiGLU (silu(gate) * up).
 // The kernels named geglu serve both; the default is GeGLU, so existing callers are unchanged.
 enum class Glu : uint8_t { Gelu, Silu };

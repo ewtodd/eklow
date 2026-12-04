@@ -1,6 +1,7 @@
 #include "kernels/hc.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -507,6 +508,11 @@ void mix(sycl::queue& q, const Mixer& m, const float* x_in, const Pre* pre, int6
   xmx::matmul(q, s.act_x, m.down_inject, s.down_out);
   xmx::set_rows(s.act_lo, rows, kRank, true);
   note(pack_lo(q, s.down_out, rows, m.head, s, inject));
+  static const bool epi = !std::getenv("EKLOW_HC_EPI") || std::atoi(std::getenv("EKLOW_HC_EPI")) != 0;  // the up GEMM's epilogue (xmx::matmul_hcmix), else the gate in memory and gate_mean
+  if (epi) {
+    xmx::matmul_hcmix(q, s.act_lo, m.up, xmx::HcMixArgs{pre ? pre->x_out : x_in, s.inv, m.gamma, mixed});
+    return;
+  }
   xmx::matmul(q, s.act_lo, m.up, s.gate);
   note(gate_mean(q, pre ? pre->x_out : x_in, m.gamma, s.inv, s.gate, rows, mixed));
 }

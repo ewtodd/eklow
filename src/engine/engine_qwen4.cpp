@@ -296,8 +296,8 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   {
     const int64_t GR = B + int64_t(c_.n_slots) * c_.max_pending;
     if (B * (2 * HD + 2 * KD) > B * (CD + INNER) || std::max(B * HD, B * INNER) > GR * gdn::kChannels) throw std::runtime_error("qwen4 engine: the shared layer buffers are too small for this model");
-    float* gs = dev(GR * (gdn::kChannels + 64 + gdn::kInner));
-    gscratch_ = gdn::Scratch{gs, gs + GR * gdn::kChannels, gs + GR * (gdn::kChannels + 64)};
+    gscratch_ = gdn::alloc_scratch(q_, GR);
+    if (const char* rx = std::getenv("EKLOW_ROUTER_XMX"); B > 16 && !(rx && std::atoi(rx) == 0)) rsplit_ = xmx::alloc_f32_split(q_, B, cfg_.n_expert, E);
     qkvz_ = dev(B * (CD + INNER));
     qkv_ = qkvz_;
     att_ = zbuf_ = gscratch_.in;
@@ -389,6 +389,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
 Engine::~Engine() {
   if (staged_.valid()) staged_.wait();
   q_.wait();
+  xmx::free_f32_split(q_, rsplit_);
   snaps_.clear();  // their pages go back to the Extras
   for (auto& L : layers_)
     if (L.experts.base) moe::free_layer(q_, L.experts);
@@ -990,6 +991,35 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     // the router's matmul, the routing and the host copies as one launch (Opt::router_fused), else the matmul and then route_pack or route
     const bool fused_router = cold_cpu && opt_.router_fused && T <= 16 && E % 256 == 0 && E % 128 == 0;
     if (fused_router) packed = eklow::qwen4::router_pack(q_, L.router, cur_, T, cfg_.n_expert, E, NU, lg_, ids_, wts_, hids_, hw_, hx_, rcount_);
+    else if (rsplit_.n > 0 && T > kFewTokens) {
+      xmx::matmul_f32_split(q_, rsplit_, L.router, cur_, T, lg_);
+      if (static const bool chk = std::getenv("EKLOW_ROUTER_XMX_CHECK") != nullptr; chk) {  // the fp32 path beside it: rows whose top-8 set differs
+        const int64_t NEx = cfg_.n_expert;
+        std::vector<float> a(size_t(T * NEx)), b(size_t(T * NEx));
+        float* lg2 = sycl::malloc_device<float>(size_t(T * NEx), q_);
+        mm32(L.router, NEx, E, cur_, lg2);
+        q_.memcpy(a.data(), lg_, a.size() * 4).wait();
+        q_.memcpy(b.data(), lg2, b.size() * 4).wait();
+        sycl::free(lg2, q_);
+        static int64_t rows = 0, flips = 0, ties = 0;
+        static double worst = 0;
+        for (int64_t t = 0; t < T; ++t) {
+          auto top = [&](const std::vector<float>& v) {
+            std::vector<int> ix(size_t(NEx));
+            std::iota(ix.begin(), ix.end(), 0);
+            std::partial_sort(ix.begin(), ix.begin() + NU, ix.end(), [&](int x, int y) { return v[size_t(t * NEx + x)] > v[size_t(t * NEx + y)]; });
+            ix.resize(size_t(NU));
+            std::sort(ix.begin(), ix.end());
+            return ix;
+          };
+          for (int64_t e = 0; e < NEx; ++e) worst = std::max(worst, double(std::fabs(a[size_t(t * NEx + e)] - b[size_t(t * NEx + e)])));
+          ++rows;
+          if (top(a) != top(b)) ++flips;
+        }
+        (void)ties;
+        std::fprintf(stderr, "router xmx check: layer %d rows %lld, top-8 sets differ in %lld rows so far (%lld rows counted), worst logit difference %.3e\n", il, (long long)T, (long long)flips, (long long)rows, worst);
+      }
+    }
     else mm32(L.router, cfg_.n_expert, E, cur_, lg_);
     // with cold experts the routing and the cold path's host copies are one launch (Opt::route_pack), else two
     if (fused_router) {
