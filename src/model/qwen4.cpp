@@ -1633,10 +1633,10 @@ std::vector<float> qwen4_mtp_forward(const Qwen4Model& m, const std::vector<floa
   std::vector<float> in(size_t(T * hc * 2 * E)), x(size_t(T * HD));
   {
     const gguf::Tensor& te = need(m, "token_embd.weight");
-    std::vector<float> e(size_t(E));
+    std::vector<float> e(static_cast<size_t>(E));
     for (int64_t t = 0; t < T; ++t) {
       read_rows(te, next[size_t(t)], 1, e.data());
-      std::vector<float> en(size_t(E));
+      std::vector<float> en(static_cast<size_t>(E));
       rms_norm_row(e.data(), en.data(), E, enorm.data(), c.eps);
       for (int64_t s = 0; s < hc; ++s) {
         float* o = &in[size_t((t * hc + s) * 2 * E)];

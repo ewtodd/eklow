@@ -39,7 +39,7 @@ void Engine::mtp_pass(const std::vector<int32_t>& tok, const std::vector<int64_t
   rows.slot = slot;
   rows.pos = cell;
   rows.chunks = runs;
-  std::vector<int32_t> pos32(size_t(T));
+  std::vector<int32_t> pos32(static_cast<size_t>(T));
   rows.rpos.assign(size_t(3 * T), 0);
   for (int64_t t = 0; t < T; ++t) {
     pos32[size_t(t)] = int32_t(cell[size_t(t)]);
@@ -146,11 +146,11 @@ std::vector<std::pair<std::vector<int32_t>, std::vector<float>>> Engine::mtp_top
     xmx::matmul(q_, act_head_, head_w_, logits_ + r0 * V);
   }
   dflash::topk16(q_, logits_, R, V, tk_sids_, tk_svals_, tk_ids_, tk_vals_);
-  std::vector<int32_t> ids(size_t(R * 16));
-  std::vector<float> val(size_t(R * 16));
+  std::vector<int32_t> ids(static_cast<size_t>(R * 16));
+  std::vector<float> val(static_cast<size_t>(R * 16));
   q_.memcpy(ids.data(), tk_ids_, ids.size() * 4);
   q_.memcpy(val.data(), tk_vals_, val.size() * 4).wait();
-  std::vector<std::pair<std::vector<int32_t>, std::vector<float>>> out(size_t(R));
+  std::vector<std::pair<std::vector<int32_t>, std::vector<float>>> out(static_cast<size_t>(R));
   for (int64_t r = 0; r < R; ++r) out[size_t(r)] = {std::vector<int32_t>(ids.begin() + r * 16, ids.begin() + (r + 1) * 16), std::vector<float>(val.begin() + r * 16, val.begin() + (r + 1) * 16)};
   return out;
 }

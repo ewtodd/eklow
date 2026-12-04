@@ -43,7 +43,7 @@ std::vector<uint8_t> as_q8_0(const gguf::Tensor& t) {
   if (k % 32) throw std::runtime_error(t.name + ": rows not a multiple of 32");
   const uint64_t rb = model::row_bytes(t.type, k);
   std::vector<uint8_t> out(size_t(rows * (k / 32) * 34));
-  std::vector<float> row(size_t(k));
+  std::vector<float> row(static_cast<size_t>(k));
   size_t o = 0;
   for (int64_t r = 0; r < rows; ++r) {
     model::dequantize_row(t.type, t.data + uint64_t(r) * rb, k, row.data());

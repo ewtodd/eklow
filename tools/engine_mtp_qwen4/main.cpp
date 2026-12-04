@@ -169,7 +169,8 @@ int main(int argc, char** argv) {
       eng.set_mtp_dump(nullptr, nullptr);
       std::vector<int32_t> nxt(tok.begin() + 1, tok.begin() + T + 1);
       std::printf("[reference] host fp32 MTP block on the engine's residuals (%lld pairs)\n", (long long)T);
-      const std::vector<float> ref = model::qwen4_mtp_forward(*rig.model, trunk_h, nxt, T);
+      std::vector<float> ref_h;
+      const std::vector<float> ref = model::qwen4_mtp_forward(*rig.model, trunk_h, nxt, T, &ref_h);
       int top1 = 0;
       double worst = 0, sum = 0;
       for (int64_t t = 0; t < T; ++t) {
@@ -178,6 +179,15 @@ int main(int argc, char** argv) {
         top1 += argmax(&lg[size_t(t * V)], V) == argmax(&ref[size_t(t * V)], V);
       }
       std::printf("  engine vs reference logits: worst rel %.3e, mean %.3e, top1 %d/%lld\n", worst, sum / double(T), top1, (long long)T);
+      std::printf("  per pair rel (logits):");
+      for (int64_t t = 0; t < T; ++t) std::printf(" %.0e", rel_l2(&lg[size_t(t * V)], &ref[size_t(t * V)], V));
+      std::printf("\n");
+      {
+        std::printf("  per pair rel (output streams):");
+        const int64_t W = 4 * 2048;
+        for (int64_t t = 0; t < T; ++t) std::printf(" %.0e", rel_l2(&hh[size_t(t * W)], &ref_h[size_t(t * W)], W));
+        std::printf("\n");
+      }
       if (!q0h.empty()) {
         const std::vector<float> qh = read_f32(q0h, size_t(T * 4 * 2048));
         const std::vector<float> ref2 = model::qwen4_mtp_forward(*rig.model, qh, nxt, T);
