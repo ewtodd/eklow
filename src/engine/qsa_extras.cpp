@@ -351,7 +351,7 @@ class Qsa final : public Extras {
           attend(q, cache.data, qo, go, pk, nr, asx_, out, qb_ + r0 * 4096, int(std::min<int64_t>(kTop, (pos0 + nr) / kBlock)));
           stage_hook(q, layer, ch.slot, pos0, nr, qo, out);
           if (c_.on_picks || c_.on_misses) {
-            std::vector<int32_t> n(size_t(nr)), sel(size_t(nr) * kTop);
+            std::vector<int32_t> n(static_cast<size_t>(nr)), sel(static_cast<size_t>(nr) * kTop);
             int32_t m = 0;
             q.memcpy(n.data(), nsel_, size_t(nr) * 4);
             q.memcpy(sel.data(), sel_, sel.size() * 4);
