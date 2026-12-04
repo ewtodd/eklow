@@ -129,13 +129,6 @@ std::vector<std::string> shards_of(const std::string& first) {
   std::vector<std::string> out;
   for (int i = 1; i <= n; ++i) {
     char buf[32];
-std::vector<std::string> shards_of(const std::string& first) {
-  const size_t of = first.rfind("-of-");
-  if (of == std::string::npos || of < 6) return {first};
-  const int n = std::atoi(first.c_str() + of + 4);
-  std::vector<std::string> out;
-  for (int i = 1; i <= n; ++i) {
-    char buf[32];
     std::snprintf(buf, sizeof buf, "-%05d-of-%05d.gguf", i, n);
     out.push_back(first.substr(0, of - 6) + buf);
   }
