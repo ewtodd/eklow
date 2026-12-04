@@ -2,7 +2,7 @@
 """MTP checks of eklow-server for Qwen 4 (stdlib only): the server needs --mtp. Request field "speculative": false decodes plain.
 
   mtp_check_qwen4.py --url http://127.0.0.1:18081 lossless [--n 300]
-      the first four tokens of a short completion at temperature 1, with and without the draft (rounds of verify produce tokens 2-4):
+      the first five tokens of a short completion at temperature 1, with and without the draft (rounds of verify produce tokens 2-4):
       the two samples' two-sample chi-square over the strings
   mtp_check_qwen4.py --url ... speed [--entries 400] [--reps 3]
       a long prompt (the house shape: thousands of tokens in, a few hundred out), decode tokens a second as the server's usage
@@ -31,10 +31,10 @@ def chat(url, body):
 
 
 def lossless(a):
-    prompt = [{"role": "user", "content": "Name one animal that lives in the sea, then one that lives in a desert. Two words, nothing else."}]
+    prompt = [{"role": "user", "content": "Pick a random two-digit number and a random color of the rainbow, as: NN color, nothing else."}]
 
     def one(spec):
-        j = chat(a.url, dict(messages=prompt, max_tokens=4, reasoning_effort="off", speculative=spec))
+        j = chat(a.url, dict(messages=prompt, max_tokens=5, reasoning_effort="off", speculative=spec))
         return j["choices"][0]["message"]["content"]
 
     res = {}

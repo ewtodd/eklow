@@ -5913,3 +5913,21 @@ average layer; with a measured routing profile of MTP steps they could be put by
 numerics gap of Q3 (house pair above) is unchanged: verify rows are not bit-equal to plain decode, so a greedy sequence may differ from plain decoding.
 (4) The first cell after a restore of an unfed snapshot is not in the draft's context (the draft is off for that slot until release).
 (5) llama.cpp's MTP logits were not dumped (the oracle has no MTP context): the host reference follows `graph_mtp` line by line, and acceptance equals llama.cpp's.
+
+## 2026-12-04 — Qwen 4 Q6: MTP speculative decoding in the server
+
+`--mtp` (the head is `blk.40` of the main GGUF: no extra file) and `--mtp-k K` (1 to 7, default 1) turn on `Config::mtp`, `QsaConfig::mtp`, the extras' MTP head and the
+scheduler's loop (`scheduler_qwen4.cpp`), in the calls' order of the MTP entry: every step of a slot is followed by its feed (a non-final prefill chunk `{s, n, -1, 0}`, the final
+one and a plain decode `{s, n, sampled, k}`, a request that ended `{s, n, -1, 0}` so that the slot's sequence stays usable for the next turn), one `mtp_draft` call a step for
+all slots; a verify round is `Chunk{anchor + k drafts, logits_rows = k + 1, verify}` -> `serve::verify` (lossless rejection sampling, the tool grammar cloned per row
+and the end-of-turn rule of 2026-11-27: rows past an ended grammar unconstrained, an empty allowed set unconstrained) -> `Engine::accept(slot, kept rows)` -> the feed with the
+sampled next token. The draft's picks are argmax when greedy and a draw from softmax(logit / T) over the step's 16 candidates otherwise, that distribution being q.
+Snapshots are taken after the feeds of a step. A request's `"speculative": false` (or 0) decodes it plain (for checks); the usage reports `speculation`, the log line the tokens a
+verify. A failed draft call turns drafts off for the step, not the requests.
+
+**Checks** (fiona, production's side models, `profile-real.json`, `--mtp --mtp-k 1`): `serve_test_qwen4.py` (tools on, streaming, end-of-turn under the grammar, efforts, tool results,
+two at once, cancel) all ok. Lossless (`mtp_check_qwen4.py lossless`, 300 requests each with and without, temperature 1, the first five tokens of "a random two-digit number and a color"):
+21 distinct strings, the same top four with 104/58/35/24 against 112/53/31/22, chi-square 11.2 on 10 degrees of freedom (5% critical ~17). Speed (`speed`: an 8.7k-token prompt,
+500 tokens of JSON out, temperature 1, cached prompt): plain decode 23.1-23.2 tok/s, MTP k=1 35.0 tok/s (1.5x; the output was fully predictable: 2.00 tokens a verify, 250 of 250
+accepted, which a house reply is not: the engine's loop measured 1.93 tokens a verify on house prompts); the server's per-step engine time with two requests decoding at once was 159.5 ms
+(a verify of 2 rows for each of two slots) with the draft 5.3 ms. The replay with MTP on has not been run (card sessions of at most 10 minutes until qwen4/qsa-acc lands).
