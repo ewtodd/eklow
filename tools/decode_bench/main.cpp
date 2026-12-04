@@ -185,6 +185,34 @@ void bench_grammar(const std::string& model) {
   }
 }
 
+// Random walks through grammars: the fast cold pass against the old one at every step (each on its own program so that the caches do not mix).
+void bench_grammar_eq(const std::string& model) {
+  auto f = gguf::File::open(model);
+  const auto tok = text::QwenTokenizer::from_gguf(f);
+  auto vocab = std::make_shared<const serve::Qwen4GrammarVocab>(tok);
+  const char* gs[] = {"root ::= [^\"\\\\]*", "root ::= \"{\" ([a-z\" :,0-9]|\"}\")* \"}\"",
+                      "root ::= \"{\" ws \"\\\"name\\\"\" ws \":\" ws str ws \"}\"\nws ::= [ \\t\\n]*\nstr ::= \"\\\"\" ([^\"\\\\] | \"\\\\\" [\"\\\\/bfnrt])* \"\\\"\""};
+  std::mt19937 rng(7);
+  long steps = 0, diffs = 0;
+  for (const char* g : gs)
+    for (int walk = 0; walk < 4; ++walk) {
+      serve::Qwen4ToolGrammar a(vocab, serve::Qwen4ToolGrammar::program(g, vocab)), b(vocab, serve::Qwen4ToolGrammar::program(g, vocab));
+      for (int i = 0; i < 60; ++i) {
+        serve::g_grammar_old_pass = false;
+        const std::vector<int32_t> x = a.allowed();
+        serve::g_grammar_old_pass = true;
+        const std::vector<int32_t> y = b.allowed();
+        ++steps;
+        if (x != y) ++diffs, std::printf("DIFFERENT at step %d of walk %d of %s: %zu against %zu tokens\n", i, walk, g, x.size(), y.size());
+        if (x.empty() || a.ended()) break;
+        const int32_t t = x[rng() % x.size()];
+        if (!a.accept(t) || !b.accept(t)) break;
+      }
+    }
+  serve::g_grammar_old_pass = false;
+  std::printf("grammar equivalence: %ld allowed sets compared, %ld differ\n", steps, diffs);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -192,6 +220,7 @@ int main(int argc, char** argv) {
   const std::string what = argc > 1 ? argv[1] : "gemv";
   if (what == "sample") return bench_sample(), 0;
   if (what == "grammar") return bench_grammar(argc > 2 ? argv[2] : ""), 0;
+  if (what == "grammar-eq") return bench_grammar_eq(argc > 2 ? argv[2] : ""), 0;
   sycl::queue q(rt::pick_device(), sycl::property::queue::in_order());
   if (what == "gemv") bench_gemv(q);
   else if (what == "hc") bench_hc(q);
