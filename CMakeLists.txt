@@ -335,3 +335,27 @@ if(OpenMP_CXX_FOUND)
   add_executable(eklow-ref-host-dequant-test tools/ref_host/dequant_test.cpp)
   target_link_libraries(eklow-ref-host-dequant-test PRIVATE eklow_qwen4_ref)
 endif()
+
+# Qwen 4 35B-A3B's new kernels (hyper-connections, QSA, the n-gram embedding), each with a test against a CPU reference.
+# qwen4.cpp is the host reference (its GGUF set and ggml dequantization); the tests read the real file's tensors through it.
+add_library(eklow_qwen4 STATIC
+  src/kernels/hc.cpp
+  src/kernels/ple.cpp
+  src/kernels/qsa.cpp
+  src/model/ple.cpp
+  src/model/qwen4.cpp
+)
+target_link_libraries(eklow_qwen4 PUBLIC eklow_model)
+eklow_sycl(eklow_qwen4)
+
+add_executable(eklow-hc-test tools/qwen4_test/hc_test.cpp)
+target_link_libraries(eklow-hc-test PRIVATE eklow_qwen4)
+eklow_sycl(eklow-hc-test)
+
+add_executable(eklow-ple-test tools/qwen4_test/ple_test.cpp)
+target_link_libraries(eklow-ple-test PRIVATE eklow_qwen4)
+eklow_sycl(eklow-ple-test)
+
+add_executable(eklow-qsa-test tools/qwen4_test/qsa_test.cpp)
+target_link_libraries(eklow-qsa-test PRIVATE eklow_qwen4)
+eklow_sycl(eklow-qsa-test)

@@ -1,0 +1,768 @@
+#include "kernels/qsa.hpp"
+
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <stdexcept>
+
+namespace eklow::qsa {
+
+std::vector<sycl::event>* g_event_log = nullptr;
+
+namespace {
+
+inline void note(sycl::event e) {
+  if (g_event_log) g_event_log->push_back(e);
+}
+inline float sigmoidf(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
+
+template <class T>
+inline T* dev_alloc(sycl::queue& q, size_t n) {
+  T* p = sycl::malloc_device<T>(std::max<size_t>(n, 1), q);
+  if (!p) throw std::runtime_error("qsa: out of device memory");
+  return p;
+}
+
+// IMRoPE's angle of pair i at position pos: pos * theta_scale^i by repeated float multiplication (llama.cpp's rope).
+inline void cos_sin(float pos, float theta_scale, int ic, float& c, float& s) {
+  float th = pos;
+  for (int j = 0; j < ic; ++j) th *= theta_scale;
+  c = sycl::cos(th);
+  s = sycl::sin(th);
+}
+
+// ---- prep: q, k norm + rope, K/V quantization and store ----------------------------------------------------------------------
+// A work-group (256 lanes, a lane a dim) a (token, head): 16 q heads, 2 K heads, 2 V heads.
+sycl::event prep_kernel(sycl::queue& q, const Weights& w, float theta_scale, const float* qfull, const float* k, const float* v, int64_t pos0,
+                        int R, const int32_t* ptab, uint8_t* host, uint8_t* mdata, const int32_t* mmap, bool midentity, float* q_out,
+                        float* gate_out) {
+  constexpr int kWg = 256, kKinds = kHeads + 2 * kKvHeads;
+  const float *qn = w.q_norm, *kn = w.k_norm;
+  return q.submit([&](sycl::handler& h) {
+    sycl::local_accessor<float, 1> xs(sycl::range<1>(kWg), h);
+    sycl::local_accessor<float, 1> red(sycl::range<1>(kWg / 16), h);
+    sycl::local_accessor<int8_t, 1> q8(sycl::range<1>(kWg), h);
+    sycl::local_accessor<float, 1> scl(sycl::range<1>(4), h);
+    h.parallel_for(sycl::nd_range<1>(size_t(R) * kKinds * kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+      const auto grp = it.get_group();
+      const auto sg = it.get_sub_group();
+      const int g = int(it.get_group(0)), r = g / kKinds, kind = g % kKinds, i = int(it.get_local_id(0));
+      const int64_t pos = pos0 + r;
+      float x;
+      if (kind < kHeads) {
+        x = qfull[(int64_t(r) * kHeads + kind) * 512 + i];
+        gate_out[(int64_t(r) * kHeads + kind) * kDim + i] = qfull[(int64_t(r) * kHeads + kind) * 512 + kDim + i];
+      } else if (kind < kHeads + kKvHeads) {
+        x = k[(int64_t(r) * kKvHeads + (kind - kHeads)) * kDim + i];
+      } else {
+        x = v[(int64_t(r) * kKvHeads + (kind - kHeads - kKvHeads)) * kDim + i];
+      }
+      if (kind < kHeads + kKvHeads) {
+        const float ss = sycl::reduce_over_group(grp, x * x, sycl::plus<float>());
+        x = x * sycl::rsqrt(ss / float(kDim) + kEps) * (kind < kHeads ? qn[i] : kn[i]);
+        xs[i] = x;
+        sycl::group_barrier(grp);
+        if (i < kRot) {
+          float c, s;
+          cos_sin(float(pos), theta_scale, i & 31, c, s);
+          if (i < 32) x = xs[i] * c - xs[i + 32] * s;
+          else x = xs[i - 32] * s + xs[i] * c;
+        }
+      }
+      if (kind < kHeads) {
+        q_out[(int64_t(r) * kHeads + kind) * kDim + i] = x;
+        return;
+      }
+      // quantize: a scale a group of 64 lanes, fp16
+      const int kvh = (kind - kHeads) % kKvHeads;
+      const int isv = kind >= kHeads + kKvHeads ? 1 : 0;
+      float am = sycl::reduce_over_group(sg, sycl::fabs(x), sycl::maximum<float>());
+      if (sg.get_local_id()[0] == 0) red[i / 16] = am;
+      sycl::group_barrier(grp);
+      const int gi = i / kScaleGroup;
+      am = sycl::fmax(sycl::fmax(red[gi * 4], red[gi * 4 + 1]), sycl::fmax(red[gi * 4 + 2], red[gi * 4 + 3]));
+      const sycl::half sh = sycl::half(am / 127.0f);
+      const float sc = float(sh);
+      float qf = sc > 0.0f ? sycl::round(x / sc) : 0.0f;
+      qf = sycl::fmin(sycl::fmax(qf, -127.0f), 127.0f);
+      q8[i] = int8_t(qf);
+      if (i % kScaleGroup == 0) scl[gi] = sc;
+      sycl::group_barrier(grp);
+      const int64_t blk = pos / kBlock;
+      const int cell = int(pos % kBlock);
+      auto store = [&](uint8_t* page) {
+        uint8_t* dst = page + kvh * 2048 + isv * 1024 + cell * 256;
+        if (i < 16) reinterpret_cast<sycl::uint4*>(dst)[i] = reinterpret_cast<const sycl::uint4*>(&q8[0])[i];
+        if (i == 16) {
+          sycl::half hv[4] = {sycl::half(scl[0]), sycl::half(scl[1]), sycl::half(scl[2]), sycl::half(scl[3])};
+          *reinterpret_cast<sycl::uint2*>(page + kScaleOffset + (((kvh * 2 + isv) * kBlock + cell) * 4) * 2) = *reinterpret_cast<sycl::uint2*>(hv);
+        }
+      };
+      store(host + int64_t(ptab[blk]) * kPageBytes);
+      if (mdata) {
+        const int32_t slot = midentity ? int32_t(blk) : mmap[blk];
+        if (slot >= 0) store(mdata + int64_t(slot) * kPageBytes);
+      }
+    });
+  });
+}
+
+// ---- the indexer's pooled keys --------------------------------------------------------------------------------------------------
+// One block's pooled key from its four raw keys (member j at m[j]): mean, rmsnorm with weight, rope at the first member's position.
+// A work-group of 128 lanes.
+inline float pooled_value(sycl::nd_item<1>& it, const sycl::local_accessor<float, 1>& xs, const float (&m)[4], const float* kn, float theta_scale,
+                          float pos_first) {
+  const int i = int(it.get_local_id(0));
+  float mean = m[0];
+  mean += m[1];
+  mean += m[2];
+  mean += m[3];
+  mean *= 0.25f;
+  const float ss = sycl::reduce_over_group(it.get_group(), mean * mean, sycl::plus<float>());
+  float x = mean * sycl::rsqrt(ss / float(kIdxDim) + kEps) * kn[i];
+  xs[i] = x;
+  sycl::group_barrier(it.get_group());
+  if (i < kRot) {
+    float c, s;
+    cos_sin(pos_first, theta_scale, i & 31, c, s);
+    if (i < 32) x = xs[i] * c - xs[i + 32] * s;
+    else x = xs[i - 32] * s + xs[i] * c;
+  }
+  return x;
+}
+
+sycl::event pool_fused(sycl::queue& q, const float* kn, float theta_scale, const float* kraw, int64_t pos, const int32_t* ptab, float* ring,
+                       float* pooled) {
+  return q.submit([&](sycl::handler& h) {
+    sycl::local_accessor<float, 1> xs(sycl::range<1>(kIdxDim), h);
+    h.parallel_for(sycl::nd_range<1>(kIdxDim, kIdxDim), [=](sycl::nd_item<1> it) {
+      const int i = int(it.get_local_id(0));
+      const int slot = int(pos & 3);
+      const float cur = kraw[i];
+      if (slot == 3) {
+        const float m[4] = {ring[i], ring[kIdxDim + i], ring[2 * kIdxDim + i], cur};
+        const float x = pooled_value(it, xs, m, kn, theta_scale, float(pos - 3));
+        pooled[int64_t(ptab[pos / 4]) * kIdxDim + i] = x;
+      }
+      ring[slot * kIdxDim + i] = cur;
+    });
+  });
+}
+
+sycl::event pool_blocks(sycl::queue& q, const float* kn, float theta_scale, const float* kraw, int64_t pos0, int64_t b_lo, int n_blocks,
+                        const int32_t* ptab, const float* ring, float* pooled) {
+  return q.submit([&](sycl::handler& h) {
+    sycl::local_accessor<float, 1> xs(sycl::range<1>(kIdxDim), h);
+    h.parallel_for(sycl::nd_range<1>(size_t(n_blocks) * kIdxDim, kIdxDim), [=](sycl::nd_item<1> it) {
+      const int i = int(it.get_local_id(0));
+      const int64_t b = b_lo + int64_t(it.get_group(0));
+      float m[4];
+      for (int j = 0; j < 4; ++j) {
+        const int64_t p = 4 * b + j;
+        m[j] = p >= pos0 ? kraw[(p - pos0) * kIdxDim + i] : ring[j * kIdxDim + i];
+      }
+      const float x = pooled_value(it, xs, m, kn, theta_scale, float(4 * b));
+      pooled[int64_t(ptab[b]) * kIdxDim + i] = x;
+    });
+  });
+}
+
+sycl::event ring_update(sycl::queue& q, const float* kraw, int64_t pos0, int R, float* ring) {
+  const int n = std::min(R, 4);
+  return q.parallel_for(sycl::range<2>(size_t(n), size_t(kIdxDim)), [=](sycl::id<2> id) {
+    const int64_t p = pos0 + R - n + int64_t(id[0]);
+    ring[(p & 3) * kIdxDim + int64_t(id[1])] = kraw[(p - pos0) * kIdxDim + int64_t(id[1])];
+  });
+}
+
+// ---- the indexer's scores ---------------------------------------------------------------------------------------------------------
+// A work-group of 4 sub-groups (a block each at a time) for a (query, chunk of kChunk blocks). Lane l of a sub-group holds dims
+// 8 l .. 8 l + 7 of a block's pooled key and of the four heads' queries (normed and roped in the prologue, the rope's partner dim
+// in the lane 4 away).
+constexpr int kScoreChunk = 32;
+
+sycl::event score_kernel(sycl::queue& q, const float* qn, float theta_scale, const float* qraw, int64_t pos0, int R, const int32_t* ptab,
+                         const float* pooled, float* scores, int64_t stride, int64_t n_vis_max) {
+  const int64_t chunks = (n_vis_max + kScoreChunk - 1) / kScoreChunk;
+  return q.parallel_for(sycl::nd_range<1>(size_t(R) * size_t(chunks) * 64, 64), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+    const auto sg = it.get_sub_group();
+    const int64_t g = int64_t(it.get_group(0));
+    const int r = int(g / chunks);
+    const int64_t chunk = g % chunks;
+    const int64_t pos = pos0 + r;
+    const int64_t n_vis = (pos + 1) / kBlock;
+    const int64_t lb0 = chunk * kScoreChunk;
+    if (lb0 >= n_vis) return;
+    const int l = int(sg.get_local_id()[0]), sgi = int(sg.get_group_id()[0]);
+    // the query: 4 heads x 8 dims
+    float qv[kIdxHeads][8];
+    {
+      float cs[8], sn[8];
+      {  // pair ic = 8 (l & 3) + j for the lanes holding dims 0..63; one chain of products
+        float th = float(pos);
+        for (int j = 0; j < 8 * (l & 3); ++j) th *= theta_scale;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          cs[j] = sycl::cos(th);
+          sn[j] = sycl::sin(th);
+          th *= theta_scale;
+        }
+      }
+#pragma unroll
+      for (int h = 0; h < kIdxHeads; ++h) {
+        const sycl::float4 a = *reinterpret_cast<const sycl::float4*>(qraw + (int64_t(r) * kIdxHeads + h) * kIdxDim + 8 * l);
+        const sycl::float4 b = *reinterpret_cast<const sycl::float4*>(qraw + (int64_t(r) * kIdxHeads + h) * kIdxDim + 8 * l + 4);
+        float x[8] = {a.x(), a.y(), a.z(), a.w(), b.x(), b.y(), b.z(), b.w()};
+        float ss = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) ss += x[j] * x[j];
+        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        const float inv = sycl::rsqrt(ss / float(kIdxDim) + kEps);
+        float y[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          x[j] = x[j] * inv * qn[8 * l + j];
+          y[j] = sycl::permute_group_by_xor(sg, x[j], 4);
+        }
+        const bool lo = l < 4, hi = l >= 4 && l < 8;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const float rl = x[j] * cs[j] - y[j] * sn[j], rh = y[j] * sn[j] + x[j] * cs[j];
+          qv[h][j] = lo ? rl : (hi ? rh : x[j]);
+        }
+      }
+    }
+    const float wgt = 1.0f / sycl::sqrt(float(kIdxDim));
+    const int64_t lb_end = std::min<int64_t>(n_vis, lb0 + kScoreChunk);
+    for (int64_t lb4 = lb0 + sgi; lb4 < lb_end; lb4 += 16) {  // four blocks of this sub-group at a time, loads first
+      sycl::float4 a[4], b[4];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const int64_t lb = lb4 + 4 * u;
+        if (lb < lb_end) {
+          const float* row = pooled + int64_t(ptab[lb]) * kIdxDim + 8 * l;
+          a[u] = *reinterpret_cast<const sycl::float4*>(row);
+          b[u] = *reinterpret_cast<const sycl::float4*>(row + 4);
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const int64_t lb = lb4 + 4 * u;
+        const float kk[8] = {a[u].x(), a[u].y(), a[u].z(), a[u].w(), b[u].x(), b[u].y(), b[u].z(), b[u].w()};
+        float score = 0;
+#pragma unroll
+        for (int h = 0; h < kIdxHeads; ++h) {
+          float d = 0;
+#pragma unroll
+          for (int j = 0; j < 8; ++j) d += qv[h][j] * kk[j];
+          d += sycl::permute_group_by_xor(sg, d, 1);
+          d += sycl::permute_group_by_xor(sg, d, 2);
+          d += sycl::permute_group_by_xor(sg, d, 4);
+          d += sycl::permute_group_by_xor(sg, d, 8);
+          score += sycl::fmax(d, 0.0f) * wgt;
+        }
+        if (l == 0 && lb < lb_end) scores[int64_t(r) * stride + lb] = score;
+      }
+    }
+  });
+}
+
+// ---- a radix select inside one work-group ------------------------------------------------------------------------------------------
+// The k largest of n unsigned keys, found by four 8-bit histogram passes for the k-th key and a compaction. emit(j, i) is called
+// for each chosen element i with a distinct j in [0, k); ties at the k-th key go to whoever gets there first. `sm` is local memory of
+// at least 264 words. Every lane of the group must call it.
+template <int WG, class Acc, class KeyFn, class Emit>
+inline void radix_topk(const sycl::group<1>& grp, int lid, const Acc& sm, KeyFn key, int n, int k, Emit emit) {
+  using aref = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
+  if (lid == 0) {
+    sm[256] = 0;
+    sm[257] = uint32_t(k);
+    sm[258] = 0;
+    sm[259] = 0;
+  }
+  sycl::group_barrier(grp);
+#pragma unroll 1
+  for (int p = 0; p < 4; ++p) {
+    const int shift = 24 - 8 * p;
+    if (lid < 256) sm[lid] = 0;
+    sycl::group_barrier(grp);
+    const uint32_t prefix = sm[256];
+    const uint32_t need = sm[257];
+    for (int i = lid; i < n; i += WG) {
+      const uint32_t kk = key(i);
+      const bool match = p == 0 ? true : ((kk >> (shift + 8)) == prefix);
+      if (match) aref(sm[(kk >> shift) & 255]).fetch_add(1u);
+    }
+    sycl::group_barrier(grp);
+    // bin b = 255 - lid holds hb keys; the inclusive scan gives the keys in the bins at and above b
+    const uint32_t hb = lid < 256 ? uint32_t(sm[255 - lid]) : 0u;
+    const uint32_t incl = sycl::inclusive_scan_over_group(grp, hb, sycl::plus<uint32_t>());
+    sycl::group_barrier(grp);
+    if (lid < 256 && incl - hb < need && incl >= need) {
+      sm[256] = (prefix << 8) | uint32_t(255 - lid);
+      sm[257] = need - (incl - hb);
+    }
+    sycl::group_barrier(grp);
+  }
+  const uint32_t T = sm[256], need_eq = sm[257], cnt_gt = uint32_t(k) - need_eq;
+  for (int i = lid; i < n; i += WG) {
+    const uint32_t kk = key(i);
+    if (kk > T) {
+      emit(int(aref(sm[258]).fetch_add(1u)), i);
+    } else if (kk == T) {
+      const uint32_t j = aref(sm[259]).fetch_add(1u);
+      if (j < need_eq) emit(int(cnt_gt + j), i);
+    }
+  }
+}
+
+// The top 512 of each query's scores. Up to kSampleMin blocks: one radix select over all of them. Above: the 1,024 evenly spread scores
+// give a threshold at about 1,280 expected picks; one pass keeps what reaches it (into local memory), a radix select over those
+// takes the 512 best. Too few or too many candidates (rare: a score distribution the sample misjudges) fall back to the full select.
+sycl::event select_kernel(sycl::queue& q, const float* scores, int64_t stride, int64_t pos0, int R, int32_t* sel, int32_t* n_sel) {
+  constexpr int kWg = 512, kSampleMin = 8192, kNs = 1024, kCap = 4096;
+  return q.submit([&](sycl::handler& h) {
+    sycl::local_accessor<uint32_t, 1> sm(sycl::range<1>(264), h);
+    sycl::local_accessor<uint32_t, 1> ckey(sycl::range<1>(kCap), h), cid(sycl::range<1>(kCap), h), cnt(sycl::range<1>(1), h);
+    h.parallel_for(sycl::nd_range<1>(size_t(R) * kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+      const auto grp = it.get_group();
+      const int lid = int(it.get_local_id(0));
+      using aref = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
+      const int r = int(it.get_group(0));
+      const int n = int((pos0 + r + 1) / kBlock);
+      const int k = std::min(n, kTop);
+      const float* row = scores + int64_t(r) * stride;
+      int32_t* out = sel + int64_t(r) * kTop;
+      if (lid == 0) n_sel[r] = k;
+      if (n <= kTop) {
+        for (int i = lid; i < n; i += kWg) out[i] = i;
+        return;
+      }
+      auto full = [&] {
+        radix_topk<kWg>(
+            grp, lid, sm, [&](int i) { return sycl::bit_cast<uint32_t>(row[i]); }, n, k, [&](int j, int i) { out[j] = i; });
+      };
+      if (n <= kSampleMin) {
+        full();
+        return;
+      }
+      for (int j = lid; j < kNs; j += kWg) ckey[j] = sycl::bit_cast<uint32_t>(row[(int64_t(j) * n) / kNs]);
+      sycl::group_barrier(grp);
+      const int r0 = std::max(2, int((1280LL * kNs) / n));
+      radix_topk<kWg>(
+          grp, lid, sm, [&](int j) { return uint32_t(ckey[j]); }, kNs, r0, [&](int, int) {});
+      sycl::group_barrier(grp);
+      const uint32_t t0 = sm[256];
+      if (lid == 0) cnt[0] = 0;
+      sycl::group_barrier(grp);
+      for (int i = lid; i < n; i += kWg) {
+        const uint32_t kk = sycl::bit_cast<uint32_t>(row[i]);
+        if (kk >= t0) {
+          const uint32_t j = aref(cnt[0]).fetch_add(1u);
+          if (j < kCap) {
+            ckey[j] = kk;
+            cid[j] = uint32_t(i);
+          }
+        }
+      }
+      sycl::group_barrier(grp);
+      const uint32_t c = cnt[0];
+      sycl::group_barrier(grp);
+      if (c < uint32_t(k) || c > uint32_t(kCap)) {
+        full();
+        return;
+      }
+      radix_topk<kWg>(
+          grp, lid, sm, [&](int j) { return uint32_t(ckey[j]); }, int(c), k, [&](int j, int i) { out[j] = int32_t(cid[i]); });
+    });
+  });
+}
+
+// ---- resolve: the cache lookup, victims, bookkeeping ------------------------------------------------------------------------------
+sycl::event resolve_kernel(sycl::queue& q, const Cache& c, const int32_t* sel, const int32_t* n_sel, int64_t pos, int32_t step, int32_t* slots,
+                           int32_t* tail_cells, int32_t* miss) {
+  constexpr int kWg = 512;
+  const int32_t* map_c = c.map;
+  int32_t *map = c.map, *owner = c.owner, *stamp = c.stamp, *ctl = c.ctl;
+  const int C = c.slots;
+  return q.submit([&](sycl::handler& h) {
+    sycl::local_accessor<uint32_t, 1> sm(sycl::range<1>(264), h);
+    sycl::local_accessor<uint32_t, 1> cnt(sycl::range<1>(1), h);
+    sycl::local_accessor<int32_t, 1> vict(sycl::range<1>(kEntries), h), miss_e(sycl::range<1>(kEntries), h);
+    h.parallel_for(sycl::nd_range<1>(kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+      const int lid = int(it.get_local_id(0));
+      const auto grp = it.get_group();
+      using aref = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
+      const int n = n_sel[0];
+      const bool tail = (pos + 1) % kBlock != 0;
+      if (lid == 0) cnt[0] = 0;
+      sycl::group_barrier(grp);
+      for (int e = lid; e < kEntries; e += kWg) {
+        int lb = -1;
+        if (e < kTop) {
+          if (e < n) lb = sel[e];
+        } else if (tail) {
+          lb = int(pos / kBlock);
+        }
+        if (lb < 0) {
+          slots[e] = -1;
+          continue;
+        }
+        const int s = map_c[lb];
+        if (s >= 0) {
+          stamp[s] = step;
+          slots[e] = s;
+        } else {
+          const int j = int(aref(cnt[0]).fetch_add(1u));
+          miss[2 * j] = lb;
+          miss_e[j] = e;
+        }
+      }
+      sycl::group_barrier(grp);
+      const int M = int(cnt[0]);
+      if (lid == 0) {
+        ctl[0] = M;
+        tail_cells[0] = tail ? int32_t((pos + 1) % kBlock) : 0;
+      }
+      if (M == 0) return;
+      radix_topk<kWg>(
+          grp, lid, sm, [&](int i) { return uint32_t(step - stamp[i]); }, C, M, [&](int j, int i) { vict[j] = i; });
+      sycl::group_barrier(grp);
+      for (int j = lid; j < M; j += kWg) {
+        const int v = vict[j], old = owner[v], blk = miss[2 * j];
+        if (old >= 0) map[old] = -1;
+        owner[v] = blk;
+        map[blk] = v;
+        stamp[v] = step;
+        slots[miss_e[j]] = v;
+        miss[2 * j + 1] = v;
+      }
+    });
+  });
+}
+
+constexpr int kCopyLanes = 272;  // 264 uint4 a page, rounded to sub-groups of 16
+
+sycl::event gather_kernel(sycl::queue& q, const Cache& c, const int32_t* miss, const int32_t* ptab, const uint8_t* host) {
+  uint8_t* cdata = c.data;
+  const int32_t* ctl = c.ctl;
+  return q.parallel_for(sycl::nd_range<1>(size_t(kEntries) * kCopyLanes, kCopyLanes), [=](sycl::nd_item<1> it) {
+    const int g = int(it.get_group(0)), lane = int(it.get_local_id(0));
+    if (g >= ctl[0] || lane >= kPageBytes / 16) return;
+    const uint8_t* src = host + int64_t(ptab[miss[2 * g]]) * kPageBytes;
+    uint8_t* dst = cdata + int64_t(miss[2 * g + 1]) * kPageBytes;
+    reinterpret_cast<sycl::uint4*>(dst)[lane] = reinterpret_cast<const sycl::uint4*>(src)[lane];
+  });
+}
+
+sycl::event stage_kernel(sycl::queue& q, uint8_t* stage, const int32_t* ptab, int64_t n_blocks, const uint8_t* host) {
+  return q.parallel_for(sycl::nd_range<1>(size_t(n_blocks) * kCopyLanes, kCopyLanes), [=](sycl::nd_item<1> it) {
+    const int64_t b = int64_t(it.get_group(0));
+    const int lane = int(it.get_local_id(0));
+    if (lane >= kPageBytes / 16) return;
+    reinterpret_cast<sycl::uint4*>(stage + b * kPageBytes)[lane] = reinterpret_cast<const sycl::uint4*>(host + int64_t(ptab[b]) * kPageBytes)[lane];
+  });
+}
+
+// ---- attention over the picked cells ----------------------------------------------------------------------------------------------
+// A work-group of 64 lanes a (query, KV head, split). Split s < 32 takes picks 16 s .. 16 s + 15 (64 cells, a lane a cell for the
+// scores of the 8 query heads of the KV head), split 32 the tail block's valid cells. Then a lane a group of 4 dims for the
+// weighted sum of V. Partials (m, l, o) per split are merged by merge_kernel.
+inline float h2f(uint32_t bits) { return float(sycl::bit_cast<sycl::half>(uint16_t(bits & 0xffff))); }
+inline float dot16(const sycl::uint4& w, const float* qh) {  // 16 int8 against 16 floats in local memory
+  float a = 0;
+  const uint32_t d[4] = {w.x(), w.y(), w.z(), w.w()};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const sycl::float4 x = *reinterpret_cast<const sycl::float4*>(qh + 4 * i);
+    a += float(int8_t(d[i] & 0xff)) * x.x() + float(int8_t((d[i] >> 8) & 0xff)) * x.y() + float(int8_t((d[i] >> 16) & 0xff)) * x.z() +
+         float(int8_t(d[i] >> 24)) * x.w();
+  }
+  return a;
+}
+
+// A work-group of 256 lanes a (query, KV head, split). Split s < 32 takes picks 16 s .. 16 s + 15 (64 cells), split 32 the tail
+// block's valid cells. Scores: four lanes a cell (lane = 4 cell + g, g a group of 64 dims with its own scale), each the 8 query
+// heads' dots over its 64 dims, summed over the four by shuffles. Then a lane a dim for the weighted sum of V. Partials (m, l, o)
+// a split are merged by merge_kernel.
+sycl::event attend_kernel(sycl::queue& q, const uint8_t* kv, const float* qv, const Picks& p, int R, float* pm, float* pl, float* po) {
+  constexpr int kWg = 256, kCells = 64;
+  const Picks pk = p;
+  return q.submit([&](sycl::handler& h) {
+    sycl::local_accessor<float, 1> qs(sycl::range<1>(kGroup * kDim), h);
+    sycl::local_accessor<float, 1> ps(sycl::range<1>(kGroup * kCells), h);
+    sycl::local_accessor<float, 1> rm(sycl::range<1>(kWg / 16 * kGroup), h);
+    sycl::local_accessor<float, 1> mh(sycl::range<1>(kGroup), h);
+    sycl::local_accessor<int32_t, 1> cslot(sycl::range<1>(kCells), h);
+    h.parallel_for(sycl::nd_range<1>(size_t(R) * kKvHeads * kSplits * kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+      const auto grp = it.get_group();
+      const auto sg = it.get_sub_group();
+      const int g = int(it.get_group(0));
+      const int sp = g % kSplits, kvh = (g / kSplits) % kKvHeads, r = g / (kSplits * kKvHeads);
+      const int lane = int(it.get_local_id(0)), sgi = int(sg.get_group_id()[0]), sl = int(sg.get_local_id()[0]);
+      const int n_full = pk.n_full[r];
+      const bool is_tail = sp == kPickSplits;
+      const int e0 = sp * 16;
+      const int cells = is_tail ? pk.tail_cells[r] : std::max(0, std::min(16, n_full - e0)) * kBlock;
+      const int64_t hq = int64_t(r) * kHeads + kvh * kGroup;  // the first query head
+      if (cells == 0) {
+        if (lane < kGroup) {
+          pm[(hq + lane) * kSplits + sp] = -INFINITY;
+          pl[(hq + lane) * kSplits + sp] = 0.0f;
+        }
+#pragma unroll
+        for (int hh = 0; hh < kGroup; ++hh) po[((hq + hh) * kSplits + sp) * kDim + lane] = 0.0f;
+        return;
+      }
+      for (int i = lane; i < kGroup * kDim / 4; i += kWg)
+        *reinterpret_cast<sycl::float4*>(&qs[i * 4]) = *reinterpret_cast<const sycl::float4*>(qv + hq * kDim + i * 4);
+      if (lane < kCells) {
+        int slot = 0;
+        if (lane < cells) slot = is_tail ? pk.tail_slot[r] : pk.slots[int64_t(r) * pk.stride + e0 + lane / kBlock];
+        cslot[lane] = slot;
+      }
+      sycl::group_barrier(grp);
+      // scores
+      const int c = lane >> 2, gi = lane & 3;
+      const bool valid = c < cells;
+      const int cj = is_tail ? c : c % kBlock;
+      float sc[kGroup];
+#pragma unroll
+      for (int hh = 0; hh < kGroup; ++hh) sc[hh] = 0;
+      if (valid) {
+        const uint8_t* page = kv + int64_t(cslot[c]) * kPageBytes;
+        const sycl::uint4* krow = reinterpret_cast<const sycl::uint4*>(page + kvh * 2048 + cj * kDim + gi * 64);
+        sycl::uint4 w4[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) w4[u] = krow[u];
+        const float s = float(*reinterpret_cast<const sycl::half*>(page + kScaleOffset + (((kvh * 2) * kBlock + cj) * 4 + gi) * 2));
+#pragma unroll
+        for (int hh = 0; hh < kGroup; ++hh) {
+          float a = 0;
+#pragma unroll
+          for (int u = 0; u < 4; ++u) a += dot16(w4[u], &qs[hh * kDim + gi * 64 + u * 16]);
+          sc[hh] = a * s * 0.0625f;
+        }
+      }
+#pragma unroll
+      for (int hh = 0; hh < kGroup; ++hh) {
+        float v = sc[hh];
+        v += sycl::permute_group_by_xor(sg, v, 1);
+        v += sycl::permute_group_by_xor(sg, v, 2);
+        sc[hh] = valid ? v : -INFINITY;
+      }
+      // max over the cells of this split
+#pragma unroll
+      for (int hh = 0; hh < kGroup; ++hh) {
+        const float m = sycl::reduce_over_group(sg, sc[hh], sycl::maximum<float>());
+        if (sl == 0) rm[sgi * kGroup + hh] = m;
+      }
+      sycl::group_barrier(grp);
+      if (lane < kGroup) {
+        float m = rm[lane];
+#pragma unroll
+        for (int s2 = 1; s2 < kWg / 16; ++s2) m = sycl::fmax(m, rm[s2 * kGroup + lane]);
+        mh[lane] = m;
+      }
+      sycl::group_barrier(grp);
+      if (gi == 0) {
+#pragma unroll
+        for (int hh = 0; hh < kGroup; ++hh) ps[hh * kCells + c] = valid ? sycl::exp(sc[hh] - mh[hh]) : 0.0f;
+      }
+      sycl::group_barrier(grp);
+      if (lane < kGroup) {
+        float l = 0;
+        for (int i = 0; i < cells; ++i) l += ps[lane * kCells + i];
+        pm[(hq + lane) * kSplits + sp] = mh[lane];
+        pl[(hq + lane) * kSplits + sp] = l;
+      }
+      // the weighted V: a lane a dim
+      float acc[kGroup];
+#pragma unroll
+      for (int hh = 0; hh < kGroup; ++hh) acc[hh] = 0;
+      const int d = lane, vg = d / kScaleGroup;
+      for (int cb = 0; cb < cells; cb += 8) {
+        float vv[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {  // the loads of 8 cells go out together
+          const int cc = cb + u;
+          vv[u] = 0.0f;
+          if (cc < cells) {
+            const uint8_t* page = kv + int64_t(cslot[cc]) * kPageBytes;
+            const int cjj = is_tail ? cc : cc % kBlock;
+            vv[u] = float(int8_t(page[kvh * 2048 + 1024 + cjj * kDim + d])) *
+                    float(*reinterpret_cast<const sycl::half*>(page + kScaleOffset + (((kvh * 2 + 1) * kBlock + cjj) * 4 + vg) * 2));
+          }
+        }
+#pragma unroll
+        for (int u = 0; u < 8; ++u)
+#pragma unroll
+          for (int hh = 0; hh < kGroup; ++hh) acc[hh] += ps[hh * kCells + cb + u] * vv[u];
+      }
+#pragma unroll
+      for (int hh = 0; hh < kGroup; ++hh) po[((hq + hh) * kSplits + sp) * kDim + d] = acc[hh];
+    });
+  });
+}
+
+}  // namespace
+
+Rope make_rope(float freq_base) {
+  Rope r;
+  r.theta_scale = std::pow(freq_base, -2.0f / float(kRot));
+  return r;
+}
+
+HostPool alloc_host_pool(sycl::queue& q, int64_t pages) {
+  HostPool p;
+  p.pages = pages;
+  p.data = static_cast<uint8_t*>(sycl::malloc_host(size_t(pages) * kPageBytes, q));
+  if (!p.data) throw std::runtime_error("qsa: out of pinned host memory");
+  return p;
+}
+void free_host_pool(sycl::queue& q, HostPool& p) {
+  if (p.data) sycl::free(p.data, q);
+  p = HostPool{};
+}
+
+Cache alloc_cache(sycl::queue& q, int slots, int max_blocks) {
+  Cache c;
+  c.slots = slots;
+  c.max_blocks = max_blocks;
+  c.data = dev_alloc<uint8_t>(q, size_t(slots) * kPageBytes);
+  c.map = dev_alloc<int32_t>(q, size_t(max_blocks));
+  c.owner = dev_alloc<int32_t>(q, size_t(slots));
+  c.stamp = dev_alloc<int32_t>(q, size_t(slots));
+  c.ctl = dev_alloc<int32_t>(q, 4);
+  reset_cache(q, c);
+  return c;
+}
+void reset_cache(sycl::queue& q, Cache& c) {
+  auto* map = c.map;
+  auto* owner = c.owner;
+  auto* stamp = c.stamp;
+  auto* ctl = c.ctl;
+  const int mb = c.max_blocks, sl = c.slots;
+  q.parallel_for(sycl::range<1>(size_t(std::max(mb, sl))), [=](sycl::id<1> id) {
+    const int i = int(id[0]);
+    if (i < mb) map[i] = -1;
+    if (i < sl) {
+      owner[i] = -1;
+      stamp[i] = -(1 << 29);
+    }
+    if (i < 4) ctl[i] = 0;
+  });
+  q.wait();
+}
+void free_cache(sycl::queue& q, Cache& c) {
+  for (void* p : {static_cast<void*>(c.data), static_cast<void*>(c.map), static_cast<void*>(c.owner), static_cast<void*>(c.stamp), static_cast<void*>(c.ctl)})
+    if (p) sycl::free(p, q);
+  c = Cache{};
+}
+
+Indexer alloc_indexer(sycl::queue& q, float* pooled_shared) {
+  Indexer i;
+  i.ring = dev_alloc<float>(q, 4 * kIdxDim);
+  q.memset(i.ring, 0, 4 * kIdxDim * 4).wait();
+  i.pooled = pooled_shared;
+  return i;
+}
+void free_indexer(sycl::queue& q, Indexer& i) {
+  if (i.ring) sycl::free(i.ring, q);
+  i = Indexer{};
+}
+
+void prep(sycl::queue& q, const Weights& w, const Rope& rope, const float* qfull, const float* k, const float* v, int64_t pos0, int R,
+          const int32_t* ptab, const HostPool& host, const Mirror& mirror, float* q_out, float* gate_out) {
+  note(prep_kernel(q, w, rope.theta_scale, qfull, k, v, pos0, R, ptab, host.data, mirror.data, mirror.map, mirror.map == nullptr, q_out, gate_out));
+}
+
+void idx_pool(sycl::queue& q, const Weights& w, const Rope& rope, const float* kraw, int64_t pos0, int R, const int32_t* ptab, Indexer& idx) {
+  if (R == 1) {
+    note(pool_fused(q, w.idx_k_norm, rope.theta_scale, kraw, pos0, ptab, idx.ring, idx.pooled));
+    return;
+  }
+  const int64_t b_lo = pos0 / 4, b_hi = (pos0 + R) / 4 - 1;
+  if (b_hi >= b_lo) note(pool_blocks(q, w.idx_k_norm, rope.theta_scale, kraw, pos0, b_lo, int(b_hi - b_lo + 1), ptab, idx.ring, idx.pooled));
+  note(ring_update(q, kraw, pos0, R, idx.ring));
+}
+
+void idx_scores(sycl::queue& q, const Weights& w, const Rope& rope, const float* qraw, int64_t pos0, int R, const int32_t* ptab,
+                const Indexer& idx, float* scores, int64_t stride) {
+  const int64_t n_vis_max = (pos0 + R) / kBlock;
+  if (n_vis_max < 1) return;
+  if (n_vis_max > stride) throw std::runtime_error("qsa: score stride too small");
+  note(score_kernel(q, w.idx_q_norm, rope.theta_scale, qraw, pos0, R, ptab, idx.pooled, scores, stride, n_vis_max));
+}
+
+void select(sycl::queue& q, const float* scores, int64_t stride, int64_t pos0, int R, int32_t* sel, int32_t* n_sel) {
+  note(select_kernel(q, scores, stride, pos0, R, sel, n_sel));
+}
+
+void resolve(sycl::queue& q, Cache& cache, const int32_t* sel, const int32_t* n_sel, int64_t pos, int32_t step, int32_t* slots,
+             int32_t* tail_cells, int32_t* miss) {
+  note(resolve_kernel(q, cache, sel, n_sel, pos, step, slots, tail_cells, miss));
+}
+
+void gather(sycl::queue& q, const Cache& cache, const int32_t* miss, const int32_t* ptab, const HostPool& host) {
+  note(gather_kernel(q, cache, miss, ptab, host.data));
+}
+
+void stage_from_host(sycl::queue& q, uint8_t* stage, const int32_t* ptab, int64_t n_blocks, const HostPool& host) {
+  if (n_blocks > 0) note(stage_kernel(q, stage, ptab, n_blocks, host.data));
+}
+
+namespace {
+constexpr int kAttnBatch = 256;
+
+sycl::event merge_kernel(sycl::queue& q, const float* gate, const float* pm, const float* pl, const float* po, int R, float* att) {
+  return q.parallel_for(sycl::nd_range<1>(size_t(R) * kHeads * kDim, kDim), [=](sycl::nd_item<1> it) {
+    const int64_t rh = int64_t(it.get_group(0));
+    const int d = int(it.get_local_id(0));
+    float ov[kSplits], mv[kSplits], lv[kSplits];
+#pragma unroll
+    for (int s = 0; s < kSplits; ++s) {  // every load first
+      ov[s] = po[(rh * kSplits + s) * kDim + d];
+      mv[s] = pm[rh * kSplits + s];
+      lv[s] = pl[rh * kSplits + s];
+    }
+    const float gt = gate[rh * kDim + d];
+    float M = -INFINITY;
+#pragma unroll
+    for (int s = 0; s < kSplits; ++s) M = sycl::fmax(M, mv[s]);
+    float L = 0, o = 0;
+#pragma unroll
+    for (int s = 0; s < kSplits; ++s) {
+      const float w = sycl::exp(mv[s] - M);
+      L += w * lv[s];
+      o += w * ov[s];
+    }
+    att[rh * kDim + d] = o / L * sigmoidf(gt);
+  });
+}
+}  // namespace
+
+AttnScratch alloc_attn_scratch(sycl::queue& q, int R) {
+  AttnScratch s;
+  const int rb = std::min(R, kAttnBatch);
+  s.m = dev_alloc<float>(q, size_t(rb) * kHeads * kSplits);
+  s.l = dev_alloc<float>(q, size_t(rb) * kHeads * kSplits);
+  s.o = dev_alloc<float>(q, size_t(rb) * kHeads * kSplits * kDim);
+  return s;
+}
+void free_attn_scratch(sycl::queue& q, AttnScratch& s) {
+  for (float* p : {s.m, s.l, s.o})
+    if (p) sycl::free(p, q);
+  s = AttnScratch{};
+}
+
+void attend(sycl::queue& q, const uint8_t* kv, const float* qv, const float* gate, const Picks& p, int R, AttnScratch& s, float* att) {
+  for (int r0 = 0; r0 < R; r0 += kAttnBatch) {
+    const int rb = std::min(kAttnBatch, R - r0);
+    Picks pb{p.slots + int64_t(r0) * p.stride, p.stride, p.n_full + r0, p.tail_slot + r0, p.tail_cells + r0};
+    note(attend_kernel(q, kv, qv + int64_t(r0) * kHeads * kDim, pb, rb, s.m, s.l, s.o));
+    note(merge_kernel(q, gate + int64_t(r0) * kHeads * kDim, s.m, s.l, s.o, rb, att + int64_t(r0) * kHeads * kDim));
+  }
+}
+
+}  // namespace eklow::qsa

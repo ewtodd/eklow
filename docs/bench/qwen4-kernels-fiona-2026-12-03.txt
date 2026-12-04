@@ -1,0 +1,337 @@
+# eklow-hc-test
+device: Intel(R) Arc(TM) A770M Graphics
+random weights, mixer
+  rows 1 +combine: mixed             max|d| 1.825e-07  rms d 3.201e-08  rms ref 4.030e-01  (max/rms ref 4.53e-07, rms d/rms ref 7.94e-08)
+     inject                          max|d| 1.207e-07  rms d 8.007e-08  rms ref 9.336e-01  (max/rms ref 1.29e-07, rms d/rms ref 8.58e-08)
+     x after combine                 max|d| 3.855e-06  rms d 4.327e-07  rms ref 1.546e+01  (max/rms ref 2.49e-07, rms d/rms ref 2.80e-08)
+   time: 63.3 us a call back to back, 66.9 us submit-to-done
+   kernels (us): 18.1 38.1
+  rows 2: mixed                      max|d| 1.825e-07  rms d 2.807e-08  rms ref 2.781e-01  (max/rms ref 6.56e-07, rms d/rms ref 1.01e-07)
+     inject                          max|d| 3.083e-07  rms d 1.629e-07  rms ref 1.065e+00  (max/rms ref 2.90e-07, rms d/rms ref 1.53e-07)
+  rows 3 +combine: mixed             max|d| 2.702e-07  rms d 3.313e-08  rms ref 4.083e-01  (max/rms ref 6.62e-07, rms d/rms ref 8.11e-08)
+     inject                          max|d| 2.547e-07  rms d 1.030e-07  rms ref 9.512e-01  (max/rms ref 2.68e-07, rms d/rms ref 1.08e-07)
+     x after combine                 max|d| 4.048e-06  rms d 4.528e-07  rms ref 1.557e+01  (max/rms ref 2.60e-07, rms d/rms ref 2.91e-08)
+  rows 5 +combine: mixed             max|d| 2.355e-07  rms d 3.214e-08  rms ref 3.810e-01  (max/rms ref 6.18e-07, rms d/rms ref 8.44e-08)
+     inject                          max|d| 2.800e-07  rms d 1.316e-07  rms ref 8.969e-01  (max/rms ref 3.12e-07, rms d/rms ref 1.47e-07)
+     x after combine                 max|d| 4.165e-06  rms d 4.285e-07  rms ref 1.549e+01  (max/rms ref 2.69e-07, rms d/rms ref 2.77e-08)
+  rows 8: mixed                      max|d| 1.813e-07  rms d 2.884e-08  rms ref 2.794e-01  (max/rms ref 6.49e-07, rms d/rms ref 1.03e-07)
+     inject                          max|d| 3.757e-07  rms d 1.339e-07  rms ref 1.192e+00  (max/rms ref 3.15e-07, rms d/rms ref 1.12e-07)
+   time: 277.5 us a call back to back, 280.6 us submit-to-done
+   kernels (us): 14.4 50.4 14.5 49.9 14.6 49.6 14.5 49.7
+  rows 16: mixed                     max|d| 2.830e-07  rms d 2.854e-08  rms ref 2.796e-01  (max/rms ref 1.01e-06, rms d/rms ref 1.02e-07)
+     inject                          max|d| 3.297e-07  rms d 1.344e-07  rms ref 9.644e-01  (max/rms ref 3.42e-07, rms d/rms ref 1.39e-07)
+   time: 553.2 us a call back to back, 562.2 us submit-to-done
+   kernels (us): 14.2 49.6 14.7 50.6 15.1 50.2 14.5 50.9 15.5 50.8 14.9 49.6 14.6 49.7 15.4 49.5
+  rows 1: mixed                      max|d| 1.594e-07  rms d 3.114e-08  rms ref 2.824e-01  (max/rms ref 5.64e-07, rms d/rms ref 1.10e-07)
+     inject                          max|d| 2.564e-07  rms d 1.815e-07  rms ref 1.555e+00  (max/rms ref 1.65e-07, rms d/rms ref 1.17e-07)
+   time: 42.7 us a call back to back, 46.8 us submit-to-done
+   kernels (us): 11.5 27.1
+  rows 17 +combine: mixed            max|d| 3.372e-04  rms d 4.561e-05  rms ref 3.912e-01  (max/rms ref 8.62e-04, rms d/rms ref 1.17e-04)
+     inject                          max|d| 1.017e-03  rms d 2.934e-04  rms ref 1.157e+00  (max/rms ref 8.79e-04, rms d/rms ref 2.54e-04)
+     x after combine                 max|d| 4.037e-06  rms d 4.041e-07  rms ref 1.523e+01  (max/rms ref 2.65e-07, rms d/rms ref 2.65e-08)
+  rows 100: mixed                    max|d| 3.162e-04  rms d 4.603e-05  rms ref 2.807e-01  (max/rms ref 1.13e-03, rms d/rms ref 1.64e-04)
+     inject                          max|d| 6.438e-04  rms d 2.933e-04  rms ref 8.487e-01  (max/rms ref 7.59e-04, rms d/rms ref 3.46e-04)
+   time: 530.7 us a call back to back, 540.0 us submit-to-done
+   kernels (us): 20.3 8.8 23.0
+  rows 4096 +combine: mixed          max|d| 3.327e-04  rms d 4.711e-05  rms ref 3.909e-01  (max/rms ref 8.51e-04, rms d/rms ref 1.21e-04)
+     inject                          max|d| 8.391e-04  rms d 3.099e-04  rms ref 1.188e+00  (max/rms ref 7.06e-04, rms d/rms ref 2.61e-04)
+     x after combine                 max|d| 4.256e-06  rms d 4.194e-07  rms ref 1.544e+01  (max/rms ref 2.76e-07, rms d/rms ref 2.72e-08)
+   time: 3267.3 us a call back to back, 3276.1 us submit-to-done
+   kernels (us): 1085.6 74.7 806.2
+random weights, output mixer (head)
+  rows 1 +combine: mixed             max|d| 1.825e-07  rms d 3.201e-08  rms ref 4.030e-01  (max/rms ref 4.53e-07, rms d/rms ref 7.94e-08)
+     x after combine                 max|d| 3.855e-06  rms d 4.327e-07  rms ref 1.546e+01  (max/rms ref 2.49e-07, rms d/rms ref 2.80e-08)
+   time: 44.1 us a call back to back, 52.1 us submit-to-done
+   kernels (us): 12.4 26.4
+  rows 2: mixed                      max|d| 1.825e-07  rms d 2.807e-08  rms ref 2.781e-01  (max/rms ref 6.56e-07, rms d/rms ref 1.01e-07)
+  rows 3 +combine: mixed             max|d| 2.702e-07  rms d 3.313e-08  rms ref 4.083e-01  (max/rms ref 6.62e-07, rms d/rms ref 8.11e-08)
+     x after combine                 max|d| 4.048e-06  rms d 4.528e-07  rms ref 1.557e+01  (max/rms ref 2.60e-07, rms d/rms ref 2.91e-08)
+  rows 5 +combine: mixed             max|d| 2.355e-07  rms d 3.214e-08  rms ref 3.810e-01  (max/rms ref 6.18e-07, rms d/rms ref 8.44e-08)
+     x after combine                 max|d| 4.165e-06  rms d 4.285e-07  rms ref 1.549e+01  (max/rms ref 2.69e-07, rms d/rms ref 2.77e-08)
+  rows 8: mixed                      max|d| 1.813e-07  rms d 2.884e-08  rms ref 2.794e-01  (max/rms ref 6.49e-07, rms d/rms ref 1.03e-07)
+   time: 274.7 us a call back to back, 281.1 us submit-to-done
+   kernels (us): 14.0 49.7 14.0 50.6 14.7 49.7 14.2 50.8
+  rows 16: mixed                     max|d| 2.830e-07  rms d 2.854e-08  rms ref 2.796e-01  (max/rms ref 1.01e-06, rms d/rms ref 1.02e-07)
+   time: 550.9 us a call back to back, 564.3 us submit-to-done
+   kernels (us): 14.1 49.6 14.9 50.4 14.9 49.6 14.0 49.9 14.3 50.3 14.1 50.2 14.1 50.3 14.0 49.7
+  rows 1: mixed                      max|d| 1.594e-07  rms d 3.114e-08  rms ref 2.824e-01  (max/rms ref 5.64e-07, rms d/rms ref 1.10e-07)
+   time: 42.2 us a call back to back, 46.5 us submit-to-done
+   kernels (us): 12.1 27.1
+  rows 17 +combine: mixed            max|d| 3.372e-04  rms d 4.561e-05  rms ref 3.912e-01  (max/rms ref 8.62e-04, rms d/rms ref 1.17e-04)
+     x after combine                 max|d| 4.037e-06  rms d 4.041e-07  rms ref 1.523e+01  (max/rms ref 2.65e-07, rms d/rms ref 2.65e-08)
+  rows 100: mixed                    max|d| 3.162e-04  rms d 4.603e-05  rms ref 2.807e-01  (max/rms ref 1.13e-03, rms d/rms ref 1.64e-04)
+   time: 531.5 us a call back to back, 535.7 us submit-to-done
+   kernels (us): 20.3 7.7 22.1
+  rows 4096 +combine: mixed          max|d| 3.327e-04  rms d 4.711e-05  rms ref 3.909e-01  (max/rms ref 8.51e-04, rms d/rms ref 1.21e-04)
+     x after combine                 max|d| 4.256e-06  rms d 4.194e-07  rms ref 1.544e+01  (max/rms ref 2.76e-07, rms d/rms ref 2.72e-08)
+   time: 3263.7 us a call back to back, 3287.3 us submit-to-done
+   kernels (us): 1076.8 70.1 823.5
+real tensors: blk.0.hc_attn
+  rows 1 +combine: mixed             max|d| 5.902e-07  rms d 4.040e-08  rms ref 4.958e-01  (max/rms ref 1.19e-06, rms d/rms ref 8.15e-08)
+     inject                          max|d| 4.196e-07  rms d 2.870e-07  rms ref 1.777e+00  (max/rms ref 2.36e-07, rms d/rms ref 1.62e-07)
+     x after combine                 max|d| 3.855e-06  rms d 4.327e-07  rms ref 1.546e+01  (max/rms ref 2.49e-07, rms d/rms ref 2.80e-08)
+   time: 43.9 us a call back to back, 47.9 us submit-to-done
+   kernels (us): 12.6 28.2
+  rows 2: mixed                      max|d| 3.130e-07  rms d 3.077e-08  rms ref 3.602e-01  (max/rms ref 8.69e-07, rms d/rms ref 8.54e-08)
+     inject                          max|d| 1.039e-06  rms d 4.621e-07  rms ref 4.399e+00  (max/rms ref 2.36e-07, rms d/rms ref 1.05e-07)
+  rows 3 +combine: mixed             max|d| 6.645e-07  rms d 4.229e-08  rms ref 5.849e-01  (max/rms ref 1.14e-06, rms d/rms ref 7.23e-08)
+     inject                          max|d| 7.956e-07  rms d 3.557e-07  rms ref 5.535e+00  (max/rms ref 1.44e-07, rms d/rms ref 6.43e-08)
+     x after combine                 max|d| 4.048e-06  rms d 4.528e-07  rms ref 1.557e+01  (max/rms ref 2.60e-07, rms d/rms ref 2.91e-08)
+  rows 5 +combine: mixed             max|d| 4.067e-07  rms d 3.800e-08  rms ref 4.628e-01  (max/rms ref 8.79e-07, rms d/rms ref 8.21e-08)
+     inject                          max|d| 8.431e-07  rms d 3.655e-07  rms ref 3.987e+00  (max/rms ref 2.11e-07, rms d/rms ref 9.17e-08)
+     x after combine                 max|d| 4.165e-06  rms d 4.285e-07  rms ref 1.549e+01  (max/rms ref 2.69e-07, rms d/rms ref 2.77e-08)
+  rows 8: mixed                      max|d| 7.996e-07  rms d 3.140e-08  rms ref 2.914e-01  (max/rms ref 2.74e-06, rms d/rms ref 1.08e-07)
+     inject                          max|d| 6.927e-07  rms d 2.675e-07  rms ref 3.082e+00  (max/rms ref 2.25e-07, rms d/rms ref 8.68e-08)
+   time: 275.4 us a call back to back, 279.9 us submit-to-done
+   kernels (us): 15.5 49.8 14.5 49.6 14.5 49.6 15.5 51.0
+  rows 16: mixed                     max|d| 1.961e-06  rms d 3.323e-08  rms ref 3.161e-01  (max/rms ref 6.20e-06, rms d/rms ref 1.05e-07)
+     inject                          max|d| 9.489e-07  rms d 3.392e-07  rms ref 2.781e+00  (max/rms ref 3.41e-07, rms d/rms ref 1.22e-07)
+   time: 551.8 us a call back to back, 556.1 us submit-to-done
+   kernels (us): 14.3 49.9 14.5 50.2 14.5 49.6 14.5 49.7 14.5 49.5 14.7 49.6 14.7 49.8 14.5 50.2
+  rows 1: mixed                      max|d| 3.366e-07  rms d 3.627e-08  rms ref 3.094e-01  (max/rms ref 1.09e-06, rms d/rms ref 1.17e-07)
+     inject                          max|d| 7.200e-07  rms d 5.723e-07  rms ref 5.977e+00  (max/rms ref 1.20e-07, rms d/rms ref 9.58e-08)
+   time: 42.8 us a call back to back, 46.4 us submit-to-done
+   kernels (us): 11.6 26.6
+  rows 17 +combine: mixed            max|d| 1.907e-03  rms d 5.721e-05  rms ref 4.904e-01  (max/rms ref 3.89e-03, rms d/rms ref 1.17e-04)
+     inject                          max|d| 2.789e-03  rms d 9.729e-04  rms ref 3.915e+00  (max/rms ref 7.12e-04, rms d/rms ref 2.49e-04)
+     x after combine                 max|d| 4.037e-06  rms d 4.041e-07  rms ref 1.523e+01  (max/rms ref 2.65e-07, rms d/rms ref 2.65e-08)
+  rows 100: mixed                    max|d| 7.942e-03  rms d 8.039e-05  rms ref 3.289e-01  (max/rms ref 2.41e-02, rms d/rms ref 2.44e-04)
+     inject                          max|d| 2.459e-03  rms d 7.990e-04  rms ref 3.544e+00  (max/rms ref 6.94e-04, rms d/rms ref 2.25e-04)
+   time: 534.6 us a call back to back, 535.6 us submit-to-done
+   kernels (us): 22.2 8.8 21.9
+  rows 4096 +combine: mixed          max|d| 1.644e-03  rms d 5.930e-05  rms ref 4.151e-01  (max/rms ref 3.96e-03, rms d/rms ref 1.43e-04)
+     inject                          max|d| 2.973e-03  rms d 8.851e-04  rms ref 3.521e+00  (max/rms ref 8.44e-04, rms d/rms ref 2.51e-04)
+     x after combine                 max|d| 4.256e-06  rms d 4.194e-07  rms ref 1.544e+01  (max/rms ref 2.76e-07, rms d/rms ref 2.72e-08)
+   time: 3264.8 us a call back to back, 3279.4 us submit-to-done
+   kernels (us): 1084.3 73.0 828.1
+real tensors: blk.3.hc_ffn
+  rows 1 +combine: mixed             max|d| 2.537e-07  rms d 3.248e-08  rms ref 3.880e-01  (max/rms ref 6.54e-07, rms d/rms ref 8.37e-08)
+     inject                          max|d| 7.089e-08  rms d 4.668e-08  rms ref 2.942e-01  (max/rms ref 2.41e-07, rms d/rms ref 1.59e-07)
+     x after combine                 max|d| 3.855e-06  rms d 4.327e-07  rms ref 1.546e+01  (max/rms ref 2.49e-07, rms d/rms ref 2.80e-08)
+   time: 43.9 us a call back to back, 48.1 us submit-to-done
+   kernels (us): 12.6 27.8
+  rows 2: mixed                      max|d| 9.314e-07  rms d 3.688e-08  rms ref 3.254e-01  (max/rms ref 2.86e-06, rms d/rms ref 1.13e-07)
+     inject                          max|d| 1.582e-07  rms d 9.104e-08  rms ref 3.748e-01  (max/rms ref 4.22e-07, rms d/rms ref 2.43e-07)
+  rows 3 +combine: mixed             max|d| 5.108e-07  rms d 4.106e-08  rms ref 4.086e-01  (max/rms ref 1.25e-06, rms d/rms ref 1.00e-07)
+     inject                          max|d| 2.293e-07  rms d 9.093e-08  rms ref 1.028e+00  (max/rms ref 2.23e-07, rms d/rms ref 8.85e-08)
+     x after combine                 max|d| 4.048e-06  rms d 4.528e-07  rms ref 1.557e+01  (max/rms ref 2.60e-07, rms d/rms ref 2.91e-08)
+  rows 5 +combine: mixed             max|d| 4.178e-07  rms d 3.721e-08  rms ref 3.830e-01  (max/rms ref 1.09e-06, rms d/rms ref 9.72e-08)
+     inject                          max|d| 3.412e-07  rms d 1.074e-07  rms ref 5.395e-01  (max/rms ref 6.32e-07, rms d/rms ref 1.99e-07)
+     x after combine                 max|d| 4.165e-06  rms d 4.285e-07  rms ref 1.549e+01  (max/rms ref 2.69e-07, rms d/rms ref 2.77e-08)
+  rows 8: mixed                      max|d| 3.137e-07  rms d 3.283e-08  rms ref 3.397e-01  (max/rms ref 9.23e-07, rms d/rms ref 9.66e-08)
+     inject                          max|d| 2.045e-07  rms d 7.507e-08  rms ref 5.083e-01  (max/rms ref 4.02e-07, rms d/rms ref 1.48e-07)
+   time: 275.5 us a call back to back, 281.6 us submit-to-done
+   kernels (us): 14.4 49.7 14.4 50.0 14.6 49.6 14.6 50.8
+  rows 16: mixed                     max|d| 4.167e-07  rms d 3.300e-08  rms ref 3.291e-01  (max/rms ref 1.27e-06, rms d/rms ref 1.00e-07)
+     inject                          max|d| 3.361e-07  rms d 9.066e-08  rms ref 5.796e-01  (max/rms ref 5.80e-07, rms d/rms ref 1.56e-07)
+   time: 551.3 us a call back to back, 556.1 us submit-to-done
+   kernels (us): 15.0 49.5 14.5 49.5 14.6 49.5 14.5 49.8 14.6 49.2 14.6 49.5 14.7 49.8 14.5 49.6
+  rows 1: mixed                      max|d| 2.404e-07  rms d 3.427e-08  rms ref 3.113e-01  (max/rms ref 7.72e-07, rms d/rms ref 1.10e-07)
+     inject                          max|d| 2.317e-07  rms d 1.223e-07  rms ref 8.890e-01  (max/rms ref 2.61e-07, rms d/rms ref 1.38e-07)
+   time: 42.8 us a call back to back, 48.0 us submit-to-done
+   kernels (us): 11.5 25.8
+  rows 17 +combine: mixed            max|d| 1.274e-03  rms d 6.392e-05  rms ref 4.303e-01  (max/rms ref 2.96e-03, rms d/rms ref 1.49e-04)
+     inject                          max|d| 3.996e-04  rms d 1.466e-04  rms ref 5.669e-01  (max/rms ref 7.05e-04, rms d/rms ref 2.59e-04)
+     x after combine                 max|d| 4.037e-06  rms d 4.041e-07  rms ref 1.523e+01  (max/rms ref 2.65e-07, rms d/rms ref 2.65e-08)
+  rows 100: mixed                    max|d| 8.187e-04  rms d 6.162e-05  rms ref 3.226e-01  (max/rms ref 2.54e-03, rms d/rms ref 1.91e-04)
+     inject                          max|d| 3.918e-04  rms d 1.369e-04  rms ref 5.788e-01  (max/rms ref 6.77e-04, rms d/rms ref 2.36e-04)
+   time: 531.2 us a call back to back, 533.9 us submit-to-done
+   kernels (us): 20.6 8.8 22.6
+  rows 4096 +combine: mixed          max|d| 8.156e-04  rms d 6.083e-05  rms ref 4.221e-01  (max/rms ref 1.93e-03, rms d/rms ref 1.44e-04)
+     inject                          max|d| 7.276e-04  rms d 1.936e-04  rms ref 7.650e-01  (max/rms ref 9.51e-04, rms d/rms ref 2.53e-04)
+     x after combine                 max|d| 4.256e-06  rms d 4.194e-07  rms ref 1.544e+01  (max/rms ref 2.76e-07, rms d/rms ref 2.72e-08)
+   time: 3262.2 us a call back to back, 3275.9 us submit-to-done
+   kernels (us): 1085.7 71.8 809.7
+real tensors: blk.39.hc_attn
+  rows 1 +combine: mixed             max|d| 2.550e-07  rms d 3.393e-08  rms ref 4.078e-01  (max/rms ref 6.25e-07, rms d/rms ref 8.32e-08)
+     inject                          max|d| 9.598e-08  rms d 5.879e-08  rms ref 7.837e-01  (max/rms ref 1.22e-07, rms d/rms ref 7.50e-08)
+     x after combine                 max|d| 3.855e-06  rms d 4.327e-07  rms ref 1.546e+01  (max/rms ref 2.49e-07, rms d/rms ref 2.80e-08)
+   time: 44.0 us a call back to back, 48.1 us submit-to-done
+   kernels (us): 12.5 27.5
+  rows 2: mixed                      max|d| 2.331e-07  rms d 3.097e-08  rms ref 3.299e-01  (max/rms ref 7.06e-07, rms d/rms ref 9.39e-08)
+     inject                          max|d| 1.833e-07  rms d 1.021e-07  rms ref 6.421e-01  (max/rms ref 2.85e-07, rms d/rms ref 1.59e-07)
+  rows 3 +combine: mixed             max|d| 3.666e-07  rms d 3.917e-08  rms ref 4.269e-01  (max/rms ref 8.59e-07, rms d/rms ref 9.18e-08)
+     inject                          max|d| 2.630e-07  rms d 1.092e-07  rms ref 9.133e-01  (max/rms ref 2.88e-07, rms d/rms ref 1.20e-07)
+     x after combine                 max|d| 4.048e-06  rms d 4.528e-07  rms ref 1.557e+01  (max/rms ref 2.60e-07, rms d/rms ref 2.91e-08)
+  rows 5 +combine: mixed             max|d| 4.587e-07  rms d 3.478e-08  rms ref 3.753e-01  (max/rms ref 1.22e-06, rms d/rms ref 9.27e-08)
+     inject                          max|d| 1.983e-07  rms d 1.034e-07  rms ref 9.721e-01  (max/rms ref 2.04e-07, rms d/rms ref 1.06e-07)
+     x after combine                 max|d| 4.165e-06  rms d 4.285e-07  rms ref 1.549e+01  (max/rms ref 2.69e-07, rms d/rms ref 2.77e-08)
+  rows 8: mixed                      max|d| 3.443e-07  rms d 3.307e-08  rms ref 2.929e-01  (max/rms ref 1.18e-06, rms d/rms ref 1.13e-07)
+     inject                          max|d| 2.509e-07  rms d 1.113e-07  rms ref 8.058e-01  (max/rms ref 3.11e-07, rms d/rms ref 1.38e-07)
+   time: 276.2 us a call back to back, 280.4 us submit-to-done
+   kernels (us): 14.5 49.5 14.5 50.6 14.8 49.8 14.4 50.5
+  rows 16: mixed                     max|d| 3.931e-07  rms d 3.181e-08  rms ref 2.902e-01  (max/rms ref 1.35e-06, rms d/rms ref 1.10e-07)
+     inject                          max|d| 3.341e-07  rms d 1.126e-07  rms ref 7.401e-01  (max/rms ref 4.51e-07, rms d/rms ref 1.52e-07)
+   time: 551.5 us a call back to back, 555.5 us submit-to-done
+   kernels (us): 14.2 49.8 14.6 49.8 14.3 49.7 14.6 49.6 14.4 49.9 15.5 50.4 14.6 49.9 15.3 50.3
+  rows 1: mixed                      max|d| 2.947e-07  rms d 3.233e-08  rms ref 2.897e-01  (max/rms ref 1.02e-06, rms d/rms ref 1.12e-07)
+     inject                          max|d| 4.318e-08  rms d 2.919e-08  rms ref 6.855e-01  (max/rms ref 6.30e-08, rms d/rms ref 4.26e-08)
+   time: 42.7 us a call back to back, 48.1 us submit-to-done
+   kernels (us): 11.6 26.1
+  rows 17 +combine: mixed            max|d| 8.285e-04  rms d 5.912e-05  rms ref 3.771e-01  (max/rms ref 2.20e-03, rms d/rms ref 1.57e-04)
+     inject                          max|d| 6.346e-04  rms d 2.130e-04  rms ref 8.871e-01  (max/rms ref 7.15e-04, rms d/rms ref 2.40e-04)
+     x after combine                 max|d| 4.037e-06  rms d 4.041e-07  rms ref 1.523e+01  (max/rms ref 2.65e-07, rms d/rms ref 2.65e-08)
+  rows 100: mixed                    max|d| 5.365e-04  rms d 5.660e-05  rms ref 2.822e-01  (max/rms ref 1.90e-03, rms d/rms ref 2.01e-04)
+     inject                          max|d| 7.522e-04  rms d 2.191e-04  rms ref 7.372e-01  (max/rms ref 1.02e-03, rms d/rms ref 2.97e-04)
+   time: 530.7 us a call back to back, 536.4 us submit-to-done
+   kernels (us): 19.9 8.8 22.5
+  rows 4096 +combine: mixed          max|d| 1.080e-03  rms d 5.960e-05  rms ref 3.864e-01  (max/rms ref 2.80e-03, rms d/rms ref 1.54e-04)
+     inject                          max|d| 5.325e-04  rms d 1.987e-04  rms ref 8.208e-01  (max/rms ref 6.49e-04, rms d/rms ref 2.42e-04)
+     x after combine                 max|d| 4.256e-06  rms d 4.194e-07  rms ref 1.544e+01  (max/rms ref 2.76e-07, rms d/rms ref 2.72e-08)
+   time: 3267.4 us a call back to back, 3280.4 us submit-to-done
+   kernels (us): 1082.4 73.2 806.0
+real tensors: output_hc
+  rows 1 +combine: mixed             max|d| 1.191e-06  rms d 1.825e-07  rms ref 1.039e+00  (max/rms ref 1.15e-06, rms d/rms ref 1.76e-07)
+     x after combine                 max|d| 3.855e-06  rms d 4.327e-07  rms ref 1.546e+01  (max/rms ref 2.49e-07, rms d/rms ref 2.80e-08)
+   time: 43.7 us a call back to back, 47.9 us submit-to-done
+   kernels (us): 12.6 26.7
+  rows 2: mixed                      max|d| 1.054e-06  rms d 1.182e-07  rms ref 1.149e+00  (max/rms ref 9.18e-07, rms d/rms ref 1.03e-07)
+  rows 3 +combine: mixed             max|d| 1.283e-06  rms d 1.434e-07  rms ref 1.521e+00  (max/rms ref 8.44e-07, rms d/rms ref 9.43e-08)
+     x after combine                 max|d| 4.048e-06  rms d 4.528e-07  rms ref 1.557e+01  (max/rms ref 2.60e-07, rms d/rms ref 2.91e-08)
+  rows 5 +combine: mixed             max|d| 1.244e-06  rms d 1.767e-07  rms ref 1.997e+00  (max/rms ref 6.23e-07, rms d/rms ref 8.85e-08)
+     x after combine                 max|d| 4.165e-06  rms d 4.285e-07  rms ref 1.549e+01  (max/rms ref 2.69e-07, rms d/rms ref 2.77e-08)
+  rows 8: mixed                      max|d| 1.609e-06  rms d 1.237e-07  rms ref 9.584e-01  (max/rms ref 1.68e-06, rms d/rms ref 1.29e-07)
+   time: 274.1 us a call back to back, 281.1 us submit-to-done
+   kernels (us): 14.0 49.9 14.0 50.0 13.9 49.7 14.4 49.9
+  rows 16: mixed                     max|d| 1.424e-06  rms d 1.277e-07  rms ref 1.065e+00  (max/rms ref 1.34e-06, rms d/rms ref 1.20e-07)
+   time: 549.6 us a call back to back, 554.4 us submit-to-done
+   kernels (us): 14.0 50.2 15.0 49.9 15.3 49.7 14.3 49.7 14.2 50.9 14.1 50.7 14.2 51.7 14.7 50.9
+  rows 1: mixed                      max|d| 1.156e-06  rms d 1.368e-07  rms ref 7.571e-01  (max/rms ref 1.53e-06, rms d/rms ref 1.81e-07)
+   time: 43.0 us a call back to back, 46.8 us submit-to-done
+   kernels (us): 11.4 26.4
+  rows 17 +combine: mixed            max|d| 6.186e-03  rms d 3.290e-04  rms ref 1.535e+00  (max/rms ref 4.03e-03, rms d/rms ref 2.14e-04)
+     x after combine                 max|d| 4.037e-06  rms d 4.041e-07  rms ref 1.523e+01  (max/rms ref 2.65e-07, rms d/rms ref 2.65e-08)
+  rows 100: mixed                    max|d| 5.503e-03  rms d 2.643e-04  rms ref 1.090e+00  (max/rms ref 5.05e-03, rms d/rms ref 2.42e-04)
+   time: 531.2 us a call back to back, 533.7 us submit-to-done
+   kernels (us): 20.5 7.7 22.7
+  rows 4096 +combine: mixed          max|d| 4.824e-03  rms d 2.897e-04  rms ref 1.394e+00  (max/rms ref 3.46e-03, rms d/rms ref 2.08e-04)
+     x after combine                 max|d| 4.256e-06  rms d 4.194e-07  rms ref 1.544e+01  (max/rms ref 2.76e-07, rms d/rms ref 2.72e-08)
+   time: 3264.9 us a call back to back, 3297.6 us submit-to-done
+   kernels (us): 1084.2 71.9 810.6
+hc: all within tolerance
+
+# eklow-ple-test
+device: Intel(R) Arc(TM) A770M Graphics
+hash: ngram 3, 16 heads, 8 per n-gram, eos 248044, vocab sums 160003086
+  hash: 0 of 32000 row ids differ from the restatement or between chunkings, 0 out of their head's range
+table: 160003584 rows of 72 bytes
+  reader: 0 of 4096 rows differ from ggml's dequantize_row_iq4_nl (bit-exact check)
+  warm                               1 tokens (16 rows): 35 us (35.0 us a token)
+  warm                               1 tokens (16 rows): 50 us (50.3 us a token)
+  warm                               2048 tokens (32768 rows): 17039 us (8.3 us a token)
+  cold (page cache dropped), one token 1 tokens (16 rows): 1372 us (1372.0 us a token)
+  cold (page cache dropped), one token 1 tokens (16 rows): 1408 us (1407.5 us a token)
+  cold (page cache dropped), one token 1 tokens (16 rows): 1416 us (1415.6 us a token)
+  cold, chunk                        512 tokens (8192 rows): 25494 us (49.8 us a token)
+  cold, chunk                        2048 tokens (32768 rows): 74888 us (36.6 us a token)
+  cold one token: submit returned in 77 us; after 3 ms of other work the wait took 0 us
+random weights
+  chunks 1 1 1 1 1 1 1 1 1 1 1 1     max|d| 2.027e-06  rms d 1.555e-07  rms ref 5.162e-01  (max/rms ref 3.93e-06, rms d/rms ref 3.01e-07)
+  chunks 12                          max|d| 2.027e-06  rms d 1.555e-07  rms ref 5.162e-01  (max/rms ref 3.93e-06, rms d/rms ref 3.01e-07)
+  chunks 3 7 2                       max|d| 2.027e-06  rms d 1.555e-07  rms ref 5.162e-01  (max/rms ref 3.93e-06, rms d/rms ref 3.01e-07)
+  chunks 4 9 1 1 5 20                max|d| 1.608e-03  rms d 8.766e-05  rms ref 6.203e-01  (max/rms ref 2.59e-03, rms d/rms ref 1.41e-04)
+  chunks 40                          max|d| 2.044e-03  rms d 1.327e-04  rms ref 6.203e-01  (max/rms ref 3.30e-03, rms d/rms ref 2.14e-04)
+  chunks 10 30                       max|d| 1.710e-03  rms d 1.126e-04  rms ref 6.203e-01  (max/rms ref 2.76e-03, rms d/rms ref 1.81e-04)
+     1 rows: 250.9 us a call; kernels (us): 142.6 10.2 8.3
+     4 rows: 210.0 us a call; kernels (us): 182.3 9.9 8.4
+    16 rows: 779.3 us a call; kernels (us): 190.3 180.9 187.9 181.0 12.6 10.8
+    17 rows: 462.2 us a call; kernels (us): 13.9 12.8
+   128 rows: 622.7 us a call; kernels (us): 50.4 48.8
+   512 rows: 1152.9 us a call; kernels (us): 180.5 165.3
+real tensors, blk.1
+  chunks 1 1 1 1 1 1 1 1 1 1 1 1     max|d| 1.907e-06  rms d 6.597e-08  rms ref 1.235e-01  (max/rms ref 1.54e-05, rms d/rms ref 5.34e-07)
+  chunks 12                          max|d| 1.907e-06  rms d 6.597e-08  rms ref 1.235e-01  (max/rms ref 1.54e-05, rms d/rms ref 5.34e-07)
+  chunks 3 7 2                       max|d| 1.907e-06  rms d 6.597e-08  rms ref 1.235e-01  (max/rms ref 1.54e-05, rms d/rms ref 5.34e-07)
+  chunks 4 9 1 1 5 20                max|d| 2.081e-04  rms d 1.860e-05  rms ref 1.195e-01  (max/rms ref 1.74e-03, rms d/rms ref 1.56e-04)
+  chunks 40                          max|d| 4.654e-04  rms d 2.744e-05  rms ref 1.195e-01  (max/rms ref 3.89e-03, rms d/rms ref 2.30e-04)
+  chunks 10 30                       max|d| 2.709e-04  rms d 2.329e-05  rms ref 1.195e-01  (max/rms ref 2.27e-03, rms d/rms ref 1.95e-04)
+     1 rows: 250.3 us a call; kernels (us): 145.5 12.3 8.5
+     4 rows: 209.7 us a call; kernels (us): 187.8 9.9 7.9
+    16 rows: 779.2 us a call; kernels (us): 188.0 187.0 187.8 193.4 14.4 11.9
+    17 rows: 460.8 us a call; kernels (us): 13.8 12.6
+   128 rows: 623.8 us a call; kernels (us): 50.4 48.1
+   512 rows: 1152.2 us a call; kernels (us): 184.1 165.0
+ple: all within tolerance
+
+# eklow-qsa-test --depth 16384 --depth 65536 --depth 300000
+device: Intel(R) Arc(TM) A770M Graphics
+depth 16384 (4096 blocks), cache 1024 slots: step 252 us wall; 1.0 blocks missed a step
+  kernels, mean us: prep 10.9 pool 4.9 scores 30.7 select 36.3 resolve 23.8 gather 4.4 attend 99.8 merge 11.8  (sum 223)
+  cold cache: 440 us wall, 513 misses; resolve 40.4 us, gather 195.1 us
+  stage_from_host of 4096 blocks (16 MiB): 1498 us (11.6 GB/s)
+depth 16384 (4096 blocks), cache 2048 slots: step 205 us wall; 1.0 blocks missed a step
+  kernels, mean us: prep 8.4 pool 4.2 scores 23.9 select 27.0 resolve 26.6 gather 3.6 attend 77.5 merge 9.2  (sum 180)
+  cold cache: 412 us wall, 513 misses; resolve 46.7 us, gather 194.0 us
+  stage_from_host of 4096 blocks (16 MiB): 1499 us (11.5 GB/s)
+depth 65536 (16384 blocks), cache 1024 slots: step 279 us wall; 1.2 blocks missed a step
+  kernels, mean us: prep 10.5 pool 4.8 scores 64.1 select 49.4 resolve 20.5 gather 4.0 attend 90.7 merge 11.3  (sum 255)
+  cold cache: 496 us wall, 513 misses; resolve 38.3 us, gather 195.1 us
+  stage_from_host of 16384 blocks (66 MiB): 5922 us (11.7 GB/s)
+depth 65536 (16384 blocks), cache 2048 slots: step 290 us wall; 1.2 blocks missed a step
+  kernels, mean us: prep 10.2 pool 4.6 scores 63.0 select 48.5 resolve 31.5 gather 4.0 attend 89.7 merge 11.1  (sum 262)
+  cold cache: 483 us wall, 513 misses; resolve 52.8 us, gather 194.7 us
+  stage_from_host of 16384 blocks (66 MiB): 5933 us (11.7 GB/s)
+depth 300000 (75000 blocks), cache 1024 slots: step 501 us wall; 2.0 blocks missed a step
+  kernels, mean us: prep 13.2 pool 5.9 scores 212.5 select 117.8 resolve 20.9 gather 4.8 attend 84.0 merge 14.7  (sum 474)
+  cold cache: 697 us wall, 513 misses; resolve 34.4 us, gather 194.5 us
+  stage_from_host of 75000 blocks (302 MiB): 26959 us (11.8 GB/s)
+depth 300000 (75000 blocks), cache 2048 slots: step 507 us wall; 2.0 blocks missed a step
+  kernels, mean us: prep 13.1 pool 5.9 scores 213.6 select 116.8 resolve 31.6 gather 4.7 attend 84.4 merge 14.2  (sum 484)
+  cold cache: 711 us wall, 513 misses; resolve 48.8 us, gather 196.0 us
+  stage_from_host of 75000 blocks (302 MiB): 26992 us (11.7 GB/s)
+select: top 512 of n blocks
+  n    513: 0 wrong, 0 duplicate, 0 above the k-th score missed; 17.6 us a call
+  n    700: 0 wrong, 0 duplicate, 0 above the k-th score missed; 18.8 us a call
+  n   1500: 0 wrong, 0 duplicate, 0 above the k-th score missed; 17.3 us a call
+  n   4096: 0 wrong, 0 duplicate, 0 above the k-th score missed; 26.1 us a call
+  n  16384: 0 wrong, 0 duplicate, 0 above the k-th score missed; 40.8 us a call
+  n  75000: 0 wrong, 0 duplicate, 0 above the k-th score missed; 106.1 us a call
+random norms: chunk of 2000 at 0, then 40 decode steps
+  prefill chunk                kernels (us): 656.6 13.3 3.2 397.5 23.1 801.1 429.5 1909.2 411.2 2846.0 416.1 3919.1 415.5 4979.5 411.8 6087.6 406.1 5730.7 387.3 5307.1 320.4   (sum 35872.1; prep, pool, ring, scores, select, attend, merge)
+  K/V store: 204800 values, 2 differ by 1 (rounding), 0 by more, 1 scales wrong; int8 error rms/rms 6.34e-03, max 2.18e-02
+  host pages vs stage: 0 of 500 blocks differ
+  q (norm, rope): rms err/rms ref 1.32e-07
+  pooled keys (500 blocks): rms err/rms ref 1.12e-07
+  indexer scores: worst relative error 3.69e-05; selection: 0 wrong picks of 15090 (7086 at the boundary score)
+  attention (device picks, dequantized pages as reference): rms err/rms ref 6.91e-08, max 2.37e-07
+  stage_from_host: 0 of 500 blocks differ from the host pool
+  decode step (last)           kernels (us): 32.6 23.4 89.3 9.3 13.2 6.6 222.5 33.1   (sum 430.0; prep, pool, scores, select, resolve, gather, attend, merge)
+  decode: attention rms err/rms ref 2.51e-07 (max 7.42e-08); 12.8 blocks missed a step on average over 40 steps (cache 1024 slots)
+  => ok
+random norms: chunk of 2999 at 3001, then 30 decode steps
+  prefill chunk                kernels (us): 746.4 14.8 2.7 1807.8 867.5 7019.6 392.1 7023.8 386.0 7002.8 389.0 7008.4 381.6 7027.8 388.0 7004.2 388.1 7016.7 384.1 7004.4 388.6 7147.0 392.4 7202.8 388.9 7191.5 391.0 5188.5 280.1   (sum 90826.5; prep, pool, ring, scores, select, attend, merge)
+  K/V store: 220160 values, 1 differ by 1 (rounding), 0 by more, 0 scales wrong; int8 error rms/rms 6.32e-03, max 2.31e-02
+  host pages vs stage: 0 of 750 blocks differ
+  q (norm, rope): rms err/rms ref 1.31e-07
+  pooled keys (1500 blocks): rms err/rms ref 1.16e-07
+  indexer scores: worst relative error 1.65e-04; selection: 0 wrong picks of 31744 (808 at the boundary score)
+  attention (device picks, dequantized pages as reference): rms err/rms ref 2.46e-07, max 4.22e-08
+  stage_from_host: 0 of 1500 blocks differ from the host pool
+  decode step (last)           kernels (us): 33.1 12.0 91.7 59.7 14.6 6.5 230.9 32.7   (sum 481.1; prep, pool, scores, select, resolve, gather, attend, merge)
+  decode: attention rms err/rms ref 2.52e-07 (max 1.05e-07); 21.3 blocks missed a step on average over 30 steps (cache 1024 slots)
+  => ok
+random norms, short: chunk of 40 at 5, then 6 decode steps
+  prefill chunk                kernels (us): 63.3 16.1 5.8 71.7 9.6 303.5 134.8   (sum 604.9; prep, pool, ring, scores, select, attend, merge)
+  K/V store: 40960 values, 0 differ by 1 (rounding), 0 by more, 0 scales wrong; int8 error rms/rms 6.36e-03, max 2.10e-02
+  host pages vs stage: 0 of 10 blocks differ
+  q (norm, rope): rms err/rms ref 1.35e-07
+  pooled keys (11 blocks): rms err/rms ref 9.86e-08
+  indexer scores: worst relative error 2.68e-07; selection: 0 wrong picks of 240 (70 at the boundary score)
+  attention (device picks, dequantized pages as reference): rms err/rms ref 1.57e-07, max 4.17e-07
+  stage_from_host: 0 of 11 blocks differ from the host pool
+  decode step (last)           kernels (us): 22.7 7.8 32.3 5.8 8.9 5.3 124.4 19.0   (sum 226.1; prep, pool, scores, select, resolve, gather, attend, merge)
+  decode: attention rms err/rms ref 2.14e-07 (max 2.94e-07); 2.2 blocks missed a step on average over 6 steps (cache 1024 slots)
+  => ok
+real norms, layer 3: chunk of 4096 at 1000, then 40 decode steps
+  prefill chunk                kernels (us): 1148.6 17.9 4.1 1984.4 1149.8 4757.5 410.0 4993.9 388.0 5650.0 387.0 6508.4 387.8 7017.3 392.2 7008.4 388.8 7005.4 390.0 7019.1 391.0 7016.7 384.6 7012.2 389.5 7038.1 385.3 7024.1 390.7 7074.2 391.1 7202.8 395.8 7185.1 384.3 7206.0 393.0   (sum 117273.1; prep, pool, ring, scores, select, attend, merge)
+  K/V store: 209920 values, 3 differ by 1 (rounding), 0 by more, 1 scales wrong; int8 error rms/rms 6.04e-03, max 3.29e-02
+  host pages vs stage: 0 of 1024 blocks differ
+  q (norm, rope): rms err/rms ref 1.34e-07
+  pooled keys (1274 blocks): rms err/rms ref 1.15e-07
+  indexer scores: worst relative error 8.01e-05; selection: 0 wrong picks of 29080 (5984 at the boundary score)
+  attention (device picks, dequantized pages as reference): rms err/rms ref 3.33e-07, max 2.49e-07
+  stage_from_host: 0 of 1274 blocks differ from the host pool
+  decode step (last)           kernels (us): 32.5 24.3 89.8 60.0 14.4 6.4 224.4 33.2   (sum 484.9; prep, pool, scores, select, resolve, gather, attend, merge)
+  decode: attention rms err/rms ref 3.19e-07 (max 2.36e-07); 14.6 blocks missed a step on average over 40 steps (cache 1024 slots)
+  => ok
+qsa: all within tolerance
