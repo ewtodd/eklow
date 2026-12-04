@@ -384,6 +384,9 @@ target_link_libraries(eklow_grammar_qwen4 PUBLIC eklow_text)
 
 add_executable(eklow-grammar-test-qwen4 tools/grammar_test_qwen4/main.cpp)
 target_link_libraries(eklow-grammar-test-qwen4 PRIVATE eklow_grammar_qwen4)
+add_executable(eklow-qsa-mrope-test tools/qwen4_test/qsa_mrope_test.cpp)
+target_link_libraries(eklow-qsa-mrope-test PRIVATE eklow_qwen4)
+eklow_sycl(eklow-qsa-mrope-test)
 
 # Qwen 4 35B-A3B (llama.cpp's qwen4exp, DECISIONS 2026-12-03): the reference's GGUF reader (shards) and ggml's dequantization,
 # and the experts' formats on the card against them.
@@ -404,6 +407,10 @@ install(TARGETS eklow-chat-qwen4 eklow-parse-qwen4 eklow-grammar-test-qwen4 eklo
 add_executable(eklow-engine-q3-qwen4 tools/engine_q3_qwen4/main.cpp)
 target_link_libraries(eklow-engine-q3-qwen4 PRIVATE eklow_qwen4_engine)
 eklow_sycl(eklow-engine-q3-qwen4)
+
+add_executable(eklow-engine-run-qwen4-image tools/engine_run_qwen4_image/main.cpp)
+target_link_libraries(eklow-engine-run-qwen4-image PRIVATE eklow_qwen4_engine)
+eklow_sycl(eklow-engine-run-qwen4-image)
 
 # The 4090's decode picks through an LRU cache of QSA's pages: misses a step.
 add_executable(eklow-qsa-replay tools/qsa_replay/main.cpp)

@@ -103,6 +103,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   if (cfg_.n_expert > 256 || cfg_.n_expert % 32) throw std::runtime_error("qwen4 engine: unsupported expert count");
   length_.assign(size_t(c_.n_slots), 0);
   pending_.assign(size_t(c_.n_slots), 0);
+  rope_delta_.assign(size_t(c_.n_slots), 0);
   accepted_.assign(size_t(c_.n_slots), -1);
   auto need = [&](const std::string& name) -> const gguf::Tensor& {
     const gguf::Tensor* t = m.tensor(name);
@@ -377,6 +378,7 @@ void Engine::release(int slot) {
   length_[size_t(slot)] = 0;
   pending_[size_t(slot)] = 0;
   accepted_[size_t(slot)] = -1;
+  rope_delta_[size_t(slot)] = 0;
   gbook_[size_t(slot)] = gdn::SlotBook{};
   gdn::reset_slot(q_, gcache_, slot);
   extras_->release(slot);
@@ -447,6 +449,8 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
 
   Rows rows;
   std::vector<int32_t> pos32, logit_rows;
+  std::vector<std::vector<int32_t>> rpos_chunks;  // per chunk [3][n]
+  std::vector<std::pair<int, int64_t>> rd_after;  // per chunk: slot, rope_delta after it
   std::vector<gdn::SlotStep> gslots;
   std::vector<int64_t> in_step(size_t(c_.n_slots), 0);
   for (const auto& c : chunks) {
@@ -455,6 +459,15 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     const int64_t n = int64_t(c.tokens.size());
     if (n > c_.max_chunk) throw std::runtime_error("qwen4 engine: chunk longer than max_chunk");
     if (n == 0) continue;
+    try {
+      model::check_image_spans(c.images, n);
+    } catch (const std::exception& e) {
+      throw std::runtime_error(std::string("qwen4 engine: ") + e.what());
+    }
+    const int64_t rd = c.rope_delta >= 0 ? c.rope_delta : rope_delta_[size_t(c.slot)];
+    if (c.start_pos - rd < 0) throw std::runtime_error("qwen4 engine: bad rope_delta");
+    if (c.verify && !c.images.empty()) throw std::runtime_error("qwen4 engine: a verify block holds no image rows");
+    rd_after.push_back({c.slot, model::rope_delta_after(rd, c.images)});
     if (in_step[size_t(c.slot)] > 0) throw std::runtime_error("qwen4 engine: a slot twice in a step");
     if (pending_[size_t(c.slot)] > 0) throw std::runtime_error("qwen4 engine: a slot with an unresolved verify block steps: accept() first");
     if (c.verify && n > c_.max_pending) throw std::runtime_error("qwen4 engine: a verify block longer than max_pending");
@@ -464,6 +477,12 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       rows.slot.push_back(c.slot);
       rows.pos.push_back(c.start_pos + i);
       pos32.push_back(int32_t(c.start_pos + i));
+    }
+    {
+      // the rotary positions (time, row, column) of this chunk's tokens
+      std::vector<int32_t> rp(size_t(3 * n));
+      model::mrope_positions(c.start_pos, n, rd, c.images, rp.data());
+      rpos_chunks.push_back(std::move(rp));  // laid out as [3][rows.n] below
     }
     for (int64_t r = std::max<int64_t>(0, n - c.logits_rows); r < n; ++r) logit_rows.push_back(int32_t(rows.n + r));
     rows.n += n;
@@ -494,8 +513,16 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
       segs.push_back({dst, up_host_ + used, uint32_t(words)});
       used += words;
     };
-    std::vector<int32_t> p3(size_t(3 * T));
-    for (int64_t i = 0; i < 3; ++i) std::copy(pos32.begin(), pos32.end(), p3.begin() + i * T);
+    std::vector<int32_t>& p3 = rows.rpos;
+    p3.assign(size_t(3 * T), 0);
+    {
+      int64_t at = 0;
+      for (const auto& rc : rpos_chunks) {
+        const int64_t n = int64_t(rc.size() / 3);
+        for (int64_t k = 0; k < 3; ++k) std::copy(rc.begin() + k * n, rc.begin() + (k + 1) * n, p3.begin() + k * T + at);
+        at += n;
+      }
+    }
     put(tok_, rows.token.data(), size_t(T));
     put(slot_, rows.slot.data(), size_t(T));
     put(pos_, pos32.data(), size_t(T));
@@ -505,6 +532,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   }
   rows.slot_dev = slot_;
   rows.pos_dev = pos_;
+  rows.rpos_dev = pos3_;
   gdn::Plan plan = gdn::make_plan(q_, gslots);
 
   auto emit = [&](const std::string& name, const float* p, std::vector<int64_t> ne) {
@@ -547,6 +575,13 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
     for (int64_t t = 0; t < T; ++t) {
       if (rows.token[size_t(t)] < 0 || rows.token[size_t(t)] >= V) throw std::runtime_error("qwen4 engine: token id out of range");
       model::dequantize_row(embd_->type, embd_->data + uint64_t(rows.token[size_t(t)]) * rb, E, emb_host_ + t * E);
+    }
+    {  // an image's rows stand in for the lookups of its span (llama.cpp feeds them unscaled, as it does the token rows)
+      int64_t row = 0;
+      for (const auto& c : chunks) {
+        for (const model::ImageRows& im : c.images) std::memcpy(emb_host_ + (row + im.offset) * E, im.rows, size_t(im.n * E) * sizeof(float));
+        row += int64_t(c.tokens.size());
+      }
     }
     kcopy::copy(q_, e0_, emb_host_, size_t(T * E) * sizeof(float));
     eklow::qwen4::replicate_streams(q_, e0_, T, E, HC, x_);
@@ -667,6 +702,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
   gdn::free_plan(q_, plan);
   (void)t_work0;
   for (const auto& c : chunks) length_[size_t(c.slot)] += int64_t(c.tokens.size());
+  for (const auto& [sl, d] : rd_after) rope_delta_[size_t(sl)] = d;
   if (R == 0) {
     q_.wait();
     return {};
@@ -696,6 +732,7 @@ std::vector<float> Engine::step(const std::vector<Chunk>& chunks, const model::D
 
 struct Engine::Snap {
   int64_t pos = 0;
+  int64_t rope_delta = 0;
   uint8_t* gdn = nullptr;  // pinned: the DeltaNet state and conv of every layer (gdn::Cache::snapshot_bytes)
   sycl::queue* q = nullptr;
   std::unique_ptr<Extras::State> extras;
@@ -738,6 +775,7 @@ Engine::SnapshotId Engine::snapshot(int slot) {
   auto s = std::make_unique<Snap>();
   s->q = &q_;
   s->pos = length_[size_t(slot)];
+  s->rope_delta = rope_delta_[size_t(slot)];
   s->gdn = static_cast<uint8_t*>(sycl::malloc_host(size_t(gcache_.snapshot_bytes()), q_));
   if (!s->gdn) throw std::runtime_error("qwen4 engine: out of pinned host memory for a snapshot");
   gdn::snapshot_to_host(q_, gcache_, slot, s->gdn);
@@ -758,6 +796,7 @@ void Engine::restore(int slot, SnapshotId id) {
   q_.wait();
   extras_->restore(slot, s.extras.get(), s.pos);  // may throw PoolFull: the slot stays empty
   length_[size_t(slot)] = s.pos;
+  rope_delta_[size_t(slot)] = s.rope_delta;
 }
 
 void Engine::drop(SnapshotId id) {

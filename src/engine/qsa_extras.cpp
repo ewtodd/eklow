@@ -53,6 +53,7 @@ struct LayerState {
   std::vector<Indexer> idx;  // per slot
   std::vector<int32_t> step; // per slot
   std::vector<float*> hist;  // per slot: the indexer's last kHist raw keys by position % kHist (a rollback restores the ring from them)
+  std::vector<int32_t*> hist_rp;  // per slot: [3][kHist], the M-RoPE position of each of those rows (the ring's first member is the block start's)
 };
 
 class Qsa final : public Extras {
@@ -87,6 +88,9 @@ class Qsa final : public Extras {
           s.hist.push_back(sycl::malloc_device<float>(size_t(kHist) * kIdxDim, q));
           if (!s.hist.back()) throw std::runtime_error("qwen4 qsa extras: out of device memory");
           q.memset(s.hist.back(), 0, size_t(kHist) * kIdxDim * 4);
+          s.hist_rp.push_back(sycl::malloc_device<int32_t>(size_t(3 * kHist), q));
+          if (!s.hist_rp.back()) throw std::runtime_error("qwen4 qsa extras: out of device memory");
+          q.memset(s.hist_rp.back(), 0, size_t(3 * kHist) * 4);
         }
         layer_index_[l] = int(layers_.size());
         layers_.push_back(std::move(s));
@@ -123,6 +127,7 @@ class Qsa final : public Extras {
       for (auto& c : s.cache) free_cache(q_, c);
       for (auto& i : s.idx) free_indexer(q_, i);
       for (auto h : s.hist) sycl::free(h, q_);
+      for (auto h : s.hist_rp) sycl::free(h, q_);
     }
     for (auto p : ptab_dev_) sycl::free(p, q_);
     for (void* p : owned_) sycl::free(p, q_);
@@ -166,6 +171,7 @@ class Qsa final : public Extras {
     std::vector<int32_t> pages;  // the full blocks, a reference each
     std::vector<uint8_t> tail;   // the partial block's page of every layer ([layers][kPageBytes]) when pos % 4 != 0
     std::vector<float> ring;     // [layers][4][128]
+    std::vector<int32_t> ring_pos;  // [layers][3]
     ~Snap() override {
       for (int32_t p : pages) owner->unref(p);
     }
@@ -188,7 +194,9 @@ class Qsa final : public Extras {
       for (size_t l = 0; l < layers_.size(); ++l) std::memcpy(&s->tail[l * kPageBytes], layers_[l].host.data + int64_t(pt[full]) * kPageBytes, kPageBytes);
     }
     s->ring.resize(layers_.size() * size_t(4 * kIdxDim));
+    s->ring_pos.resize(layers_.size() * 3);
     for (size_t l = 0; l < layers_.size(); ++l) q_.memcpy(&s->ring[l * 4 * kIdxDim], layers_[l].idx[size_t(slot)].ring, 4 * kIdxDim * 4);
+    for (size_t l = 0; l < layers_.size(); ++l) q_.memcpy(&s->ring_pos[l * 3], layers_[l].idx[size_t(slot)].ring_pos, 12);
     q_.wait();
     return s;
   }
@@ -214,6 +222,8 @@ class Qsa final : public Extras {
     for (size_t l = 0; l < layers_.size(); ++l) {
       LayerState& L = layers_[l];
       q_.memcpy(L.idx[size_t(slot)].ring, &s->ring[l * 4 * kIdxDim], 4 * kIdxDim * 4);
+      q_.memcpy(L.idx[size_t(slot)].ring_pos, &s->ring_pos[l * 3], 12);
+      if (pos % kBlock) for (int c = 0; c < 3; ++c) q_.memcpy(L.hist_rp[size_t(slot)] + c * kHist + (pos - pos % kBlock) % kHist, &s->ring_pos[l * 3 + c], 4);
       for (int64_t p = pos - pos % kBlock; p < pos; ++p) q_.memcpy(L.hist[size_t(slot)] + (p % kHist) * kIdxDim, &s->ring[l * 4 * kIdxDim + (p % kBlock) * kIdxDim], kIdxDim * 4);
     }
     q_.wait();
@@ -251,6 +261,8 @@ class Qsa final : public Extras {
       for (auto& L : layers_)
         for (int64_t p = pos - pos % kBlock; p < pos; ++p)
           q_.memcpy(L.idx[size_t(slot)].ring + (p % kBlock) * kIdxDim, L.hist[size_t(slot)] + (p % kHist) * kIdxDim, kIdxDim * 4);
+      for (auto& L : layers_)
+        for (int c = 0; c < 3; ++c) q_.memcpy(L.idx[size_t(slot)].ring_pos + c, L.hist_rp[size_t(slot)] + c * kHist + (pos - pos % kBlock) % kHist, 4);
     }
     q_.wait();
     written_[size_t(slot)] = pos;
@@ -283,14 +295,15 @@ class Qsa final : public Extras {
         Cache& cache = L.cache[size_t(ch.slot)];
         for (int64_t i = 0; i < ch.n; ++i) {
           const int64_t r = ch.row0 + i, pos = ch.start_pos + i;
+          const RPos rp{rows.rpos_dev + r, rows.n};
           const float* qf = qfull_ + r * 8192;
           const float *kk = k_ + r * 512, *vv = v_ + r * 512;
           float* qo = qo_ + r * 4096;
           float* go = go_ + r * 4096;
           float* out = att + r * 4096;
-          prep(q, L.w, rope_, qf, kk, vv, pos, 1, ptab, L.host, Mirror{cache.data, cache.map}, qo, go);
-          idx_pool(q, L.w, rope_, kraw_ + r * 128, pos, 1, ptab, idx);
-          idx_scores(q, L.w, rope_, qraw_ + r * 512, pos, 1, ptab, idx, scores_, stride_);
+          prep(q, L.w, rope_, qf, kk, vv, pos, 1, ptab, L.host, Mirror{cache.data, cache.map}, qo, go, rp);
+          idx_pool(q, L.w, rope_, kraw_ + r * 128, pos, 1, ptab, idx, rp);
+          idx_scores(q, L.w, rope_, qraw_ + r * 512, pos, 1, ptab, idx, scores_, stride_, rp);
           select(q, scores_, stride_, pos, 1, sel_, nsel_);
           resolve(q, cache, sel_, nsel_, pos, ++L.step[size_t(ch.slot)], slots_, tc_, miss_);
           gather(q, cache, miss_, ptab, L.host);
@@ -306,7 +319,7 @@ class Qsa final : public Extras {
             if (c_.on_misses) c_.on_misses(layer, ch.slot, pos, m);
           }
         }
-        keep_raw_keys(L, ch);
+        keep_raw_keys(L, ch, rows);
       } else {
         const float* qf = qfull_ + ch.row0 * 8192;
         const float *kk = k_ + ch.row0 * 512, *vv = v_ + ch.row0 * 512;
@@ -317,16 +330,17 @@ class Qsa final : public Extras {
         invalidate_blocks(L.cache[size_t(ch.slot)], ch.start_pos / kBlock, (ch.start_pos + ch.n + kBlock - 1) / kBlock + 1);
         const int64_t before = (pos0 + kBlock - 1) / kBlock;
         if (before > 0) stage_from_host(q, stage_, ptab, before, L.host);
-        prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{stage_, nullptr}, qo, go);
-        idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos0, int(ch.n), ptab, idx);
-        keep_raw_keys(L, ch);
+        const RPos rp{rows.rpos_dev + ch.row0, rows.n};
+        prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{stage_, nullptr}, qo, go, rp);
+        idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos0, int(ch.n), ptab, idx, rp);
+        keep_raw_keys(L, ch, rows);
         for (int64_t b0 = 0; b0 < ch.n; b0 += kBatch) {
           const int nb = int(std::min<int64_t>(kBatch, ch.n - b0));
           std::vector<int32_t> ts(static_cast<size_t>(nb)), tc(static_cast<size_t>(nb));
           for (int i = 0; i < nb; ++i) ts[size_t(i)] = int32_t((pos0 + b0 + i) / kBlock), tc[size_t(i)] = int32_t((pos0 + b0 + i + 1) % kBlock);
           q.memcpy(ts_, ts.data(), size_t(nb) * 4);
           q.memcpy(tc_, tc.data(), size_t(nb) * 4);
-          idx_scores(q, L.w, rope_, qraw_ + (ch.row0 + b0) * 512, pos0 + b0, nb, ptab, idx, scores_, stride_);
+          idx_scores(q, L.w, rope_, qraw_ + (ch.row0 + b0) * 512, pos0 + b0, nb, ptab, idx, scores_, stride_, RPos{rows.rpos_dev + ch.row0 + b0, rows.n});
           select(q, scores_, stride_, pos0 + b0, nb, sel_, nsel_);
           Picks pk{sel_, kTop, nsel_, ts_, tc_};
           attend(q, stage_, qo + b0 * 4096, go + b0 * 4096, pk, nb, asx_, out + b0 * 4096);
@@ -378,12 +392,14 @@ class Qsa final : public Extras {
     });
   }
   // The chunk's last raw indexer keys (kraw_ of the layer just run), by position % kHist.
-  void keep_raw_keys(LayerState& L, const Rows::Span& ch) {
+  void keep_raw_keys(LayerState& L, const Rows::Span& ch, const Rows& rows) {
     float* h = L.hist[size_t(ch.slot)];
+    int32_t* hr = L.hist_rp[size_t(ch.slot)];
     const int64_t m = std::min<int64_t>(ch.n, kHist);
     for (int64_t i = ch.n - m; i < ch.n;) {
       const int64_t p = ch.start_pos + i, run = std::min<int64_t>(ch.n - i, kHist - p % kHist);
       q_.memcpy(h + (p % kHist) * kIdxDim, kraw_ + (ch.row0 + i) * kIdxDim, size_t(run) * kIdxDim * 4);
+      for (int c = 0; c < 3; ++c) q_.memcpy(hr + c * kHist + p % kHist, rows.rpos_dev + c * rows.n + ch.row0 + i, size_t(run) * 4);
       i += run;
     }
   }

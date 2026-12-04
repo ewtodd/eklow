@@ -166,7 +166,7 @@ void compare_logits(const std::vector<float>& ref, const std::vector<float>& got
 int main(int argc, char** argv) {
   std::string model_path, q0_dir, profile, out_dir, band_dir, profile_from, profile_out;
   bool teacher_noattn = false, want_picks = false, use_qsa = false, profile_on = false, teacher_on = false, teacher_attn = false, use_extras = false, verbose = false;
-  int64_t gen_steps = 0, kv_pool = 70000, prefill_bench = 0, chunk = 512, decode_bench = 0, logits = 0, epl = -1;
+  int64_t gen_steps = 0, gen_chunk = 1, gen_both = 0, kv_pool = 70000, prefill_bench = 0, chunk = 512, decode_bench = 0, logits = 0, epl = -1;
   int cpu_threads = 8;
   std::vector<int64_t> layers;
   for (int i = 1; i < argc; ++i) {
@@ -182,6 +182,8 @@ int main(int argc, char** argv) {
     else if (a == "--picks") want_picks = true;
     else if (a == "--kv-pool") kv_pool = std::atoll(next().c_str());
     else if (a == "--gen") gen_steps = std::atoll(next().c_str());
+    else if (a == "--gen-chunk") gen_chunk = std::atoll(next().c_str());
+    else if (a == "--gen-both") gen_both = std::atoll(next().c_str());  // after the prefill: the gen steps one row a step, then (rewound by a snapshot) in chunks of N rows
     else if (a == "--chunk") chunk = std::atoll(next().c_str());
     else if (a == "--layers") layers = list(next());
     else if (a == "--experts-per-layer") epl = std::atoll(next().c_str());
@@ -246,7 +248,7 @@ int main(int argc, char** argv) {
     const model::Qwen4Config& mc = model.config();
     engine::qwen4::Config cfg;
     cfg.n_slots = 1;
-    cfg.max_batch = cfg.max_chunk = chunk;
+    cfg.max_batch = cfg.max_chunk = std::max<int64_t>(chunk, std::max<int64_t>(gen_both, gen_chunk));
     cfg.expert_profile = profile;
     cfg.experts_per_layer = epl;
     cfg.cpu_threads = cpu_threads;
@@ -484,22 +486,38 @@ int main(int argc, char** argv) {
       double klsum = 0;
       std::vector<double> ms;
       const int64_t nsteps = std::min<int64_t>(gen_steps, int64_t(ids.size()) - 1);
-      for (int64_t i = 0; i < nsteps; ++i) {
-        engine::qwen4::Chunk c;
-        c.slot = 0;
-        c.start_pos = N + i;
-        c.tokens = {ids[size_t(i)]};
-        c.logits_rows = 1;
-        const auto ts = std::chrono::steady_clock::now();
-        const std::vector<float> lg = eng.step({c});
-        ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
-        std::vector<float> ref(static_cast<size_t>(V));
-        lf.seekg(std::streamoff((i + 1) * V * 4));
-        lf.read(reinterpret_cast<char*>(ref.data()), std::streamsize(V * 4));
-        int64_t a = 0;
-        double kl = 0;
-        compare_logits(ref, lg, 1, V, a, kl);
-        agree += a, klsum += kl, ++done;
+      // `rows` greedy tokens a step (1: the decode kernels; more: a chunk, the batch kernels), each row against llama.cpp's logits
+      auto run_gen = [&](int64_t rows) {
+        agree = 0, done = 0, klsum = 0;
+        ms.clear();
+        for (int64_t i = 0; i < nsteps; i += rows) {
+          const int64_t n = std::min<int64_t>(rows, nsteps - i);
+          engine::qwen4::Chunk c;
+          c.slot = 0;
+          c.start_pos = N + i;
+          c.tokens.assign(ids.begin() + i, ids.begin() + i + n);
+          c.logits_rows = n;
+          const auto ts = std::chrono::steady_clock::now();
+          const std::vector<float> lg = eng.step({c});
+          ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
+          std::vector<float> ref(static_cast<size_t>(V * n));
+          lf.seekg(std::streamoff((i + 1) * V * 4));
+          lf.read(reinterpret_cast<char*>(ref.data()), std::streamsize(V * n * 4));
+          int64_t a = 0;
+          double kl = 0;
+          compare_logits(ref, lg, n, V, a, kl);
+          agree += a, klsum += kl * double(n), done += n;
+        }
+      };
+      if (gen_both > 0) {
+        auto snap = eng.snapshot(0);
+        run_gen(1);
+        std::printf("decode fed llama.cpp's greedy tokens, ONE ROW a step, %lld steps: top-1 agrees at %lld, mean KL %.3e\n", (long long)done, (long long)agree, klsum / double(std::max<int64_t>(done, 1)));
+        eng.restore(0, snap);
+        run_gen(gen_both);
+        std::printf("decode fed llama.cpp's greedy tokens, CHUNKS OF %lld rows, %lld steps: top-1 agrees at %lld, mean KL %.3e\n", (long long)gen_both, (long long)done, (long long)agree, klsum / double(std::max<int64_t>(done, 1)));
+      } else {
+        run_gen(gen_chunk);
       }
       std::sort(ms.begin(), ms.end());
       std::printf("decode fed llama.cpp's greedy tokens, %lld steps: top-1 agrees at %lld, mean KL %.3e, median step %.2f ms\n", (long long)done, (long long)agree, klsum / double(std::max<int64_t>(done, 1)), ms.empty() ? 0.0 : ms[ms.size() / 2]);
