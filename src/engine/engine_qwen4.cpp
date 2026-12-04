@@ -236,7 +236,6 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   mem("after the dense weights");
   sycl::free(staging, q_);
   gcache_ = gdn::alloc_cache(q_, n_gdn, c_.n_slots, c_.max_pending);
-  gscratch_ = gdn::alloc_scratch(q_, B + int64_t(c_.n_slots) * c_.max_pending);
   gbook_.assign(size_t(c_.n_slots), gdn::SlotBook{});
   for (int s = 0; s < c_.n_slots; ++s) gdn::reset_slot(q_, gcache_, s);
   q_.wait();
@@ -269,15 +268,20 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   sh_ = dev(B * E);
   sg_ = dev(B);
   e0_ = dev(B * E);
-  qkvz_ = dev(B * (CD + INNER));
-  ba_ = dev(B * 2 * cfg_.ssm_v_heads);
-  zbuf_ = dev(B * INNER);
-  qkv_ = dev(B * (2 * HD + 2 * KD));
-  Q_ = dev(B * HD);
-  G_ = dev(B * HD);
-  K_ = dev(B * KD);
-  V_ = dev(B * KD);
-  att_ = dev(B * HD);
+  // The layer-local buffers that never live together share memory (DECISIONS 2026-12-04, qwen4/opt-prefill; ~100 KB a row less): a DeltaNet layer has qkvz_, the
+  // scan's scratch (in, gb, o); an attention layer has qkv_ (in qkvz_'s place) and att_ (in the scan input's); the dumps' zbuf_ is used before the scan or after the
+  // block. The dense-attention ablation's fp32 Q/G/K/V exist only when it is asked for.
+  {
+    const int64_t GR = B + int64_t(c_.n_slots) * c_.max_pending;
+    if (B * (2 * HD + 2 * KD) > B * (CD + INNER) || std::max(B * HD, B * INNER) > GR * gdn::kChannels) throw std::runtime_error("qwen4 engine: the shared layer buffers are too small for this model");
+    float* gs = dev(GR * (gdn::kChannels + 64 + gdn::kInner));
+    gscratch_ = gdn::Scratch{gs, gs + GR * gdn::kChannels, gs + GR * (gdn::kChannels + 64)};
+    qkvz_ = dev(B * (CD + INNER));
+    qkv_ = qkvz_;
+    att_ = zbuf_ = gscratch_.in;
+    ba_ = dev(B * 2 * cfg_.ssm_v_heads);
+    if (std::getenv("EKLOW_QWEN4_DENSE_ATTN")) Q_ = dev(B * HD), G_ = dev(B * HD), K_ = dev(B * KD), V_ = dev(B * KD);
+  }
   lg_ = dev(B * cfg_.n_expert);
   wts_ = dev(B * cfg_.n_expert_used);
   rows_ = dev(c_.max_logits * (HCD + E));
@@ -368,7 +372,7 @@ Engine::~Engine() {
     if (L.experts.base) moe::free_layer(q_, L.experts);
   moe::free_scratch(q_, moe_scratch_);
   gdn::free_cache(q_, gcache_);
-  gdn::free_scratch(q_, gscratch_);
+
   for (void* p : owned_) sycl::free(p, q_);
 }
 
