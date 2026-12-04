@@ -474,8 +474,12 @@ std::string Scheduler::on_token(int slot, int32_t token) {
     ++stats_.generated_tokens;
   }
   Event e;
+  // llama-server's generated text holds no end-of-generation token: an output that ended on one is parsed as the text before it;
+  // one that ends on the token limit is parsed once, complete, with its last token (finish_with).
   const bool is_end = q.parser->is_end(token);
-  e.delta = is_end ? q.parser->finish_with(token) : q.parser->push(token);
+  const int64_t cap = q.req->max_tokens > 0 ? q.req->max_tokens : c_.max_ctx;
+  const bool limit = !is_end && (q.generated >= cap || int64_t(q.tokens.size()) + 1 >= c_.max_ctx);
+  e.delta = is_end ? q.parser->finish() : limit ? q.parser->finish_with(token) : q.parser->push(token);
   if (!e.delta.tool_calls.empty()) q.called = true;
   // Stop strings end the content; a tail that could still become one is held back.
   bool stopped = false;
@@ -510,8 +514,7 @@ std::string Scheduler::on_token(int slot, int32_t token) {
     }
   }
   if (ended) return q.called ? "tool_calls" : "stop";
-  const int64_t cap = q.req->max_tokens > 0 ? q.req->max_tokens : c_.max_ctx;
-  if (q.generated >= cap || int64_t(q.tokens.size()) + 1 >= c_.max_ctx) return "length";
+  if (limit) return "length";
   q.next_token = token;
   return "";
 }

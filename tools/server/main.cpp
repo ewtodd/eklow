@@ -942,7 +942,7 @@ int main(int argc, char** argv) {
     // back to zero).
     std::thread stats_thread;
     if (log_interval > 0)
-      stats_thread = std::thread([&, capacity = int64_t(slots) * max_ctx] {
+      stats_thread = std::thread([&, capacity = qwen4 ? (kv_pool > 0 ? kv_pool : int64_t(300000)) : int64_t(slots) * max_ctx] {
         const auto every = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(log_interval));
         auto prev = chat_stats();
         auto eprev = embed_stats.snapshot();
@@ -981,7 +981,7 @@ int main(int argc, char** argv) {
     // Qwen 4: the GGUF carries temperature 1, top-k 20 and top-p 0.95 (read above); its thinking-mode recommendation adds a min-p
     // of 0, where llama.cpp's default is 0.05.
     serve::qwen4::ChatDefaults qdefaults{sampling};
-    if (qwen4 && !file.find("general.sampling.min_p")) qdefaults.sampling.min_p = 0.0f;
+    if (qwen4 && !file.find("general.sampling.min_p")) qdefaults.sampling.min_p = sampling.min_p = 0.0f;
     const serve::gemma4::ImageEncoder encode_image = [&](std::span<const uint8_t> bytes) { return (*images)(bytes); };
     std::fprintf(stderr, "eklow-server: sampling defaults: temperature %.2f, top_k %d, top_p %.2f, min_p %.2f, penalty_last_n %d, repeat %.2f\n",
                  double(sampling.temperature), int(sampling.top_k), double(sampling.top_p), double(sampling.min_p), int(sampling.penalty_last_n),
