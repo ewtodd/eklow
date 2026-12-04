@@ -392,13 +392,18 @@ class Qsa final : public Extras {
           float* out = att + r0 * 4096;
           hs("idx_proj", 1);
           prep(q, L.w, rope_, qf, kk, vv, pos0, nr, ptab, L.host, Mirror{cache.data, cache.map}, qo, go, rp, qb_ + r0 * 4096, 9216, 9216);
+          hs("prep", 0);
           idx_pool(q, L.w, rope_, kraw_ + r0 * 128, pos0, nr, ptab, idx, rp);
+          hs("pool", 0);
           const int64_t sst = (pos0 + nr) / kBlock + 8;  // the scores rows only as long as the context
           idx_scores(q, L.w, rope_, qraw_ + r0 * 512, pos0, nr, ptab, idx, scores_, sst, rp);
+          hs("scores", 0);
           select(q, scores_, sst, pos0, nr, sel_, nsel_);
+          hs("select", 0);
           if (nr == 1) {
             resolve(q, cache, sel_, nsel_, pos0, ++L.step[size_t(ch.slot)], slots_, tc_, miss_);
             gather(q, cache, miss_, ptab, L.host);
+            hs("resolve+gather", 0);
           } else {
             resolve_rows(q, cache, sel_, nsel_, pos0, nr, ++L.step[size_t(ch.slot)], slots_, tslot_, tc_, miss_);
             gather(q, cache, miss_, ptab, L.host, nr * kEntries);
@@ -407,6 +412,7 @@ class Qsa final : public Extras {
           hs("pre_attend", 3);
           attend(q, cache.data, qo, go ? go : qf + 256, pk, nr, asx_, out, qb_ + r0 * 4096, int(std::min<int64_t>(kTop, (pos0 + nr) / kBlock)), go ? kHeads * kDim : 9216,
                  go ? kDim : 512);
+          hs("attend", 0);
           stage_hook(q, layer, ch.slot, pos0, nr, qo, out);
           if (c_.on_picks || c_.on_misses) {
             std::vector<int32_t> n(static_cast<size_t>(nr)), sel(static_cast<size_t>(nr) * kTop);
