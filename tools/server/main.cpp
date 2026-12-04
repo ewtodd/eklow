@@ -515,7 +515,7 @@ int main(int argc, char** argv) {
   int draft_sliding_causal = -1;   // -1 the draft's own, 0 or 1: to measure the difference (Dflash2::Options::sliding_causal)
   int port = 8081, slots = 2, embed_port = 8082;
   int64_t group = 0;  // --group N: a lone Qwen 4 prefill runs layer-major chunks of up to N tokens (default 16,384; <= batch: off)
-  int expert_cache = -1;  // --expert-cache 0|1: Qwen 4's staging regions as a dynamic expert cache while decoding (default off; EKLOW_EXPERT_CACHE overrides)
+  int expert_cache = 2;  // --expert-cache 0 off, 1 dynamic cache (not deterministic), 2 static extra hot experts in the staging regions during decode (default; EKLOW_EXPERT_CACHE overrides)
   int64_t ctx = 0, batch = 0, chunk = 0;  // 0: the model's default (Bolt 2,048 and 65,536, Qwen 4 2,048 and 262,144)
   // Qwen 4's experts: the routing profile that ranks them for the card, the card memory left free after them, and the CPU
   // pool that runs the cold ones.
