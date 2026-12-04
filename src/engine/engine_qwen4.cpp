@@ -175,6 +175,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
   };
 
   head_w_ = matrix({&need("output.weight")});
+  mem("the LM head (Q8_0)");
   act_head_ = xmx::alloc_activations(q_, xmx::kFp16Rows, E);
   embd_ = &need("token_embd.weight");
   emb_host_ = sycl::malloc_host<float>(size_t(B * E), q_);
@@ -220,6 +221,7 @@ Engine::Engine(sycl::queue& q, const model::Qwen4Model& m, const Config& cfg, st
     L.shexp_gate = vec(b + "ffn_gate_inp_shexp.weight");
     layers_.push_back(std::move(L));
   }
+  mem("the 40 trunk layers' dense weights (DeltaNet and attention projections, shared experts, routers)");
   if (c_.mtp) {
     // the MTP block's own tensors (llama.cpp's graph_mtp): eh_proj [2 n_embd -> n_embd] over [enorm(e); hnorm_s(h_s)] a stream, the norms
     const std::string b = "blk." + std::to_string(NL) + ".nextn.";

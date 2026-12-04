@@ -693,6 +693,7 @@ int main(int argc, char** argv) {
       gtok = std::make_unique<text::Tokenizer>(text::Tokenizer::from_gguf(file));
     }
     sycl::queue q(rt::pick_device(), sycl::property::queue::in_order());
+    rt::log_free(q.get_device(), "the process start (the driver's context)");
     if (qwen4 && ctx > 262144) throw std::runtime_error("--ctx for Qwen 4 35B-A3B is at most 262144 (the QSA engine's)");
     engine::gemma4::Config ec;
     ec.n_slots = slots;
@@ -732,6 +733,7 @@ int main(int argc, char** argv) {
       embed_q = std::make_unique<sycl::queue>(q.get_device(), sycl::property::queue::in_order());
       embed_model = std::make_unique<model::EmbedGemma2>(*embed_q, *embed_file);
       embed_model->reserve(8192);  // the longest input: no allocation at request time
+      rt::log_free(q.get_device(), "EmbeddingGemma 2 (weights, activations for 8,192 tokens)");
     }
     // The vision encoders, each on a queue of its own and loaded before the engine, so that their
     // weights are counted in what is left of the card. An encode's activations are allocated and freed per image.
@@ -772,6 +774,7 @@ int main(int argc, char** argv) {
       embed_vision->reserve(1120);
       std::fprintf(stderr, "eklow-server: vision projector %s, %.0f MiB on the card for %d-row images\n", embed_mmproj_path.c_str(), double(embed_vision->bytes()) / 1048576.0, 1120);
       embed_images = std::make_unique<ImageService>(*embed_vision_q, *embed_vision, image_tokens);
+      rt::log_free(q.get_device(), "EmbeddingGemma 2's image projector");
     }
     // vega's checker and the reranker, each on a queue of its own and warmed before the engine, so that their weights,
     // activations and the driver's buffers for their kernels are counted in what is left of the card.
@@ -803,6 +806,7 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "eklow-server: reranker %s (%s): %.0f MiB on the card with the driver's, pairs of up to %lld tokens, %.1f s\n",
                    rerank_alias.c_str(), rerank_path.c_str(), (free0 - double(rt::free_memory(q.get_device()).value_or(0))) / 1048576.0,
                    (long long)rerank_max_tokens, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_rr).count());
+      rt::log_free(q.get_device(), "the reranker");
     }
     const double GiB = 1073741824.0;
     // What the rest of the server sees of the chat model: its scheduler's counters, a hold that keeps it from starting steps
@@ -821,6 +825,7 @@ int main(int argc, char** argv) {
       // The side models are on the card already, so the experts' placement sees what they left. The QSA extras (the K/V pool in
       // host memory, a cache of picked blocks a (layer, slot) and the prefill stage on the card) go on before the engine too.
       qmodel = std::make_unique<model::Qwen4Model>(shards_of(model_path));
+      rt::log_free(q.get_device(), "the side models (all before Qwen 4)");
       // EKLOW_PLACEMENT_LOG: the card's free memory after each piece that goes on before the experts
       auto free_log = [&](const char* what) {
         if (std::getenv("EKLOW_PLACEMENT_LOG")) std::fprintf(stderr, "eklow-server: %.0f MB free %s\n", double(rt::free_memory(q.get_device()).value_or(0)) / 1e6, what);
