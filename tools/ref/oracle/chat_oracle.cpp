@@ -32,6 +32,25 @@
 
 namespace {
 
+// pc if it is well-formed UTF-8, else with every byte outside a well-formed sequence as U+FFFD (json dumps only text)
+std::string utf8_or_replaced(const std::string& pc) {
+  std::string r;
+  for (size_t i = 0; i < pc.size();) {
+    const unsigned char c = pc[i];
+    const size_t n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+    bool ok = n > 0 && i + n <= pc.size();
+    for (size_t k = 1; ok && k < n; ++k) ok = (static_cast<unsigned char>(pc[i + k]) >> 6) == 2;
+    if (ok) {
+      r.append(pc, i, n);
+      i += n;
+    } else {
+      r += "\xEF\xBF\xBD";
+      ++i;
+    }
+  }
+  return r;
+}
+
 std::string piece(const llama_vocab* vocab, llama_token t) {
   std::vector<char> buf(256);
   int n = llama_token_to_piece(vocab, t, buf.data(), int32_t(buf.size()), 0, true);
@@ -121,9 +140,20 @@ int main(int argc, char** argv) {
       }());
       const auto sp = tokenize(vocab, text, false);
       o["special"] = tokens_json(sp);
-      json pieces = json::array();
-      for (auto t : sp) pieces.push_back(json(piece(vocab, t)));
+      json pieces = json::array(), hex = json::array();
+      for (auto t : sp) {
+        const std::string pc = piece(vocab, t);
+        pieces.push_back(json(utf8_or_replaced(pc)));
+        char b[3];
+        std::string h;
+        for (unsigned char c : pc) {
+          std::snprintf(b, sizeof b, "%02x", c);
+          h += b;
+        }
+        hex.push_back(h);
+      }
       o["pieces"] = pieces;
+      o["pieces_hex"] = hex;  // the exact bytes: a byte-level BPE's piece can end inside a character
       out.push_back(o);
     }
     std::ofstream(out_path, std::ios::binary) << out.dump(1) << "\n";
