@@ -331,6 +331,7 @@ target_link_libraries(eklow-cpu-expert-test PRIVATE eklow_cpu eklow_host)
 add_library(eklow_qwen4 STATIC
   src/kernels/hc.cpp
   src/kernels/ple.cpp
+  src/kernels/qsa.cpp
   src/model/ple.cpp
 )
 target_link_libraries(eklow_qwen4 PUBLIC eklow_model)
@@ -343,6 +344,10 @@ eklow_sycl(eklow-hc-test)
 add_executable(eklow-ple-test tools/qwen4_test/ple_test.cpp)
 target_link_libraries(eklow-ple-test PRIVATE eklow_qwen4)
 eklow_sycl(eklow-ple-test)
+
+add_executable(eklow-qsa-test tools/qwen4_test/qsa_test.cpp)
+target_link_libraries(eklow-qsa-test PRIVATE eklow_qwen4)
+eklow_sycl(eklow-qsa-test)
 
 # Qwen 4 35B-A3B (llama.cpp's qwen4exp, DECISIONS 2026-12-03): the reference's GGUF reader (shards) and ggml's dequantization,
 # and the experts' formats on the card against them.
