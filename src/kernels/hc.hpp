@@ -14,8 +14,8 @@
 // Launches. One call, `mix`, runs a whole mix and the combine that precedes it:
 //   decode (rows <= kDecodeRows): 2 kernels   (1: the partial dots of down_inject and the squares, 2: the sum of the
 //                                              partials, silu, up, sigmoid gate, mean over the streams)
-//   prefill (more rows):          5 launches  (pack the normed streams as fp16 tiles, the GEMM of down_inject, silu and
-//                                              the inject, the GEMM of up, gate and mean)
+//   prefill (more rows):          4 launches  (pack the normed streams as fp16 tiles, the GEMM of down_inject, silu and
+//                                              the inject, the GEMM of up with the gate and mean as its epilogue)
 // With `pre` set the call first applies the previous block's combine, x_out = x_in + block * 2 sigmoid(inject_prev),
 // reading x_in once and writing x_out (a different buffer from x_in), so a layer's combine costs no launch of its own.
 // `combine` is the combine alone (the end of the trunk when the MTP head wants the stream, or a test).
@@ -56,14 +56,13 @@ Mixer make_mixer(sycl::queue& q, const uint8_t* down_inject_q8_0, const uint8_t*
 void free_mixer(sycl::queue& q, Mixer& m);
 
 // Buffers for up to `max_rows` rows. Decode needs only a few KiB; prefill (rows > kDecodeRows) needs about
-// max_rows * (16 KiB fp16 tiles + 0.5 KiB + 32 KiB gate + 1.5 KiB down output); `prefill` false allocates the decode part only.
+// max_rows * (16 KiB fp16 tiles + 0.5 KiB + 1.5 KiB down output); `prefill` false allocates the decode part only.
 struct Scratch {
   int64_t max_rows = 0;
   float* part = nullptr;  // decode: [kSplits][kRowsMax][kDownPad] partial dots; [kSplits][kRowsMax] squares follow
   float* inv = nullptr;   // prefill: [max_rows][4] 1/rms per stream
   xmx::Activations act_x, act_lo;  // prefill: fp16 tiles of xn (K 8192) and lo (K 256); only `h` is allocated
   float* down_out = nullptr;       // prefill: [max_rows][kDownPad]
-  float* gate = nullptr;           // prefill: [max_rows][8192]
 };
 Scratch alloc_scratch(sycl::queue& q, int64_t max_rows, bool prefill);
 void free_scratch(sycl::queue& q, Scratch& s);
@@ -80,6 +79,10 @@ void mix(sycl::queue& q, const Mixer& m, const float* x_in, const Pre* pre, int6
 
 // x_out[r][s][:] = x[r][s][:] + block[r][:] * 2 sigmoid(inject[r][s]); x_out may be x.
 void combine(sycl::queue& q, const float* x, const float* block, const float* inject, int64_t rows, float* x_out);
+
+// The mix's up GEMM with its epilogue (prefill rows): mixed[r][i] = mean over streams s of x[r][s][i] inv[r][s] gamma[s][i] sigmoid(gate[r][s][i]),
+// gate = up(lo) with `a` the fp16 tiles of lo (K 256); the gate is not written. x is the combined stream [rows][4][2048].
+void up_mix(sycl::queue& q, const xmx::Activations& a, const xmx::Weight& up, const float* x, const float* gamma, const float* inv, float* mixed);
 
 // The first layer's input: the embedding of each token repeated into the four streams, x[r][s][:] = e[r][:].
 void expand(sycl::queue& q, const float* e, int64_t rows, float* x);
