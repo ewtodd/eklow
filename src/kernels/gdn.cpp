@@ -115,6 +115,9 @@ float* repack_conv_w(sycl::queue& q, const float* raw) {
   return out;
 }
 
+#ifndef EKLOW_GDN_FUSED_COLS
+#define EKLOW_GDN_FUSED_COLS 1
+#endif
 namespace {
 
 constexpr int kHC = kHeadChannels;
@@ -505,8 +508,10 @@ namespace {
 // The conv state, pending rows and ssm state are private to the head (heads h and h + 16 each keep their own copy of their
 // shared key head's channels), so no work-group reads what another writes.
 struct Fused {
-  using K = Cols<kScanCols>;
-  static constexpr int C = kScanCols, kThreads = kHead / kScanCols, kMaxTok = kFusedMaxTokens;
+  // columns of the state a thread (EKLOW_GDN_COLS at build: 1 is 128 threads a head, 2 the first design's 64)
+  static constexpr int kCols = EKLOW_GDN_FUSED_COLS;
+  using K = Cols<kCols>;
+  static constexpr int C = kCols, kThreads = kHead / kCols, kMaxTok = kFusedMaxTokens;
   static constexpr int kQkvOff = 0, kOOff = kMaxTok * kHC * 4, kSlm = kOOff + kMaxTok * kHead * 4;  // 32 KB: four work-groups fit a core
 
   const SlotStep* slots;
