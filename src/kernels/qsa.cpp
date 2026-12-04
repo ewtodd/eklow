@@ -441,7 +441,7 @@ sycl::event resolve_kernel(sycl::queue& q, const Cache& c, const int32_t* sel, c
   });
 }
 
-constexpr int kCopyLanes = 272;  // 264 uint4 a page, rounded to sub-groups of 16
+constexpr int kCopyLanes = (kPageBytes / 16 + 15) / 16 * 16;  // the uint4 of a page, rounded to sub-groups of 16 (272 at 4,224 B)
 
 sycl::event gather_kernel(sycl::queue& q, const Cache& c, const int32_t* miss, const int32_t* ptab, const uint8_t* host) {
   uint8_t* cdata = c.data;
