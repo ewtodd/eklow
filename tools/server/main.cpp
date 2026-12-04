@@ -655,8 +655,10 @@ int main(int argc, char** argv) {
       throw std::runtime_error(model_path + ": architecture " + arch +
                                "; eklow serves gemma4 (Gemma 4 E4B: Nemotron-3.5-Bolt-E4B) and qwen4exp (Qwen 4 35B-A3B), and no longer qwen35moe (2026-11-11)");
     if (ctx <= 0) ctx = qwen4 ? 262144 : 65536;
-    if (batch <= 0) batch = 2048;
-    if (chunk <= 0) chunk = 2048;
+    // Qwen 4: steps of 4,096 rows (prefill stages the cold experts onto the card once a step, ~0.9 s of DMA a step: DECISIONS 2026-12-04, qwen4/opt-prefill; 2,048 gives
+    // ~590 tok/s through the server, 4,096 ~880, 8,192 ~840 and costs decode 25-30% in workspace)
+    if (batch <= 0) batch = qwen4 ? 4096 : 2048;
+    if (chunk <= 0) chunk = qwen4 ? 4096 : 2048;
     const int64_t max_ctx = (ctx + attn::kPage - 1) / attn::kPage * attn::kPage;
     // The template is ported, not interpreted: a file carrying another one is refused rather than rendered wrong.
     const gguf::Value* tmpl = file.find("tokenizer.chat_template");
