@@ -226,11 +226,12 @@ sycl::event ring_update(sycl::queue& q, const float* kraw, int64_t pos0, int R, 
 // A work-group of 4 sub-groups (a block each at a time) for a (query, chunk of kChunk blocks). Lane l of a sub-group holds dims
 // 8 l .. 8 l + 7 of a block's pooled key and of the four heads' queries (normed and roped in the prologue, the rope's partner dim
 // in the lane 4 away).
-constexpr int kScoreChunk = 32;
+// A work-group takes 32 blocks of a query (each work-group redoes the query's norm and rope, so with many of them it takes 128).
 
 sycl::event score_kernel(sycl::queue& q, const float* qn, float theta_scale, const float* qraw, int64_t pos0, int R, const int32_t* ptab,
                          const sycl::half* pooled, float* scores, int64_t stride, int64_t n_vis_max, const int32_t* rp, int64_t rs) {
-  const int64_t chunks = (n_vis_max + kScoreChunk - 1) / kScoreChunk;
+  const int64_t chunk_sz = int64_t(R) * ((n_vis_max + 31) / 32) <= 1536 ? 32 : 128;
+  const int64_t chunks = (n_vis_max + chunk_sz - 1) / chunk_sz;
   return q.parallel_for(sycl::nd_range<1>(size_t(R) * size_t(chunks) * 64, 64), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
     const auto sg = it.get_sub_group();
     const int64_t g = int64_t(it.get_group(0));
@@ -238,7 +239,7 @@ sycl::event score_kernel(sycl::queue& q, const float* qn, float theta_scale, con
     const int64_t chunk = g % chunks;
     const int64_t pos = pos0 + r;
     const int64_t n_vis = (pos + 1) / kBlock;
-    const int64_t lb0 = chunk * kScoreChunk;
+    const int64_t lb0 = chunk * chunk_sz;
     if (lb0 >= n_vis) return;
     const int l = int(sg.get_local_id()[0]), sgi = int(sg.get_group_id()[0]);
     // the query: 4 heads x 8 dims
@@ -288,7 +289,7 @@ sycl::event score_kernel(sycl::queue& q, const float* qn, float theta_scale, con
       }
     }
     const float wgt = 1.0f / sycl::sqrt(float(kIdxDim));
-    const int64_t lb_end = std::min<int64_t>(n_vis, lb0 + kScoreChunk);
+    const int64_t lb_end = std::min<int64_t>(n_vis, lb0 + chunk_sz);
     for (int64_t lb4 = lb0 + sgi; lb4 < lb_end; lb4 += 16) {  // four blocks of this sub-group at a time, loads first
       sycl::uint4 wk[4];
 #pragma unroll
