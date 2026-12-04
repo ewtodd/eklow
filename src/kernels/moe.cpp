@@ -28,6 +28,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace eklow::moe {
 
@@ -906,11 +907,11 @@ inline void put_half(uint8_t* p, sycl::half h) {
 }
 
 template <Format F>
-inline void build_record(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o);
+inline void build_record(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8);
 
 template <>
-inline void build_record<Format::NVFP4>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
-  for (int n = 0; n < 8; ++n) {
+inline void build_record<Format::NVFP4>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
+  for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(s) * 36;
     for (int h = 0; h < 4; ++h) {
       o[h * 8 + n] = blk[h] == 0x7f ? 0 : blk[h];
@@ -934,8 +935,8 @@ inline void build_record<Format::NVFP4>(const uint8_t* raw, uint64_t row_bytes, 
 }
 
 template <>
-inline void build_record<Format::Q8_0>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
-  for (int n = 0; n < 8; ++n)
+inline void build_record<Format::Q8_0>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
+  for (int n = n0; n < n1; ++n)
     for (int bb = 0; bb < 2; ++bb) {
       const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(2 * s + bb) * 34;
       o[(bb * 8 + n) * 2] = blk[0];
@@ -947,9 +948,9 @@ inline void build_record<Format::Q8_0>(const uint8_t* raw, uint64_t row_bytes, i
 }
 
 template <>
-inline void build_record<Format::Q5_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
+inline void build_record<Format::Q5_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
   const int sbk = s / 4, j64 = s % 4;
-  for (int n = 0; n < 8; ++n) {
+  for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 176;
     const float d = float(half_of(blk)), dmin = float(half_of(blk + 2));
     const uint8_t *sc = blk + 4, *qh = blk + 16, *qs = blk + 48;
@@ -992,9 +993,9 @@ inline void scale_min_k4(int j, const uint8_t* sc, int& scv, int& mv) {
 }
 
 template <>
-inline void build_record<Format::Q4_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
+inline void build_record<Format::Q4_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
   const int sbk = s / 4, j64 = s % 4;
-  for (int n = 0; n < 8; ++n) {
+  for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 144;
     const float d = float(half_of(blk)), dmin = float(half_of(blk + 2));
     const uint8_t *sc = blk + 4, *qs = blk + 16;
@@ -1025,9 +1026,9 @@ inline int q6_code(const uint8_t* blk, int v) {
 }
 
 template <>
-inline void build_record<Format::Q6_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
+inline void build_record<Format::Q6_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
   const int sbk = s / 4, j64 = s % 4;
-  for (int n = 0; n < 8; ++n) {
+  for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 210;
     const float d = float(half_of(blk + 208));
     const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
@@ -1050,9 +1051,9 @@ inline void build_record<Format::Q6_K>(const uint8_t* raw, uint64_t row_bytes, i
 }
 
 template <>
-inline void build_record<Format::IQ4_XS>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
+inline void build_record<Format::IQ4_XS>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
   const int sbk = s / 4, j64 = s % 4;
-  for (int n = 0; n < 8; ++n) {
+  for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 136;
     const float d = float(half_of(blk));
     const uint16_t sh = uint16_t(blk[2] | (blk[3] << 8));
@@ -1076,9 +1077,20 @@ inline void build_record<Format::IQ4_XS>(const uint8_t* raw, uint64_t row_bytes,
 // `count` experts from raw (device, expert x at raw + x * raw_stride) into dst (expert x at dst + x * dst_stride).
 template <Format F>
 void repack_group(sycl::queue& q, const uint8_t* raw, uint64_t raw_stride, uint64_t row_bytes, int64_t k, int64_t n, int cg,
-                  bool interleave, uint8_t* dst, uint64_t dst_stride, int count) {
+                  bool interleave, uint8_t* dst, uint64_t dst_stride, int count, bool by_n = false) {
   const int kst = int(k / kStepK), nrec = int(n / 8) * kst, n_i = int(n);
   constexpr int REC = Fd<F>::REC;
+  if (by_n) {
+    // a work-item a record and output column (the columns write disjoint bytes of the record): the destination is cleared first
+    q.memset(dst, 0, size_t(count) * dst_stride);
+    q.parallel_for(sycl::range<2>(size_t(count), size_t(nrec) * 8), [=](sycl::id<2> id) {
+      const int x = int(id[0]), rec = int(id[1] / 8), col = int(id[1] % 8);
+      const int c = rec % cg, t = rec / cg, s = t % kst, u = t / kst, cgi = u * cg + c;
+      const int64_t row0 = interleave ? (cgi % 2 == 0 ? 8 * (cgi / 2) : n_i / 2 + 8 * (cgi / 2)) : 8 * int64_t(cgi);
+      build_record<F>(raw + uint64_t(x) * raw_stride, row_bytes, row0, s, dst + uint64_t(x) * dst_stride + uint64_t(rec) * REC, col, col + 1);
+    });
+    return;
+  }
   q.parallel_for(sycl::range<2>(size_t(count), size_t(nrec)), [=](sycl::id<2> id) {
     const int x = int(id[0]), rec = int(id[1]);
     const int c = rec % cg, t = rec / cg, s = t % kst, u = t / kst, cgi = u * cg + c;
@@ -1087,6 +1099,18 @@ void repack_group(sycl::queue& q, const uint8_t* raw, uint64_t raw_stride, uint6
     for (int i = 0; i < REC; ++i) o[i] = 0;
     build_record<F>(raw + uint64_t(x) * raw_stride, row_bytes, row0, s, o);
   });
+}
+
+void repack_dispatch(sycl::queue& q, Format f, const uint8_t* raw, uint64_t raw_stride, uint64_t row_bytes, int64_t k, int64_t n, int cg, bool interleave,
+                     uint8_t* dst, uint64_t dst_stride, int count, bool by_n = false) {
+  switch (f) {
+    case Format::NVFP4: return repack_group<Format::NVFP4>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+    case Format::Q5_K: return repack_group<Format::Q5_K>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+    case Format::Q8_0: return repack_group<Format::Q8_0>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+    case Format::Q4_K: return repack_group<Format::Q4_K>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+    case Format::Q6_K: return repack_group<Format::Q6_K>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+    case Format::IQ4_XS: return repack_group<Format::IQ4_XS>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+  }
 }
 
 Format format_for(gguf::Type t, bool gate_up) {
@@ -1128,7 +1152,7 @@ namespace {
 // `up_raw`, when given, makes gate_up_raw the gate matrix alone (n_ff rows) and up_raw the up matrix (the same shape and format).
 Layer upload_impl(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_up_stride, const ref::Weight* up_raw, uint64_t up_stride,
                   const float* gate_up_scale, const ref::Weight& down_raw, uint64_t down_stride, const float* down_scale, int64_t n_expert,
-                  const std::vector<bool>* hot) {
+                  const std::vector<bool>* hot, bool plan_only = false) {
   const bool split = up_raw != nullptr;
   Layer L;
   L.n_expert = n_expert;
@@ -1171,6 +1195,7 @@ Layer upload_impl(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_
     off = align(off + uint64_t(n_expert) * 4);
   }
   L.bytes = off;
+  if (plan_only) return L;  // the tables' layout only: base stays null until rebase() points the layer at a region of the engine's
   uint8_t* base = sycl::malloc_device<uint8_t>(size_t(std::max<uint64_t>(L.bytes, 256)), q);
   if (!base) throw std::runtime_error("moe: out of device memory for a layer's experts");
   rebase(q, L, base);
@@ -1199,26 +1224,7 @@ Layer upload_impl(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_
       }
       q.wait();
       uint8_t* dst = L.base + t.offset + uint64_t(e0) * t.expert_bytes;
-      switch (t.format) {
-        case Format::NVFP4:
-          repack_group<Format::NVFP4>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
-          break;
-        case Format::Q5_K:
-          repack_group<Format::Q5_K>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
-          break;
-        case Format::Q8_0:
-          repack_group<Format::Q8_0>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
-          break;
-        case Format::Q4_K:
-          repack_group<Format::Q4_K>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
-          break;
-        case Format::Q6_K:
-          repack_group<Format::Q6_K>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
-          break;
-        case Format::IQ4_XS:
-          repack_group<Format::IQ4_XS>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
-          break;
-      }
+      repack_dispatch(q, t.format, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
       q.wait();
     }
     sycl::free(stage, q);
@@ -1239,6 +1245,101 @@ Layer upload(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_up_st
 Layer upload_split(sycl::queue& q, const ref::Weight& gate_raw, uint64_t gate_stride, const ref::Weight& up_raw, uint64_t up_stride,
                    const ref::Weight& down_raw, uint64_t down_stride, int64_t n_expert, const std::vector<bool>* hot) {
   return upload_impl(q, gate_raw, gate_stride, &up_raw, up_stride, nullptr, down_raw, down_stride, nullptr, n_expert, hot);
+}
+
+Layer plan_split(sycl::queue& q, const ref::Weight& gate_raw, const ref::Weight& up_raw, const ref::Weight& down_raw, int64_t n_expert,
+                 const std::vector<bool>& set) {
+  return upload_impl(q, gate_raw, 0, &up_raw, 0, nullptr, down_raw, 0, nullptr, n_expert, &set, true);
+}
+
+struct ColdStager::Impl {
+  sycl::queue q;
+  rt::CopyEngine& ce;
+  int G, R;
+  size_t gu_bytes, slot_bytes;
+  std::vector<uint8_t*> host, dev;
+  std::vector<sycl::event> rep;
+  std::vector<int> fence;
+  Impl(sycl::queue& main_q, rt::CopyEngine& c, int g, int r, size_t gu, size_t dn)
+      : q(main_q.get_context(), main_q.get_device(), sycl::property_list{sycl::property::queue::in_order{}}),
+        ce(c),
+        G(g),
+        R(r),
+        gu_bytes(align(gu * size_t(g))),
+        slot_bytes(align(gu * size_t(g)) + align(dn * size_t(g))),
+        host(size_t(r)),
+        dev(size_t(r)),
+        rep(size_t(r)),
+        fence(size_t(r), -1) {
+    for (int i = 0; i < R; ++i) {
+      host[size_t(i)] = sycl::malloc_host<uint8_t>(slot_bytes, q);
+      dev[size_t(i)] = sycl::malloc_device<uint8_t>(slot_bytes, q);
+      if (!host[size_t(i)] || !dev[size_t(i)]) throw std::runtime_error("moe: out of memory for the cold stager's ring");
+    }
+  }
+  ~Impl() {
+    q.wait();
+    for (int i = 0; i < R; ++i) sycl::free(host[size_t(i)], q), sycl::free(dev[size_t(i)], q);
+  }
+};
+
+ColdStager::ColdStager(sycl::queue& q, rt::CopyEngine& ce, size_t max_gu_stride, size_t max_down_stride, int group, int ring)
+    : p_(std::make_unique<Impl>(q, ce, group, ring, max_gu_stride, max_down_stride)) {}
+ColdStager::~ColdStager() = default;
+uint64_t ColdStager::ring_bytes() const { return uint64_t(p_->slot_bytes) * uint64_t(p_->R); }
+
+sycl::event ColdStager::stage(const Layer& L, uint8_t* dst, const ref::Weight& gate_raw, const ref::Weight& down_raw, uint64_t gate_stride,
+                              uint64_t down_stride, const std::vector<ExpertSrc>& src, const int32_t* slot_of_pinned, sycl::event region_free) {
+  Impl& m = *p_;
+  region_free.wait();
+  static const int skip = env_int("EKLOW_STAGER_SKIP", 0);  // timing only: 1 no host copy, 2 no repack, 4 no DMA
+  static const bool byn = env_int("EKLOW_STAGER_BYN", 1) != 0;
+  if (L.slot_of_offset) m.ce.copy(dst + L.slot_of_offset, slot_of_pinned, size_t(L.n_expert) * 4);
+  const uint64_t gu_stride = 2 * gate_stride;
+  const int64_t n = int64_t(src.size());
+  sycl::event last;
+  int g = 0;
+  for (int64_t e0 = 0; e0 < n; e0 += m.G, ++g) {
+    const int s = g % m.R, cnt = int(std::min<int64_t>(m.G, n - e0));
+    m.rep[size_t(s)].wait();                                     // the device slot's last repack
+    if (m.fence[size_t(s)] >= 0) m.ce.wait(m.fence[size_t(s)]);  // and the host slot's last copy
+    uint8_t* h = m.host[size_t(s)];
+    uint8_t* d = m.dev[size_t(s)];
+    auto task = [&](int lo, int hi) {
+      for (int i = lo; i < hi; ++i) {
+        const ExpertSrc& x = src[size_t(e0 + i)];
+        std::memcpy(h + uint64_t(i) * gu_stride, x.gate, gate_stride);
+        std::memcpy(h + uint64_t(i) * gu_stride + gate_stride, x.up, gate_stride);
+        std::memcpy(h + m.gu_bytes + uint64_t(i) * down_stride, x.down, down_stride);
+      }
+    };
+    if (!(skip & 1)) {
+    const int nt = std::min(cnt, 4);
+    std::vector<std::thread> th;
+    for (int t = 1; t < nt; ++t) th.emplace_back(task, cnt * t / nt, cnt * (t + 1) / nt);
+    task(0, cnt / nt);
+    for (auto& t : th) t.join();
+    }
+    if (!(skip & 4)) {
+      m.ce.copy(d, h, size_t(cnt) * gu_stride);
+      m.ce.copy(d + m.gu_bytes, h + m.gu_bytes, size_t(cnt) * down_stride);
+    }
+    const int f = m.ce.fence();
+    m.fence[size_t(s)] = f;
+    m.q.ext_oneapi_submit_barrier({m.ce.event(f)});
+    if (!(skip & 2)) {
+    repack_dispatch(m.q, L.gate_up.format, d, gu_stride, gate_raw.row_bytes, L.gate_up.k, L.gate_up.n, L.gate_up.cg, true,
+                    dst + L.gate_up.offset + uint64_t(e0) * L.gate_up.expert_bytes, L.gate_up.expert_bytes, cnt, byn);
+    repack_dispatch(m.q, L.down.format, d + m.gu_bytes, down_stride, down_raw.row_bytes, L.down.k, L.down.n, L.down.cg, false,
+                    dst + L.down.offset + uint64_t(e0) * L.down.expert_bytes, L.down.expert_bytes, cnt, byn);
+    }
+    last = m.rep[size_t(s)] = m.q.ext_oneapi_submit_barrier();
+  }
+  if (n == 0) {
+    const int f = m.ce.fence();
+    last = m.q.ext_oneapi_submit_barrier({m.ce.event(f)});
+  }
+  return last;
 }
 
 uint64_t expert_card_bytes(gguf::Type gate_up, gguf::Type down, int64_t n_embd, int64_t n_ff) {

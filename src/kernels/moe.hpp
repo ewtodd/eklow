@@ -17,10 +17,12 @@
 #include <sycl/sycl.hpp>
 
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
 #include "kernels/ref.hpp"
+#include "rt/copy_engine.hpp"
 
 namespace eklow::moe {
 
@@ -62,6 +64,33 @@ Layer upload(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_up_st
 // Q5_K or NVFP4; down Q5_K, Q6_K, Q8_0 or NVFP4. No scales (Qwen has none).
 Layer upload_split(sycl::queue& q, const ref::Weight& gate_raw, uint64_t gate_stride, const ref::Weight& up_raw, uint64_t up_stride,
                    const ref::Weight& down_raw, uint64_t down_stride, int64_t n_expert, const std::vector<bool>* hot = nullptr);
+// ---- Prefill's cold experts (qwen4/opt-prefill): a layer's cold set copied from the GGUF's mapping onto the card for a step and repacked there.
+// The layout of the experts in `set` (n_expert flags) as upload_split would make it, without the data: L.base is null until the caller rebase()s
+// it onto a region of L.bytes bytes of its own, which stage() then fills (the tables' offsets, slot_of included, are the region's).
+Layer plan_split(sycl::queue& q, const ref::Weight& gate_raw, const ref::Weight& up_raw, const ref::Weight& down_raw, int64_t n_expert,
+                 const std::vector<bool>& set);
+// One expert's three matrices in the GGUF (host memory).
+struct ExpertSrc {
+  const uint8_t *gate, *up, *down;
+};
+// Copies the experts (in slot order) through a ring of pinned host slots and card slots of `group` experts on the copy engine, and repacks
+// them on a queue of its own into `dst`. One stage() at a time; it blocks the calling thread until the data are all submitted (run it on a
+// worker thread), and returns the event of the last repack for the compute queue to wait on.
+class ColdStager {
+ public:
+  ColdStager(sycl::queue& q, rt::CopyEngine& ce, size_t max_gu_stride, size_t max_down_stride, int group = 16, int ring = 3);
+  ~ColdStager();
+  uint64_t ring_bytes() const;  // on the card
+  // gate_stride: bytes of one expert's gate (= up) matrix, down_stride its down matrix. slot_of_pinned: L.n_expert int32 in pinned host memory
+  // (copied to L.slot_of_offset). region_free: when the region's earlier use has finished (waited for on the host).
+  sycl::event stage(const Layer& L, uint8_t* dst, const ref::Weight& gate_raw, const ref::Weight& down_raw, uint64_t gate_stride, uint64_t down_stride,
+                    const std::vector<ExpertSrc>& src, const int32_t* slot_of_pinned, sycl::event region_free);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> p_;
+};
+
 // Frees L.base (not for a rebased layer: its bytes are the engine's).
 // The bytes an expert takes on the card in these layouts (both matrices; the layer's tables and rounding come on top).
 uint64_t expert_card_bytes(gguf::Type gate_up, gguf::Type down, int64_t n_embd, int64_t n_ff);

@@ -6241,6 +6241,46 @@ sign-off's of 2026-12-04, before the optimization branches.
 - Not run: the Q0 dumps through `eklow-engine-run-qwen4` and the DFlash gates (neither's code changed beyond two `#include`/namespace lines and the 
   attention's removed path), the replay, and the packaged server on the card.
 
+## 2026-12-04 — Qwen 4 prefill: the cold sets staged onto the card (branch qwen4/opt-prefill)
+
+**What.** A prefill step of more than 1,024 tokens (`EKLOW_COLD_CARD_MIN`; `EKLOW_COLD_STAGE=0` turns it off) no longer runs the cold expert pairs on the CPU: each
+layer's cold set is copied from the GGUF's mapping and repacked on the card into one of two staging regions a layer ahead (`moe::ColdStager`, a worker thread; the
+raw bytes go through a pinned ring on the copy engine, 4 host threads memcpy from the mapping, repack kernels on a second queue), and `moe::ffn` runs it into a
+buffer the hot experts' `ffn` adds (`cold_rows`). Steps of 1,024 or fewer keep the CPU path (it reads each cold expert once whatever the rows: ~0.2-0.3 s a step at
+DRAM speed, where the whole cold set is ~12 GB of DMA, ~1 s). No pinned copy of repacked cold sets (Inkling's way): fiona has 32 GB and the server's RSS is 16 GB,
+so the cold bytes are read from the page cache each step. `moe::plan_split` lays out a set without data; `EKLOW_COLD_VERIFY=1` checks all 40 staged sets
+byte for byte against `upload_split` (0 differ), `EKLOW_COLD_BENCH=1` times the stager on an idle card.
+
+**The stager.** 13.04 GB of cold sets a step. Repack by one work-item a record: 2.63 -> 1.36 s (4.96 -> 9.6 GB/s; the old kernel's byte read-modify-writes, now a work-item
+a column over a cleared destination, `EKLOW_STAGER_BYN=0` for the old); without the repack 1.25 s, without repack and host copy 1.02 s (12.7 GB/s: the DMA is the floor).
+
+**Engine, 12k prompt, chunks of 4,096 (loaded fiona, load 8-12; CPU path 35 s here against 16.0 s on a quiet machine, so only the staged numbers and the
+differences below mean much):** staged 14.2-14.5 s (~840 tok/s) with 4,180 experts on the card (4,611 without staging: two regions and the ring take ~430);
+chunks of 8,192: 13.4 s (3,111 experts). With the host-to-card copy skipped (timing only) 11.5 s: the DMA costs ~0.9 s a step, not hidden (it is the copy tax of
+DECISIONS 2026-11-25: the other kernels slow while it runs; gdn/hc/attn stage times rise 20-50% in a profiled run), so fewer, bigger steps pay.
+Profile at 4,096 (s over 12k): attn 5.35 (before opt-qsa's attend), gdn 1.5, hc_mix 1.15, hc_combine 0.8, moe cold 3.1, moe hot 0.75, router 0.5, shared 0.4.
+
+**Through the server** (tools/bench/qwen4-server.sh, 48 KB doc = 12,250 tokens cold, production's shape, qwen4/opt-int merged), prefill / decode:
+| --batch/--chunk | staging | prefill tok/s | decode tok/s | experts on the card |
+|---|---|---|---|---|
+| 2,048 (default) | off | 284-318 | 33.5-39.7 | (CPU: spent 35.8 s of ~40 s a prompt on the CPU experts) |
+| 2,048 | on | 527-596 | 33.0-37.9 | 3,213 |
+| 4,096 | on | 880-890 | 36.0-37.7 | 2,617 |
+| 8,192 | on | 788-848 | 25.3-28.5 | ~2,300 |
+(Not interleaved: decode differences of ~3% are noise.) The server-vs-engine gap was the CPU experts: the server's chunks of 2,048 and the side models' memory leave 3k
+experts on the card, so most pairs ran on the CPU; with staging 2,048 gives ~1.9x, 4,096 ~2.9x. 8,192 costs decode 25-30% (1.5 GB more workspace, ~260 KB a token:
+x_, xalt_, qkvz_, qkv_, Q_, G_, att_ ...). **Recommended: --batch 4096 --chunk 4096.** Not done: lending the regions to decode as hot experts, and shrinking the
+per-token workspace so that bigger steps are free.
+
+**Checks.** `EKLOW_COLD_VERIFY`: 40/40 sets identical to upload_split's. Q0 with the card path forced (`EKLOW_COLD_CARD_MIN=16`), top-1/KL of the last 64: short (chunk 128)
+51/0.1425 against 53/0.139 on the CPU path; tools 55/0.276, 53/0.277, 52/0.301 (chunks 128/256/512) against 54/0.184, 55/0.196, 53/0.149: higher, within the 0.28-0.335 this
+case showed before opt-qsa, and the sets are byte-identical, so it is the card's fp16 activations against the CPU's int8 in the cold experts (a different rounding,
+not a wrong expert); tools is noisy (DECISIONS 2026-12-04 Q2). Not rerun after the opt-int merge: Q3, MTP checks, serve_test_qwen4.py, the other kernel tests.
+
+**Tried / did not help.** Stage-0 profile marks distort pipelined runs (every mark waits); use whole-run times. The 12,000-token chunk run produced nothing (the job was
+queued out; not retried). The 45-token fixed cost: the CPU path's ~200 MB a layer at DRAM speed, plus ~400 host marks when profiled; staging cannot beat it (1 s of DMA).
+**Left:** decode-neutral placement (regions as hot experts between prefills), per-token workspace diet, hc/gdn at many rows (hc_mix ~4.8 ms a call at 4,096 rows
+against ~2.3 ms for its traffic; profile times unreliable), half-sets to halve the regions, a CPU/card split of the cold set to hide the DMA.
 ## 2026-12-04 — Qwen 4 decode, round 2: checks, a step's stages by rows, the grammar's cold pass, the MTP block's experts, the margin
 
 **Checks** (fiona, real profile; merged head with qwen4/opt-int's opt-qsa round 1; all options on): Q0 `short` (64 last positions) top-1 52/64, mean KL 0.144 (the
@@ -6324,6 +6364,12 @@ tokens each (1.6-4.6 s). Not tested: images in the final message (the position m
 could save at most ~0.9 ms a step (2% of 41 ms). Tried: one column of the state a thread (128 threads a head instead of 64): 38.3 us; the state's loads moved ahead of the convolutions: 39.6 us. Neither moves it (what remains is the chain
 conv loads -> barrier -> scan -> barrier -> norm, a few global round trips at ~10 us each), so both were reverted; the Q3 bit-identity of verify rows against plain chunks and the snapshot/rollback of the pending buffers stay as they were. Not measured: the
 server protocol's step (`qwen4-server.sh`, not in this tree). The lever for DeltaNet's 7.5 ms is the projections' bytes (e.g. fp8/int4 weights for qkv/z/out, a different format), not launches.
+
+**Re-baseline on qwen4/opt-int ff15697 (attention hook fixed; same loaded fiona), engine, 12k, staging on:** chunks of 4,096 11.8-11.9 s (~1,010 tok/s; 4,555 experts on the
+card), 8,192 9.76 s (~1,230 tok/s; 3,609). Stage seconds over the prompt at 4,096 / 8,192: moe cold (cold ffn plus the copy's tax) 4.25 / 3.30, gdn 1.46 / 1.32, hc_mix 1.23 /
+1.15, moe hot 0.93 / 0.84, hc_combine 0.82 / 0.70, router 0.63 / 0.57, attn (qkv + qsa + o) 1.0 / 0.95, shared 0.37 / 0.33. `eklow-moe-qwen4-test` (layers 0,3,20; 8/512/2048
+tokens): all ok. Server, --batch 4096 --chunk 4096, first cold 12,253-token prompt after start: 608 tok/s (includes the first-use kernel compile; the later requests were
+prefix hits on this build), decode 31.5-34 tok/s; the earlier build's repeated cold prompts: 880-890.
 ## 2026-12-04 — Qwen 4 decode, round 3: tools KL attributed, the CPU is the last in every layer, checks on the merged head, the margin with an image
 
 Head: qwen4/opt-decode with main (80e10ea) and qwen4/opt-int (ff15697: opt-qsa 0edf251, whose fix removes the engine tool's per-layer QSA stage readbacks) merged.
