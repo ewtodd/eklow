@@ -1,10 +1,14 @@
 #include "text/chat_qwen4.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <optional>
 
 #include "text/chat_inkling.hpp"  // llama_json, parse_llama_json: llama.cpp's JSON reader, shared
+#include "text/grammar_text_qwen4.hpp"
+#include "text/output_parser_qwen4.hpp"
 #include "text/pyfmt.hpp"
 
 namespace eklow::text {
@@ -203,6 +207,20 @@ std::string render_content(V content) {
 }
 
 }  // namespace
+
+const std::unordered_map<std::string, int32_t>& qwen4_default_specials() {
+  static const std::unordered_map<std::string, int32_t> m = {
+      {"<|endoftext|>", 248044}, {"<|im_start|>", 248045}, {"<|im_end|>", 248046}, {"<|object_ref_start|>", 248047},
+      {"<|object_ref_end|>", 248048}, {"<|box_start|>", 248049}, {"<|box_end|>", 248050}, {"<|quad_start|>", 248051},
+      {"<|quad_end|>", 248052}, {"<|vision_start|>", 248053}, {"<|vision_end|>", 248054}, {"<|vision_pad|>", 248055},
+      {"<|image_pad|>", 248056}, {"<|video_pad|>", 248057}, {"<tool_call>", 248058}, {"</tool_call>", 248059},
+      {"<|fim_prefix|>", 248060}, {"<|fim_middle|>", 248061}, {"<|fim_suffix|>", 248062}, {"<|fim_pad|>", 248063},
+      {"<|repo_name|>", 248064}, {"<|file_sep|>", 248065}, {"<tool_response>", 248066}, {"</tool_response>", 248067},
+      {"<think>", 248068}, {"</think>", 248069}, {"<|audio_start|>", 248070}, {"<|audio_end|>", 248071}, {"<tts_pad>", 248072},
+      {"<tts_text_bos>", 248073}, {"<tts_text_eod>", 248074}, {"<tts_text_bos_single>", 248075}, {"<|audio_pad|>", 248076},
+  };
+  return m;
+}
 
 bool is_qwen4_template(std::string_view tmpl) {
   // FNV-1a over the GGUF's tokenizer.chat_template (11,373 bytes; llama.cpp's models/templates/Qwen4-35B-A3B.jinja).
@@ -604,6 +622,34 @@ Value message_json(const Msg& m) {
   return j;
 }
 
+// The request as nlohmann reads it, which keeps an integer above INT64_MAX (up to UINT64_MAX) as it is where llama_json wraps it as the
+// template's engine does (get<int64_t>): the tool schemas the grammar is built from are read this way.
+Value nlohmann_json(const Value& v) {
+  switch (v.kind()) {
+    case Value::Kind::Int: {
+      const std::string& d = v.int_digits();
+      errno = 0;
+      if (d[0] == '-') {
+        std::strtoll(d.c_str(), nullptr, 10);
+        return errno == 0 ? v : Value::number(std::strtod(d.c_str(), nullptr));
+      }
+      std::strtoull(d.c_str(), nullptr, 10);
+      return errno == 0 ? v : Value::number(std::strtod(d.c_str(), nullptr));
+    }
+    case Value::Kind::Array: {
+      std::vector<Value> items;
+      for (const auto& x : v.items()) items.push_back(nlohmann_json(x));
+      return Value::array(std::move(items));
+    }
+    case Value::Kind::Object: {
+      Value o = Value::object();
+      for (const auto& [k, x] : v.members()) o.set(k, nlohmann_json(x));
+      return o;
+    }
+    default: return v;
+  }
+}
+
 // A container nested 128 levels deep or more is refused as the engine's from_json does (the messages array is level 0).
 void check_depth(const Value& v, int depth) {
   if (v.is_array()) {
@@ -619,6 +665,7 @@ void check_depth(const Value& v, int depth) {
 
 Qwen4Chat render_qwen4_request(const Value& raw, bool allow_image) {
   const Value body = llama_json(raw);
+  const Value nbody = nlohmann_json(raw);
   if (!body.is_object()) fail("'messages' is required");
   Qwen4Chat chat;
   Qwen4Mode& mode = chat.mode;
@@ -629,29 +676,35 @@ Qwen4Chat render_qwen4_request(const Value& raw, bool allow_image) {
   const Value* tc_v = body.find("tool_choice");
   const Value tool_choice_v = tc_v && !tc_v->is_null() ? *tc_v : Value::string("auto");
 
-  const Value* js = body.find("json_schema");
-  Value json_schema = js ? *js : Value::null();
-  std::string grammar = str_or(body, "grammar", "");
-  if (!json_schema.is_null() && !grammar.empty()) fail("Cannot use both json_schema and grammar");
   auto json_or = [](const Value& obj, std::string_view key, Value def) {
     const Value* v = obj.find(key);
     return v && !v->is_null() ? *v : def;
   };
-  if (body.find("response_format")) {
-    const Value rf = json_or(body, "response_format", Value::object());
-    const std::string type = str_or(rf, "type", "");
-    if (type == "json_object") {
-      const bool json_schema_empty = json_schema.is_null() || (json_schema.is_object() && json_schema.members().empty()) ||
-                                     (json_schema.is_array() && json_schema.items().empty());
-      if (rf.find("schema") || json_schema_empty) json_schema = json_or(rf, "schema", Value::object());
-    } else if (type == "json_schema") {
-      if (rf.find("json_schema")) json_schema = json_or(json_or(rf, "json_schema", Value::object()), "schema", Value::object());
-      else json_schema = json_or(rf, "schema", Value::object());
-    } else if (!type.empty() && type != "text") {
-      fail("response_format type must be one of \"text\", \"json_object\" or \"json_schema\", but got: " + type);
+  // json_schema, grammar and response_format as oaicompat_chat_params_parse reads them (the body as nlohmann reads it for the schema)
+  auto read_schema = [&](const Value& b) {
+    const Value* js = b.find("json_schema");
+    Value json_schema = js ? *js : Value::null();
+    std::string grammar = str_or(b, "grammar", "");
+    if (!json_schema.is_null() && !grammar.empty()) fail("Cannot use both json_schema and grammar");
+    if (b.find("response_format")) {
+      const Value rf = json_or(b, "response_format", Value::object());
+      const std::string type = str_or(rf, "type", "");
+      if (type == "json_object") {
+        const bool json_schema_empty = json_schema.is_null() || (json_schema.is_object() && json_schema.members().empty()) ||
+                                       (json_schema.is_array() && json_schema.items().empty());
+        if (rf.find("schema") || json_schema_empty) json_schema = json_or(rf, "schema", Value::object());
+      } else if (type == "json_schema") {
+        if (rf.find("json_schema")) json_schema = json_or(json_or(rf, "json_schema", Value::object()), "schema", Value::object());
+        else json_schema = json_or(rf, "schema", Value::object());
+      } else if (!type.empty() && type != "text") {
+        fail("response_format type must be one of \"text\", \"json_object\" or \"json_schema\", but got: " + type);
+      }
     }
-  }
-  if (json_schema.is_object() && json_schema.members().empty()) json_schema.set("type", Value::string("object"));
+    if (json_schema.is_object() && json_schema.members().empty()) json_schema.set("type", Value::string("object"));
+    return json_schema;
+  };
+  const Value json_schema = read_schema(body);
+  const Value mode_schema = read_schema(nbody);
 
   const Value* messages_v = body.find("messages");
   if (!messages_v) fail("'messages' is required");
@@ -664,7 +717,10 @@ Qwen4Chat render_qwen4_request(const Value& raw, bool allow_image) {
   if (tools_v && !tools_v->is_null()) {
     if (!tools_v->is_array()) fail("Failed to parse tools: Expected 'tools' to be an array");
     std::vector<Value> out;
+    size_t tool_i = 0;
     for (const auto& tool : tools_v->items()) {
+      const Value* ntool = nbody.find("tools")->items().size() > tool_i ? &nbody.find("tools")->items()[tool_i] : &tool;
+      ++tool_i;
       if (!tool.find("type")) fail("Failed to parse tools: Missing tool type");
       if (!eq(tool.find("type"), "function")) fail("Failed to parse tools: Unsupported tool type");
       const Value* fn = tool.find("function");
@@ -688,7 +744,9 @@ Qwen4Chat render_qwen4_request(const Value& raw, bool allow_image) {
       Qwen4Tool qt;
       qt.name = name->as_string();
       // common_chat_tool_parameters: an absent, null or empty schema is an object with no properties
-      Value p = params ? *params : Value::object();
+      const Value* nfn = ntool->find("function");
+      const Value* nparams = nfn ? nfn->find("parameters") : nullptr;
+      Value p = nparams ? *nparams : Value::object();
       if (p.is_null() || (p.is_object() && p.members().empty())) {
         p = Value::object();
         p.set("type", Value::string("object"));
@@ -777,7 +835,7 @@ Qwen4Chat render_qwen4_request(const Value& raw, bool allow_image) {
     if (!json_schema.is_null()) fail("Cannot use response_format or json_schema with tools.");
   }
   (void)has_tools;
-  mode.response_schema = json_schema.is_object() ? json_schema : Value::null();
+  mode.response_schema = mode_schema.is_object() ? mode_schema : Value::null();
 
   // chat_template_kwargs: merged as dumped JSON; enable_thinking true/false sets the default, a string is refused
   std::vector<std::pair<std::string, Value>> kwargs;
@@ -859,6 +917,12 @@ Qwen4Chat render_qwen4_request(const Value& raw, bool allow_image) {
       else chat.parts.push_back(p);
     }
     chat.continued = true;
+  }
+
+  // llama-server builds the output parser with the prompt; a tool schema or response format outside its supported subset is refused here
+  {
+    const peg::Arena arena = build_qwen4_arena(qwen4_default_specials(), mode);
+    chat.grammar = qwen4_grammar(arena, mode);
   }
 
   if (allow_image) {

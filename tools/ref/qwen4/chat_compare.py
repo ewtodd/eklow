@@ -126,22 +126,43 @@ def python_input(request):
             j["tool_calls"] = calls
         msgs.append(j)
     if msgs and msgs[-1]["role"] == "assistant":
-        return None
+        return None  # a continued message
     tools = None
     if request.get("tools"):
         tools = []
         for t in request["tools"]:
             f = t["function"]
-            tools.append({"type": "function", "function": {"name": f["name"], "description": f.get("description", ""),
-                                                           "parameters": f.get("parameters") if f.get("parameters") is not None else {}}})
-    ctx = {"messages": msgs, "add_generation_prompt": False}
+            fn = {"name": f["name"], "description": f.get("description", ""), "parameters": f.get("parameters", {})}
+            defer = f.get("defer_loading", t.get("defer_loading", False))
+            if defer is True:
+                fn["defer_loading"] = True
+            tools.append({"type": "function", "function": fn})
+    agp = request.get("add_generation_prompt")
+    ctx = {"messages": msgs, "add_generation_prompt": agp if isinstance(agp, bool) else True}
     if tools:
         ctx["tools"] = tools
+    # the template's variables as llama-server sets them: enable_thinking (true unless the request says otherwise), the kwargs, and
+    # reasoning_effort from the OpenAI field ("none" and "off" turn thinking off and drop the kwarg; three levels llama refuses)
     kw = request.get("chat_template_kwargs")
-    if isinstance(kw, dict) and "reasoning_effort" in kw:
-        ctx["reasoning_effort"] = kw["reasoning_effort"]
-    if isinstance(request.get("reasoning_effort"), str) and request["reasoning_effort"]:
-        ctx["reasoning_effort"] = request["reasoning_effort"]
+    kw = dict(kw) if isinstance(kw, dict) else {}
+    if isinstance(kw.get("enable_thinking"), str):
+        return None
+    enable_thinking = kw["enable_thinking"] if isinstance(kw.get("enable_thinking"), bool) else True
+    re_field = request.get("reasoning_effort")
+    if "reasoning_effort" in request:
+        if re_field in ("none", "off"):
+            enable_thinking = False
+            kw.pop("reasoning_effort", None)
+        elif isinstance(re_field, str) and re_field:
+            if re_field in ("minimal", "medium", "max"):
+                return None
+            kw["reasoning_effort"] = re_field
+    ctx["enable_thinking"] = enable_thinking
+    for k in ("enable_thinking", "reasoning_effort", "preserve_thinking"):
+        if k in kw:
+            ctx[k] = kw[k]
+    if "preserve_reasoning" in kw and isinstance(kw["preserve_reasoning"], bool) and "preserve_thinking" not in kw:
+        ctx["preserve_thinking"] = kw["preserve_reasoning"]
     return ctx
 
 
@@ -221,6 +242,10 @@ def compare_eklow(requests, llama, eklow, tok_decode=None, label=""):
         elif ll["prompt"] != ek["prompt"]:
             k = next((j for j, (a, b) in enumerate(zip(ll["prompt"], ek["prompt"])) if a != b), min(len(ll["prompt"]), len(ek["prompt"])))
             why = "prompt differs at %d: llama %r eklow %r" % (k, ll["prompt"][max(0, k - 30):k + 40], ek["prompt"][max(0, k - 30):k + 40])
+        elif ll.get("grammar", "") != ek.get("grammar", ""):
+            a_, b_ = ll.get("grammar", ""), ek.get("grammar", "")
+            k = next((j for j, (x, y) in enumerate(zip(a_, b_)) if x != y), min(len(a_), len(b_)))
+            why = "grammar differs at %d: llama %r eklow %r" % (k, a_[max(0, k - 40):k + 60], b_[max(0, k - 40):k + 60])
         elif ll.get("generation_prompt", "") != ek["generation_prompt"]:
             why = "generation_prompt: llama %r eklow %r" % (ll.get("generation_prompt"), ek["generation_prompt"])
         elif has_special_text(req):

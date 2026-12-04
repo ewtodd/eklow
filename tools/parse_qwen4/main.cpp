@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
       json::Writer w(false);
       try {
         const json::Value turn = json::parse(line);
-        const text::Qwen4Chat chat = text::render_qwen4_request(text::parse_llama_json(json::dump(*turn.find("request"))));
+        const text::Qwen4Chat chat = text::render_qwen4_request(text::parse_llama_json_raw(json::dump(*turn.find("request"))));
         std::vector<text::QwenTokenizer::Piece> gp;
         for (const auto& p : chat.generation_parts) gp.push_back({p.text, !p.input});
         const std::vector<int32_t> gen_ids = tok.encode(gp);

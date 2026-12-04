@@ -83,10 +83,10 @@ int main(int argc, char** argv) {
     while (std::getline(std::cin, line)) {
       json::Writer w(false);
       try {
-        const text::Qwen4Chat chat = text::render_qwen4_request(text::parse_llama_json(line), allow_image);
+        const text::Qwen4Chat chat = text::render_qwen4_request(text::parse_llama_json_raw(line), allow_image);
         w.begin_object().kv("prompt", text::join(chat.parts)).key("parts").begin_array();
         for (const auto& p : chat.parts) w.begin_array().value(p.text).value(p.input).end_array();
-        w.end_array().kv("generation_prompt", chat.generation_prompt).kv("continued", chat.continued);
+        w.end_array().kv("generation_prompt", chat.generation_prompt).kv("continued", chat.continued).kv("grammar", chat.grammar);
         w.key("mode").begin_object().key("tools").begin_array();
         for (const auto& t : chat.mode.tools) w.value(t.name);
         w.end_array().key("allowed").begin_array();

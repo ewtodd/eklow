@@ -26,6 +26,7 @@
 #include "core/json_value.hpp"
 #include "text/chat.hpp"
 #include "text/qwen4_mode.hpp"
+#include <unordered_map>
 
 namespace eklow::text {
 
@@ -52,6 +53,10 @@ struct Qwen4Chat {
   bool continued = false;                  // the prompt ends with the final message, continued
   bool continuation = false;               // the request asked to continue its final message (the output parser reads the prompt's tail first)
   Qwen4Mode mode;                          // for the output parser and the grammar
+  // The grammar llama-server builds for the request (GBNF text, token ids as <[N]>): empty with no tools (or tool_choice none) and no
+  // response format. text/grammar_text_qwen4.hpp; the sampler's side is serve/tool_grammar_qwen4.hpp.
+  std::string grammar;
+  bool grammar_lazy = false;                // always false for this parser: the grammar scans for the call itself
 };
 
 // With allow_image (a server with Qwen 4's vision tower), an image_url part is a media part as llama-server makes it: its text is
@@ -61,6 +66,9 @@ struct Qwen4Chat {
 // llama-server refuses it without an mmproj; audio and video always are.
 inline constexpr const char* kQwen4ImagePad = "<|image_pad|>";
 Qwen4Chat render_qwen4_request(const json::Value& body, bool allow_image = false);
+
+// Qwen 4's control and user-defined tokens by text (the GGUF's ids), which the parser and the grammar name.
+const std::unordered_map<std::string, int32_t>& qwen4_default_specials();
 
 // Whether `tmpl` is the template that was ported (byte for byte): the caller refuses a GGUF that carries anything else.
 bool is_qwen4_template(std::string_view tmpl);

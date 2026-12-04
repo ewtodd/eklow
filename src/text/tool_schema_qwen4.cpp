@@ -29,7 +29,12 @@ struct Guard {
 bool contains(const Value& v, std::string_view k) { return v.is_object() && v.find(k) != nullptr; }
 const Value& at(const Value& v, std::string_view k) { return *v.find(k); }
 
-int64_t as_int64(const Value& v) { return std::strtoll(v.int_digits().c_str(), nullptr, 10); }
+// get<int64_t>: an integer above INT64_MAX (kept unsigned by nlohmann) wraps
+int64_t as_int64(const Value& v) {
+  const std::string& d = v.int_digits();
+  if (!d.empty() && d[0] == '-') return std::strtoll(d.c_str(), nullptr, 10);
+  return int64_t(std::strtoull(d.c_str(), nullptr, 10));
+}
 
 // x86's conversion of a double that does not fit: the most negative integer
 int64_t double_to_int64(double d) {

@@ -200,7 +200,9 @@ std::string jinja_tojson(const Value& v, bool sort_keys) {
   return o;
 }
 
-Value parse_llama_json(std::string_view text) {
+Value parse_llama_json(std::string_view text) { return llama_json(parse_llama_json_raw(text)); }
+
+Value parse_llama_json_raw(std::string_view text) {
   // nlohmann refuses what eklow's parser repairs: a \u escape of half a surrogate pair.
   bool in_string = false;
   for (size_t i = 0; i < text.size(); ++i) {
@@ -238,7 +240,10 @@ Value parse_llama_json(std::string_view text) {
     }
   }
   try {
-    return llama_json(json::parse(text));
+    const Value v = json::parse(text);
+    // (llama_json's overflow check: a float that does not fit is a parse error in nlohmann)
+    (void)llama_json(v);
+    return v;
   } catch (const std::runtime_error& e) {
     if (dynamic_cast<const ChatError*>(&e)) throw;
     throw ChatError(std::string("[json.exception.parse_error.101] ") + e.what());

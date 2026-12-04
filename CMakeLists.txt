@@ -46,6 +46,7 @@ add_library(eklow_text STATIC
   src/text/chat_inkling.cpp
   src/text/chat_qwen4.cpp
   src/text/peg.cpp
+  src/text/grammar_text_qwen4.cpp
   src/text/output_parser_qwen4.cpp
   src/text/tool_schema_qwen4.cpp
   src/text/pyfmt.cpp
