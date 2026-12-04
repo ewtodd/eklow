@@ -1,6 +1,7 @@
 #include "engine/qsa_extras.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -132,6 +133,22 @@ class Qsa final : public Extras {
       if (!sel_all_ || !nsel_all_ || !ts_all_ || !tc_all_) throw std::runtime_error("qwen4 qsa extras: out of device memory for the windowed prefill");
     }
     if (!stage_) throw std::runtime_error("qwen4 qsa extras: out of device memory for the prefill stage");
+    {  // what the extras hold on the card, and in pinned host memory
+      const double MiB = 1048576.0;
+      const double nl = double(layers_.size());
+      const double pooled_b = nl * double(pages_) * kIdxDim * 2, cache_b = nl * c.n_slots * (double(c.cache_blocks) * kPageBytes + double(max_blocks_) * 4 + c.cache_blocks * 8.0),
+                   stage_b = double(stage_blocks_) * kPageBytes + (stage_blocks_ < max_blocks_ ? double(R) * (kTop * 4 + 8 + 2 * kHeads * 4) : 0.0),
+                   rows_b = double(R) * (128 * 4 + 512 * 4 + 4096 * 2 + 2048 * 2 + (qo_ ? 4096 * 4 : 0) + (go_ ? 4096 * 4 : 0)), scores_b = double(score_cap_) * 4,
+                   weights_b = nl * 2048.0 * (512 + 128) * 2,
+                   attn_b = double(std::min<int64_t>(kMaxSplitRows, kBatch * kMaxSplits)) * kHeads * (kDim + 2) * 4,
+                   other_b = double(kBatch) * (kTop * 4 + 12) + double(kResolveRows) * kEntries * 12 + c.n_slots * double(max_blocks_) * 4 + nl * c.n_slots * (kHist * (kIdxDim * 4 + 12) + 4 * kIdxDim * 4);
+      std::fprintf(stderr,
+                   "qwen4 qsa extras: %.0f MiB on the card (pooled keys %.0f, decode caches %.0f, prefill stage %.0f for %lld blocks, per-row buffers %.0f for %lld rows, scores %.0f, "
+                   "indexer weights %.0f, attention partials %.0f, other %.0f); %.2f GiB of pinned host memory for the K/V of %lld positions\n",
+                   (pooled_b + cache_b + stage_b + rows_b + scores_b + weights_b + attn_b + other_b) / MiB, pooled_b / MiB, cache_b / MiB, stage_b / MiB, (long long)stage_blocks_, rows_b / MiB,
+                   (long long)R, scores_b / MiB, weights_b / MiB, attn_b / MiB, other_b / MiB, double(layers_.size()) * double(pages_) * kPageBytes / double(1ull << 30),
+                   (long long)c.pool_positions);
+    }
     q.wait();
   }
   ~Qsa() override {
