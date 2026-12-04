@@ -9,7 +9,8 @@
 #                  indexer picks and router picks)
 # short and tools run in reference mode (fp32 K/V, no flash attention), every layer on the card (--ngl 99; the
 # n-gram table's rows are looked up on the CPU); long and deep run --fast (flash attention, f16 K/V, as llama-server
-# runs; with Q0_NGL=0 Q0_FWD=cpu the same dumps from the CPU backend, into cpu/), the only way the 12k and 33k prompts fit beside the weights. Names a graph gives twice (the hc_* tensors, once
+# runs; with Q0_NGL=0 Q0_FWD=cpu the same dumps from the CPU backend, into cpu/: for short and tools only, since --fast turns
+# llama.cpp's op offload on and a "CPU" run of long or deep would still multiply on the card), the only way the 12k and 33k prompts fit beside the weights. Names a graph gives twice (the hc_* tensors, once
 # for attention and once for the FFN) are NAME and NAME#1; hc_combine-L is the residual after attention, l_last-L after the FFN. Holds ~/.local/state/4090.lock for the forward passes.
 set -euo pipefail
 out=$1 gguf=$2 bin=$3 names=${4:-short tools long deep}

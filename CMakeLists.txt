@@ -323,3 +323,15 @@ target_link_libraries(eklow_cpu PUBLIC Threads::Threads)
 add_executable(eklow-cpu-expert-test tools/cpu_expert_test/main.cpp)
 target_compile_options(eklow-cpu-expert-test PRIVATE -O2 -mavx2 -mfma -mf16c)
 target_link_libraries(eklow-cpu-expert-test PRIVATE eklow_cpu eklow_host)
+
+# The fp32 reference forward for qwen4exp (Qwen 4 35B-A3B) on the host: plain C++ with OpenMP, no SYCL (built only
+# where the compiler has OpenMP; the device shell's does not, and tools/ref_host/build.sh builds the same sources with g++).
+find_package(OpenMP COMPONENTS CXX)
+if(OpenMP_CXX_FOUND)
+  add_library(eklow_qwen4_ref STATIC src/model/qwen4.cpp)
+  target_link_libraries(eklow_qwen4_ref PUBLIC eklow_host OpenMP::OpenMP_CXX)
+  add_executable(eklow-ref-host tools/ref_host/main.cpp)
+  target_link_libraries(eklow-ref-host PRIVATE eklow_qwen4_ref)
+  add_executable(eklow-ref-host-dequant-test tools/ref_host/dequant_test.cpp)
+  target_link_libraries(eklow-ref-host-dequant-test PRIVATE eklow_qwen4_ref)
+endif()
