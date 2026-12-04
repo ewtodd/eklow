@@ -55,6 +55,7 @@ class Request {
   int64_t max_tokens = 0;          // 0: as far as the context allows
   bool prefill_only = false;       // the prompt into a slot, nothing generated: the lowest priority
   std::vector<std::string> stop;   // strings that end the content (not included)
+  bool no_draft = false;           // "speculative": false or 0 in the request: plain decode even with the MTP head on
   std::string tag;                 // names the request in the log (the completion id)
 
   bool next(Event& e, std::chrono::milliseconds wait);

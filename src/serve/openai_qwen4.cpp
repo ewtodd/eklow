@@ -110,6 +110,7 @@ ChatRequest parse_chat(const json::Value& body, const text::QwenTokenizer& tok, 
       throw bad("stop must be a string or an array of strings");
     }
   }
+  if (const json::Value* v = field(body, "speculative"); v && !v->is_null()) r.no_draft = v->is_int() ? number(*v, "speculative") <= 0 : !v->truthy();
   if (const json::Value* v = field(body, "stream"); v) r.stream = v->truthy();
   if (const json::Value* so = field(body, "stream_options"); so && so->is_object())
     if (const json::Value* u = so->find("include_usage")) r.include_usage = u->truthy();

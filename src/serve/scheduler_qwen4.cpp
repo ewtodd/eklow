@@ -571,7 +571,7 @@ void Scheduler::step() {
   std::vector<engine::qwen4::Engine::MtpFeed> feeds;
   std::vector<int> snap_slots;
   auto feed = [&](int slot, int64_t n, int32_t next, int k) {
-    if (mtp) feeds.push_back({slot, n, next, k});
+    if (mtp) feeds.push_back({slot, n, next, seqs_[size_t(slot)].req && seqs_[size_t(slot)].req->no_draft ? 0 : k});
   };
   for (size_t i = 0; i < chunks.size(); ++i) {
     const engine::qwen4::Chunk& c = chunks[i];

@@ -48,6 +48,7 @@ struct ChatRequest {
   std::vector<std::string> stop;
   std::vector<ImageInput> images;
   bool stream = false, include_usage = false;
+  bool no_draft = false;  // "speculative": false or 0
 };
 
 // `body` as text::parse_llama_json reads it. Throws ApiError (400) for what llama-server refuses or the template raises

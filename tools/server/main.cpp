@@ -1169,6 +1169,7 @@ int main(int argc, char** argv) {
         r->max_tokens = cr.max_tokens;
         r->prefill_only = cr.prefill_only;
         r->stop = cr.stop;
+        r->no_draft = cr.no_draft;
         r->grammar = std::move(cr.grammar);
         r->images = std::move(cr.images);
         r->mode = std::move(cr.mode);
