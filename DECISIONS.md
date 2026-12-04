@@ -6253,3 +6253,19 @@ qkv 0.28 s, o 0.18 s (2.74 s in all; 14.95 s on 435aafd). The per-batch phases o
 Also: prefill batches are 1,024 rows now (`kBatch`, `kAttnBatch`; fewer launches, the merge only below 512 rows). Tools: `EKLOW_TRACE=1` on the prompt's second chunk (the decode worker's Level Zero tracer; use `SYCL_UR_USE_LEVEL_ZERO_V2=0`: its "(copy)" stamps
 come from several command lists, so the delta before a copy is not that copy's time), profile marks `attn_qkv` / `attn_qsa` in the engine, `EKLOW_QSA_PROF`, `EKLOW_QSA_HOSTTIME` sections. Checks on this build: qsa test, mrope test, Q3 straight / two / verify all pass; QSA picks overlap
 0.9271 (deep) / 0.9485 (long) of Q0's.
+
+## 2026-12-04: Qwen 4 server: a snapshot at the start of the prompt's final message (qwen4/snap)
+
+The problem: Qwen 4's DeltaNet state cannot be cut back, so a prompt is reused only from a slot whose whole sequence prefixes it or from a snapshot, and snapshots were taken only at a
+prompt's end and every 16,384 positions: two requests with the same long system prompt (+ tools) and different user messages shared nothing (measured through the server: all 12,250 tokens
+re-prefilled, ttft ~40 s). The change: `render_qwen4_request` also renders the conversation before the final message (no generation prompt; `Qwen4Chat::prefix_parts`, media markers expanded
+alike), and `parse_chat` tokenizes it and sets `ChatRequest::snap_at` only when those tokens are a prefix of the full prompt's tokens (a continuation, a single message, a failed render or any
+mismatch, e.g. a template that renders earlier turns differently once the last message is gone: no snapshot, never a guess); with images, the position is mapped through the pad expansion. The
+scheduler ends a chunk at `snap_at` (not inside an image) and takes the snapshot there (from 512 tokens, below the prompt's end; the same sequence is not snapshotted twice). The budget stays
+`--snapshots` (8); the victim is now the snapshot with the fewest restores (`hits`), the oldest among equals, so a system prompt that keeps being reused outlives the one-off prompt-end snapshots.
+Cost: one more template render and tokenization of the earlier conversation a request (milliseconds against a prefill), 68 MB of pinned host memory a snapshot as before.
+
+Checks (fiona, production's arguments plus `--mtp --mtp-k 1 --mmproj`, port 18091, under the lock): `serve_test_qwen4.py` all ok with the new case (a 10,528-token system prompt + tools, two
+requests with different user messages: the second 10,508 cached of 10,528; its answer "Rome" equals a fresh server's, `--snap-cold`, which sends only that request cold at temperature 0);
+`mtp_check_qwen4.py lossless --n 150`: chi-square 7.1 on 5 degrees of freedom (critical ~10); `qwen4_decode.py --kb 48` (12,253-token prompt): request 0 48.3 s cold, requests 1-5 cached 12,225
+tokens each (1.6-4.6 s). Not tested: images in the final message (the position mapping is by construction), a run of many conversations against the eviction order.

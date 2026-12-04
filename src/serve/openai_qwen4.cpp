@@ -45,6 +45,13 @@ ChatRequest parse_chat(const json::Value& body, const text::QwenTokenizer& tok, 
   }
   r.prompt = encode(tok, chat.parts);
   if (!chat.generation_parts.empty()) r.prefill = encode(tok, chat.generation_parts);
+  // Where the final message starts: the conversation before it, rendered alone, must be a prefix of the prompt's tokens (else none).
+  int64_t pre = 0;
+  if (chat.has_prefix && !chat.continuation) {
+    const std::vector<int32_t> head = encode(tok, chat.prefix_parts);
+    if (!head.empty() && head.size() < r.prompt.size() && std::equal(head.begin(), head.end(), r.prompt.begin())) pre = int64_t(head.size());
+  }
+  r.snap_at = pre;
   // Images: the parts' bytes in the order the template wrote their placeholders, each encoded and its pad expanded to its rows.
   std::vector<std::vector<uint8_t>> pictures;
   if (const json::Value* msgs = field(body, "messages"); images && msgs && msgs->is_array())
@@ -64,7 +71,9 @@ ChatRequest parse_chat(const json::Value& body, const text::QwenTokenizer& tok, 
     const int32_t pad = tok.id(text::kQwen4ImagePad);
     std::vector<int32_t> out;
     size_t k = 0;
+    int64_t idx = -1, snap = 0;
     for (const int32_t id : r.prompt) {
+      if (++idx == pre && pre > 0) snap = int64_t(out.size());
       if (id != pad) {
         out.push_back(id);
         continue;
@@ -77,6 +86,7 @@ ChatRequest parse_chat(const json::Value& body, const text::QwenTokenizer& tok, 
     }
     if (k != pictures.size()) throw bad("image parts without their placeholders in the prompt");
     r.prompt = std::move(out);
+    r.snap_at = snap;
   }
   r.continuation = chat.continuation;
   r.mode = chat.mode;
