@@ -5271,7 +5271,6 @@ slots and pool; Q4 the server, whose replay must reproduce the 4090's 109/126; Q
 RadixArk's DFlash 2 draft); then Nix and /etc/nixos (maitred's efforts mapped to Qwen 4's four), the owner deploys,
 Inkling's code leaves.
 
-<<<<<<< HEAD
 ## 2026-12-03 — Qwen 4 Q2: the engine on the A770M (branch qwen4/engine)
 
 `src/engine/engine_qwen4.{hpp,cpp}` and `eklow-engine-run-qwen4` run Qwen 4 35B-A3B's forward on the card from unsloth's UD-Q4_K_M as it is
@@ -5333,7 +5332,6 @@ free-running check, speed with attention, and K/V in host memory, are open. (2) 
 card for prefill (layer-major steps, the copy engine) as the Inkling engine does: here the CPU runs every cold pair at any step size. (3) Two slots with
 the pooled K/V, snapshots/rewind, verify blocks (the DeltaNet kernels have them), the MTP layer, images. (4) The routing profile is Q0's 971 rows:
 the owner's traffic should make the real one.
-=======
 ## 2026-12-03 — Qwen 4 35B-A3B: Q0 (llama.cpp's ground truth) and Q1 (the host reference)
 
 **Q0**, llama.cpp 59b71652 (CUDA, the 4090) on unsloth's UD-Q4_K_M, in `~/Software/eklow-data/qwen4/q0/`
@@ -5395,7 +5393,6 @@ deep (33k, hours, estimated); the greedy continuation on the host (the oracle's 
 for short and ~10 min for tools (exact) on 8 threads. Scripts: `tools/ref_host/check_tiny.sh`, `check_real.sh`,
 `check_long.sh`, `tools/ref/qwen4/compare.py`.
 
->>>>>>> main
 ## 2026-12-03 — Qwen 4's new kernels: hyper-connections, QSA, the n-gram embedding (branch qwen4/kernels)
 
 Written and run on fiona's A770M (production stopped, card jobs under `~/eklow-perf/gpu.lock`); each against a CPU reference in double on
@@ -5455,7 +5452,6 @@ dpas design (int8 Q.K, DECISIONS 2026-11-06's plan) has to beat; the indexer's s
 keys are fp32 (a selection flip changes the attention input; fp16 halves 384 MB and the scores' bytes: untested). (5) hc's MTP-layer mixers
 (Q5_K) and the BF16 projections of the indexer are the engine's matmuls. (6) The cache policy is true LRU; the real traces (eklow-data/qwen4/picks)
 should be replayed through it for the miss counts a given slot count really gives.
-<<<<<<< HEAD
 
 ## 2026-12-03 — Qwen 4 Q2: QSA wired into the engine, free-running against Q0
 
@@ -5496,5 +5492,3 @@ tokens, missed 10.5 a (layer, step) at 1.6k depth.
 **Open.** Two slots and the shared pool at 300k are built but only slot 0 was run; snapshots/rewind of the QSA state (the pages are a sequence's, the pooled keys and
 ring follow them); the cold-expert copy for prefill (this prefill is CPU-bound: 329 of 642 ms a 512 chunk); K/V in fp16 to separate the int8's share of the KL; the
 indexer in fp32 to see whether any pick flips (the overlap says it is small). The MTP layer, vision, the server.
-=======
->>>>>>> main

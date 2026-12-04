@@ -326,10 +326,6 @@ add_executable(eklow-cpu-expert-test tools/cpu_expert_test/main.cpp)
 target_compile_options(eklow-cpu-expert-test PRIVATE -O2 -mavx2 -mfma -mf16c)
 target_link_libraries(eklow-cpu-expert-test PRIVATE eklow_cpu eklow_host)
 
-<<<<<<< HEAD
-# Qwen 4 35B-A3B's new kernels (hyper-connections, QSA, the n-gram embedding), each with a test against a CPU reference.
-# src/model/qwen4.cpp (the host reference: its GGUF set and ggml dequantization, which the tests read the real file's tensors through) is in eklow_model.
-=======
 # The fp32 reference forward for qwen4exp (Qwen 4 35B-A3B) on the host: plain C++ with OpenMP, no SYCL (built only
 # where the compiler has OpenMP; the device shell's does not, and tools/ref_host/build.sh builds the same sources with g++).
 find_package(OpenMP COMPONENTS CXX)
@@ -344,16 +340,12 @@ endif()
 
 # Qwen 4 35B-A3B's new kernels (hyper-connections, QSA, the n-gram embedding), each with a test against a CPU reference.
 # qwen4.cpp is the host reference (its GGUF set and ggml dequantization); the tests read the real file's tensors through it.
->>>>>>> main
 add_library(eklow_qwen4 STATIC
   src/kernels/hc.cpp
   src/kernels/ple.cpp
   src/kernels/qsa.cpp
   src/model/ple.cpp
-<<<<<<< HEAD
-=======
   src/model/qwen4.cpp
->>>>>>> main
 )
 target_link_libraries(eklow_qwen4 PUBLIC eklow_model)
 eklow_sycl(eklow_qwen4)
@@ -369,13 +361,11 @@ eklow_sycl(eklow-ple-test)
 add_executable(eklow-qsa-test tools/qwen4_test/qsa_test.cpp)
 target_link_libraries(eklow-qsa-test PRIVATE eklow_qwen4)
 eklow_sycl(eklow-qsa-test)
-<<<<<<< HEAD
 
 # Qwen 4 35B-A3B (llama.cpp's qwen4exp, DECISIONS 2026-12-03): the reference's GGUF reader (shards) and ggml's dequantization,
 # and the experts' formats on the card against them.
-target_sources(eklow_model PRIVATE src/model/qwen4.cpp)
 add_executable(eklow-moe-qwen4-test tools/moe_qwen4_test/main.cpp)
-target_link_libraries(eklow-moe-qwen4-test PRIVATE eklow_model eklow_cpu)
+target_link_libraries(eklow-moe-qwen4-test PRIVATE eklow_qwen4 eklow_model eklow_cpu)
 eklow_sycl(eklow-moe-qwen4-test)
 
 # Qwen 4 35B-A3B's serving engine (Q2, DECISIONS 2026-12-03) and its driver over Q0's prompts.
@@ -389,5 +379,3 @@ eklow_sycl(eklow-engine-run-qwen4)
 # The 4090's decode picks through an LRU cache of QSA's pages: misses a step.
 add_executable(eklow-qsa-replay tools/qsa_replay/main.cpp)
 target_link_libraries(eklow-qsa-replay PRIVATE eklow_host)
-=======
->>>>>>> main
