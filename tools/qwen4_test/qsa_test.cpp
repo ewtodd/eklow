@@ -355,6 +355,67 @@ void bench_depth(sycl::queue& q, int64_t depth, int slots, int steps) {
   free_attn_scratch(q, as1);
 }
 
+
+// attend alone over a stage of `depth` positions of random pages: R queries with 512 picks each drawn from a slowly moving window of 1,200 blocks
+// (neighbouring queries share most of them, as real ones do), the matrix-unit kernel's ablations (qsa::g_attx_dbg) one after the other.
+void bench_attend(sycl::queue& q, int64_t depth, int R) {
+  const int n_blocks = int(depth / 4) + 16;
+  std::mt19937_64 g(depth + 11);
+  uint8_t* stage = sycl::malloc_device<uint8_t>(size_t(n_blocks) * kPageBytes, q);
+  {
+    std::vector<uint8_t> h(size_t(n_blocks) * kPageBytes);
+    for (int64_t p = 0; p < n_blocks; ++p) {
+      uint8_t* pg = h.data() + size_t(p) * kPageBytes;
+      for (int kvh = 0; kvh < 2; ++kvh)
+        for (int isv = 0; isv < 2; ++isv)
+          for (int c = 0; c < 4; ++c) {
+            uint8_t* cell = pg + cell_off(kvh, isv, c);
+            if (f16_of(isv)) for (int i = 0; i < 256; ++i) reinterpret_cast<uint16_t*>(cell)[i] = float_to_half_bits(0.5f * float(int(g() % 255) - 127) / 127.0f);
+            else for (int i = 0; i < 256; ++i) cell[i] = uint8_t(int8_t(int(g() % 255) - 127));
+          }
+      if (!(kKf16 && kVf16)) { uint16_t* sc = reinterpret_cast<uint16_t*>(pg + kScaleOffset); for (int i = 0; i < 64; ++i) sc[i] = float_to_half_bits(0.02f); }
+    }
+    q.memcpy(stage, h.data(), h.size()).wait();
+  }
+  std::vector<int32_t> hot(size_t(n_blocks)), sel(size_t(R) * kTop), nsel(size_t(R), kTop), ts(size_t(R)), tc(size_t(R), 1);
+  std::iota(hot.begin(), hot.end(), 0);
+  std::shuffle(hot.begin(), hot.end(), g);
+  for (int i = 0; i < R; ++i) {
+    const int win = std::min(1200, n_blocks - 2), start = int((int64_t(i) * 3) % std::max(1, n_blocks - win));
+    std::vector<int32_t> w(hot.begin() + start, hot.begin() + start + win);
+    std::shuffle(w.begin(), w.end(), g);
+    for (int e = 0; e < kTop; ++e) sel[size_t(i) * kTop + size_t(e)] = w[size_t(e % win)];
+    ts[size_t(i)] = hot[size_t(start)];
+  }
+  int32_t *d_sel = dev_copy(q, sel), *d_n = dev_copy(q, nsel), *d_ts = dev_copy(q, ts), *d_tc = dev_copy(q, tc);
+  std::vector<sycl::half> qbh(size_t(R) * 2 * 16 * 128);
+  for (auto& x : qbh) x = sycl::half(0.2f * float(int(g() % 255) - 127) / 127.0f);
+  sycl::half* d_qb = sycl::malloc_device<sycl::half>(qbh.size(), q);
+  q.memcpy(d_qb, qbh.data(), qbh.size() * 2);
+  std::vector<float> gh = randn(size_t(R) * 4096, 5, 1.f);
+  float *d_gate = dev_copy(q, gh), *d_att = sycl::malloc_device<float>(size_t(R) * 4096, q);
+  AttnScratch as = alloc_attn_scratch(q, R);
+  Picks pk{d_sel, kTop, d_n, d_ts, d_tc};
+  std::printf("attend alone, %d queries, 512 picks each, a stage of %lld positions (%d blocks):\n", R, (long long)depth, n_blocks);
+  for (int dbg : {0, 1, 2, 3, 4, 7}) {
+    g_attx_dbg = dbg;
+    std::vector<double> t;
+    for (int rep = 0; rep < 6; ++rep) {
+      std::vector<sycl::event> ev;
+      g_event_log = &ev;
+      attend(q, stage, nullptr, d_gate, pk, R, as, d_att, d_qb);
+      q.wait();
+      g_event_log = nullptr;
+      double us = 0;
+      for (auto& e : ev) us += double(e.get_profiling_info<sycl::info::event_profiling::command_end>() - e.get_profiling_info<sycl::info::event_profiling::command_start>()) / 1000.0;
+      if (rep) t.push_back(us);
+    }
+    std::sort(t.begin(), t.end());
+    std::printf("  ablation %d (1 no K, 2 no V, 4 no transposition): median %.0f us for %d queries (%.1f us a query)\n", dbg, t[t.size() / 2], R, t[t.size() / 2] / R);
+  }
+  g_attx_dbg = 0;
+  sycl::free(stage, q);
+}
  bool run_prefill_decode(sycl::queue& q, const Layer& L, const char* name, int pos0, int R, int decode_steps) {
   std::printf("%s: chunk of %d at %d, then %d decode steps\n", name, R, pos0, decode_steps);
   const int T = pos0 + R + decode_steps;
@@ -717,15 +778,21 @@ int main(int argc, char** argv) {
   bool real = true;
   std::vector<int64_t> depths;
   bool bench_only = false;
+  int64_t bench_attend_depth = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--no-real") real = false;
     else if (a == "--bench-only") bench_only = true;
+    else if (a == "--bench-attend" && i + 1 < argc) { bench_attend_depth = std::atoll(argv[++i]); }
     else if (a == "--depth" && i + 1 < argc) depths.push_back(std::atoll(argv[++i]));
   }
   sycl::queue q(rt::pick_device(), sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
   std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
   bool ok = true;
+  if (bench_attend_depth > 0) {
+    for (int R : {256, 64, 4, 1}) bench_attend(q, bench_attend_depth, R);
+    return 0;
+  }
   if (!depths.empty()) {
     for (int64_t d : depths) for (int slots : {1024, 2048}) bench_depth(q, d, slots, 40);
     if (bench_only) return 0;

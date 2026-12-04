@@ -997,7 +997,8 @@ struct AttnX {
           scv.select<16, 1>(e * 16) = esimd::block_load<sycl::half, 16>(reinterpret_cast<const sycl::half*>(kv + int64_t(pgv[tl * 2 + e]) * kPageBytes + kScaleOffset + kvh * 64));
         simd<float, 64> S = 0;
 #pragma unroll
-        for (int g = 0; g < ((dbg & 1) ? 0 : 4); ++g) {
+        for (int g = 0; g < 4; ++g) {
+          if (dbg & 1) continue;
           simd<int8_t, 512> raw;
 #pragma unroll
           for (int mm = 0; mm < 8; ++mm)
@@ -1066,7 +1067,8 @@ struct AttnX {
       }
       // P.V
 #pragma unroll
-      for (int rd = 0; rd < ((dbg & 2) ? 0 : 4); ++rd) {
+      for (int rd = 0; rd < 4; ++rd) {
+        if (dbg & 2) continue;
         simd<sycl::half, 256> Vr;
 #pragma unroll
         for (int mm = 0; mm < 16; ++mm)
