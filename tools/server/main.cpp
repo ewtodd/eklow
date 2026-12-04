@@ -514,7 +514,7 @@ int main(int argc, char** argv) {
   int64_t draft_full_context = 0;  // a plain draft's full-attention layer: positions per slot it keeps (0: the draft code's 32,768)
   int draft_sliding_causal = -1;   // -1 the draft's own, 0 or 1: to measure the difference (Dflash2::Options::sliding_causal)
   int port = 8081, slots = 2, embed_port = 8082;
-  int64_t group = 0;  // --group N: a lone Qwen 4 prefill runs layer-major chunks of up to N tokens (default 16,384; <= batch: off)
+  int64_t group = 0;  // --group N: a lone Qwen 4 prefill runs layer-major chunks of up to N tokens (default off: see below; <= batch: off)
   int expert_cache = 2;  // --expert-cache 0 off, 1 dynamic cache (not deterministic), 2 static extra hot experts in the staging regions during decode (default; EKLOW_EXPERT_CACHE overrides)
   int64_t ctx = 0, batch = 0, chunk = 0;  // 0: the model's default (Bolt 2,048 and 65,536, Qwen 4 2,048 and 262,144)
   // Qwen 4's experts: the routing profile that ranks them for the card, the card memory left free after them, and the CPU
@@ -854,7 +854,10 @@ int main(int argc, char** argv) {
       qcfg.max_ctx = max_ctx;
       qcfg.max_batch = batch;
       qcfg.max_chunk = chunk;
-      qcfg.max_group = group > 0 ? group : (qwen4 ? 16384 : 0);
+      // Layer-major groups are off by default (DECISIONS 2026-12-04, "the tool-call regression"): with groups of 16,384 the replay's first
+      // turns lost their tool calls (house1121-workout 0 of 4, every reply without a call; 3 of 4 with --group 4096), so a group
+      // corrupts the prompt's state somewhere. --group N turns them on for testing until the bug is found.
+      qcfg.max_group = group > 0 ? group : 0;
       qcfg.expert_cache = expert_cache >= 1, qcfg.expert_cache_static = expert_cache == 2;  // 1 dynamic (not deterministic), 2 static extra hot experts (DECISIONS 2026-12-04, qwen4/opt-prefill)
       qcfg.max_logits = std::max<int64_t>(slots, 4);
       qcfg.expert_profile = expert_profile;
