@@ -334,3 +334,10 @@ target_link_libraries(eklow_cpu PUBLIC Threads::Threads)
 add_executable(eklow-cpu-expert-test tools/cpu_expert_test/main.cpp)
 target_compile_options(eklow-cpu-expert-test PRIVATE -O2 -mavx2 -mfma -mf16c)
 target_link_libraries(eklow-cpu-expert-test PRIVATE eklow_cpu eklow_host)
+
+# Qwen 4's tool-call grammar: llama.cpp's grammar sampler on the grammar its Qwen 4 parser builds, token by token.
+add_library(eklow_grammar_qwen4 STATIC src/serve/tool_grammar_qwen4.cpp)
+target_link_libraries(eklow_grammar_qwen4 PUBLIC eklow_text)
+
+add_executable(eklow-grammar-test-qwen4 tools/grammar_test_qwen4/main.cpp)
+target_link_libraries(eklow-grammar-test-qwen4 PRIVATE eklow_grammar_qwen4)
