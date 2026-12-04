@@ -5772,3 +5772,15 @@ average layer; with a measured routing profile of MTP steps they could be put by
 numerics gap of Q3 (house pair above) is unchanged: verify rows are not bit-equal to plain decode, so a greedy sequence may differ from plain decoding.
 (4) The first cell after a restore of an unfed snapshot is not in the draft's context (the draft is off for that slot until release).
 (5) llama.cpp's MTP logits were not dumped (the oracle has no MTP context): the host reference follows `graph_mtp` line by line, and acceptance equals llama.cpp's.
+
+## 2026-12-04 — Qwen 4: qwen4/q3 holds Q3, the images, qsa-acc's K int8 / V fp16 pages and the MTP head
+
+Merged in this order: qwen4/qsa-acc (2791bd7; one conflict, in the decode loop of `Qsa::attention`: the verify-row loop kept, `stage_hook` added after its `attend`),
+then qwen4/mtp (bf9ce68; no code conflict, it was built on the image-merged q3). Every page-size use follows `kPageBytes` (now 6,272), so the snapshots'
+tail copies and the copy-on-write follow the format. Checks on the merged tree (fiona, real profile): `eklow-qsa-test` all within tolerance (q 1.3e-7, pooled keys
+1.2e-7, attention 3e-7 against the dequantized pages); the Q3 checks (two slots, snapshots at every residue mod 4, rewind, verify rows and rollback with
+oracle drafts, full pool) all pass bit for bit as before (the 1-row against 2+-row noise vs the T=1 straight runs is 0.55-0.61 worst row, as before); image cases
+one and two through the engine's own rope_delta and snapshot: KL 0.048 / 0.040 (one, oracle / eklow rows; 15/16 both) and 0.440 / 0.485 (two, 14/16 both),
+the snapshot-rewind-regenerate check bit for bit (the numbers moved a little from the pre-merge 0.050 / 0.051 / 0.619 / 0.535 with the V fp16 format); MTP: `check` 69/74
+argmax against the host reference (worst rel 0.15, mean 0.021), `accept` on gsm8k-00..02 and house-01 at k = 1 / 2 / 3: 1.92 / 2.50 / 2.70 tokens a verify
+(gsm8k k=3 2.85 / 2.84 / 2.82 against MTP's own 2.80 / 2.84 / 2.82; house-01 2.42 against 2.45), 36.1 / 37.4 / 34.7 tokens a second.
