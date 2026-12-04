@@ -138,6 +138,13 @@ class Qsa final : public Extras {
       if (!sel_all_ || !nsel_all_ || !ts_all_ || !tc_all_) throw std::runtime_error("qwen4 qsa extras: out of device memory for the windowed prefill");
     }
     if (!stage_) throw std::runtime_error("qwen4 qsa extras: out of device memory for the prefill stage");
+    overlap_ = c.overlap_stage || std::getenv("EKLOW_QSA_OVERLAP") != nullptr;
+    if (overlap_) {
+      uint8_t* s2 = sycl::malloc_device<uint8_t>(size_t(stage_blocks_) * kPageBytes, q);
+      if (!s2) throw std::runtime_error("qwen4 qsa extras: out of device memory for the second stage");
+      bufs_[0] = stage_, bufs_[1] = s2;
+      q2_ = std::make_unique<sycl::queue>(q.get_context(), q.get_device(), sycl::property_list{sycl::property::queue::in_order{}});
+    }
     {  // what the extras hold on the card, and in pinned host memory
       const double MiB = 1048576.0;
       const double nl = double(layers_.size());
@@ -173,6 +180,7 @@ class Qsa final : public Extras {
     for (void* p : owned_) sycl::free(p, q_);
     free_attn_scratch(q_, asx_);
     sycl::free(sel_, q_), sycl::free(nsel_, q_), sycl::free(ts_, q_), sycl::free(tc_, q_), sycl::free(slots_, q_), sycl::free(tslot_, q_), sycl::free(miss_, q_), sycl::free(stage_, q_);
+    if (bufs_[1]) sycl::free(bufs_[1], q_);
     for (int32_t* p : {sel_all_, nsel_all_, ts_all_, tc_all_}) if (p) sycl::free(p, q_);
   }
 
@@ -418,9 +426,34 @@ class Qsa final : public Extras {
         const int64_t total_blocks = (pos0 + ch.n + kBlock - 1) / kBlock;
         const bool windowed = total_blocks > stage_blocks_;
         const int64_t before = (pos0 + kBlock - 1) / kBlock;
-        if (!windowed && before > 0) stage_from_host(q, stage_, ptab, before, L.host);
+        uint8_t* stg = stage_;
+        int sbuf = 0;
+        if (!windowed && overlap_ && before > 0) {
+          // the stage of the layer before this one's attend came in on the second queue, into the buffer the previous layer was not using
+          if (pf_layer_ == layer && pf_slot_ == ch.slot && pf_before_ == before) {
+            sbuf = pf_buf_;
+            q.ext_oneapi_submit_barrier({ready_ev_});
+          } else {
+            q2_->wait();
+            sbuf = cur_buf_ ^ 1;
+            stage_from_host(q, bufs_[sbuf], ptab, before, L.host);
+          }
+          pf_layer_ = -1;
+          cur_buf_ = sbuf;
+          stg = bufs_[sbuf];
+          const int nl = it->second + 1;
+          if (nl < n_trunk_) {  // the next trunk layer's, on the other buffer once its last reader (the previous layer's attend) is done
+            const int ob = sbuf ^ 1;
+            if (free_valid_[ob]) q2_->ext_oneapi_submit_barrier({free_ev_[ob]});
+            stage_from_host(*q2_, bufs_[ob], ptab, before, layers_[size_t(nl)].host);
+            ready_ev_ = q2_->ext_oneapi_submit_barrier();
+            pf_layer_ = layers_[size_t(nl)].layer, pf_slot_ = ch.slot, pf_before_ = before, pf_buf_ = ob;
+          }
+        } else if (!windowed && before > 0) {
+          stage_from_host(q, stage_, ptab, before, L.host);
+        }
         const RPos rp{rows.rpos_dev + ch.row0, rows.n};
-        prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{windowed ? nullptr : stage_, nullptr}, qo, go, rp, qb_ + ch.row0 * 4096, 9216, 9216);
+        prep(q, L.w, rope_, qf, kk, vv, pos0, int(ch.n), ptab, L.host, Mirror{windowed ? nullptr : stg, nullptr}, qo, go, rp, qb_ + ch.row0 * 4096, 9216, 9216);
         idx_pool(q, L.w, rope_, kraw_ + ch.row0 * 128, pos0, int(ch.n), ptab, idx, rp);
         keep_raw_keys(L, ch, rows);
         const int64_t sst = (pos0 + ch.n) / kBlock + 8;  // a scores row as long as the context at the chunk's end; the batch as many rows as the scores buffer holds
@@ -441,7 +474,7 @@ class Qsa final : public Extras {
           select(q, scores_, sst, pos0 + b0, nb, selp, nselp);
           if (!windowed) {
             Picks pk{selp, kTop, nselp, tsp, tcp};
-            attend(q, stage_, qo ? qo + b0 * 4096 : nullptr, go ? go + b0 * 4096 : qf + b0 * 9216 + 256, pk, nb, asx_, out + b0 * 4096, qb_ + (ch.row0 + b0) * 4096,
+            attend(q, stg, qo ? qo + b0 * 4096 : nullptr, go ? go + b0 * 4096 : qf + b0 * 9216 + 256, pk, nb, asx_, out + b0 * 4096, qb_ + (ch.row0 + b0) * 4096,
                    int(std::min<int64_t>(kTop, (pos0 + b0 + nb) / kBlock)), go ? kHeads * kDim : 9216, go ? kDim : 512);
             stage_hook(q, layer, ch.slot, pos0 + b0, nb, qo ? qo + b0 * 4096 : nullptr, out + b0 * 4096);
           }
@@ -465,6 +498,7 @@ class Qsa final : public Extras {
           }
           stage_hook(q, layer, ch.slot, pos0, int(ch.n), qo, out);
         }
+        if (overlap_ && !windowed && before > 0) free_ev_[sbuf] = q.ext_oneapi_submit_barrier(), free_valid_[sbuf] = true;
       }
     }
   }
@@ -551,6 +585,14 @@ class Qsa final : public Extras {
   struct HostStat { long calls = 0, kernels = 0; double us = 0; } host_stats_[10];
   int32_t *sel_, *nsel_, *ts_, *tc_, *slots_, *tslot_, *miss_;
   uint8_t* stage_;
+  // the overlapped staging (EKLOW_QSA_OVERLAP=1 or QsaConfig::overlap_stage): a second stage buffer and queue; layer L + 1's K/V come in while layer L's other work runs
+  bool overlap_ = false;
+  std::unique_ptr<sycl::queue> q2_;
+  uint8_t* bufs_[2] = {nullptr, nullptr};
+  sycl::event free_ev_[2], ready_ev_;
+  bool free_valid_[2] = {false, false};
+  int cur_buf_ = 0, pf_buf_ = 0, pf_layer_ = -1, pf_slot_ = -1;
+  int64_t pf_before_ = -1;
   int64_t stage_blocks_ = 0;
   int32_t *sel_all_ = nullptr, *nsel_all_ = nullptr, *ts_all_ = nullptr, *tc_all_ = nullptr;
   float *cm_ = nullptr, *cl_ = nullptr;
