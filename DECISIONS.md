@@ -5549,3 +5549,16 @@ got through 23 episodes of set 1: **23 of 23 pass, no failed request**; episodes
 35-60 s, and so is every later turn that parts from the slot's sequence). The session's timeout then stopped the server (the harness recorded errors for the
 episodes it was in; resuming with the same `--out` redoes them). The full gate (set 1 x 6, then all moments x 6, target 109/126) waits for q3's snapshots
 (without them ~6 sessions of 45 minutes) and qsa-acc.
+
+## 2026-12-04 — Qwen 4 packaging (nix/, data/)
+
+- `data/qwen4-35b-a3b-experts.json`: the real-traffic routing profile (llama.cpp 59b71652 top-8 over 31 real conversations: 28,672 prompt rows and 7,905 sampled decode steps; its
+  `source` line says so), installed to `share/eklow/` with the profile of Inkling.
+- `nix/models.nix`: `qwen4-35b-a3b` (one directory of symlinks to both UD-Q4_K_M shards, which is how a split GGUF's first shard finds the second in the store; the module is given
+  `${qwen4-35b-a3b}/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`), `qwen4-35b-a3b-shard1/2` and `qwen4-35b-a3b-mmproj`, pinned to unsloth/Qwen4-35B-A3B-GGUF at `85a51187` (history
+  squashed 2026-12-04; the old `742bc191` bytes are the same), the hashes the lead gave, which match the copies on fiona. Seed the store with `nix-store --add-fixed sha256 FILE` (curl crawls).
+- `nix/module.nix`: `kvPool` (`--kv-pool`), the model and profile descriptions name Qwen 4. `CMakeLists.txt` installs the profile and `eklow-chat-qwen4`, `eklow-parse-qwen4`,
+  `eklow-grammar-test-qwen4`, `eklow-engine-run-qwen4` (`eklow-server` was installed already).
+- Checked on fiona: `nix build path:.#default path:.#qwen4-35b-a3b path:.#qwen4-35b-a3b-mmproj` builds; a NixOS evaluation of an instance with `kvPool = 300000`, the profile and the
+  first shard gives `eklow-server --model .../Qwen4-...-00001-of-00002.gguf --alias qwen4-35b-a3b --host 127.0.0.1 --port 8081 --slots 2 --kv-pool 300000 --expert-profile .../qwen4-35b-a3b-experts.json --embed-model ...`.
+  Not run: the packaged server on the card (the test server ran from the build tree).
