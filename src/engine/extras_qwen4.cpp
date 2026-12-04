@@ -94,9 +94,9 @@ void KernelExtras::ple(sycl::queue& q, int layer, const Rows& rows, float* x) {
     }
     std::vector<int64_t> ids(size_t(c.n * pp_.n_heads));
     model::ple_rows(pp_, rows.token.data() + c.row0, c.n, hist.data(), ids.data());
-    table_->gather(ids.data(), int64_t(ids.size()), emb_host_);
-    q.memcpy(emb_dev_, emb_host_, size_t(c.n) * ple::kInDim * sizeof(float));
-    ple::forward(q, pw_, pstate_[size_t(c.slot)], emb_dev_, x + c.row0 * ple::kDim, c.n, pscratch_);
+    table_->gather(ids.data(), int64_t(ids.size()), emb_host_ + c.row0 * ple::kInDim);
+    q.memcpy(emb_dev_ + c.row0 * ple::kInDim, emb_host_ + c.row0 * ple::kInDim, size_t(c.n) * ple::kInDim * sizeof(float));
+    ple::forward(q, pw_, pstate_[size_t(c.slot)], emb_dev_ + c.row0 * ple::kInDim, x + c.row0 * ple::kDim, c.n, pscratch_);
     if (c.verify) {
       q.memcpy(vnorm_[size_t(c.slot)], pscratch_.normed, size_t(c.n) * 8192 * 4);
       vstart_[size_t(c.slot)] = c.start_pos;
