@@ -254,6 +254,15 @@ struct Gemm16Kernel {
   int32_t kb, ng, m, n;
   sycl::half* glu = nullptr;  // GeGLU epilogue: fp16 activations of width n/2 instead of out
   bool silu = false;  // the GLU epilogue's activation: silu(gate) * up instead of gelu_tanh(gate) * up
+  // hc's mix epilogue (hcmixed set): the weight is the up matrix, 4 streams x S features (rows [stream][feature]); the work-group's column
+  // groups are remapped so that a thread's four column tiles are one 8-feature group of the four streams, and the epilogue is
+  //   mixed[row][f] = 0.25 sum_s x[row][s][f] inv[row][s] gamma[s][f] sigmoid(acc_s[f])
+  // (x [m][n] fp32, inv [m][4], gamma [n]) instead of storing the gates.
+  const float* hx = nullptr;
+  const float* hinv = nullptr;
+  const float* hgamma = nullptr;
+  float* hmixed = nullptr;
+  const sycl::half* hxn = nullptr;  // when set: the normed streams as pack_x's fp16 tiles (K 4 S) instead of x, inv and gamma (a thirdless read)
 
   void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
     constexpr uint32_t kTable = F == WeightFormat::IQ4_XS ? fmt::kIqTableBytes : 0;  // IQ4_XS: its byte-pair table after the two buffers
@@ -276,7 +285,8 @@ struct Gemm16Kernel {
     auto load = [&](int b) SYCL_ESIMD_FUNCTION {
 #pragma unroll
       for (int i = 0; i < BP; ++i) {
-        const int p = tid + i * NT, g = tn * BT + p / 2, h = p % 2;
+        const int p = tid + i * NT, h = p % 2, jj = p / 2;
+        const int g = hmixed ? (jj % 4) * (ng / 4) + tn * WN + jj / 4 : tn * BT + jj;  // hc: tile c of thread wj = stream c, feature group tn WN + wj
         if (p >= kBPieces) break;
         D[i] = esimd::block_load<uint32_t, DW>(reinterpret_cast<const uint32_t*>(bt + tile_at(b, g, kb) * (8 * DW) + h * (4 * DW)));
         if constexpr (kNew)
@@ -371,6 +381,33 @@ struct Gemm16Kernel {
       for (int i = 0; i < 8; ++i) {
         const int row = (row_tile0 + r) * 8 + i;
         if (row >= m) continue;
+        if (hmixed) {
+          const int S = n / 4, f0 = (tn * WN + wj) * 8;
+          if (hxn) {
+            const int64_t khx = n / 16;  // K16 pieces of a row of the tiles (K = 4 S = n)
+            esimd::simd<float, 8> o = 0;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+              const int64_t k = int64_t(c) * S + f0;
+              const esimd::simd<float, 8> xv = esimd::block_load<sycl::half, 8>(hxn + ((int64_t(row) / 8) * khx + k / 16) * 128 + (row % 8) * 16 + k % 16);
+              const esimd::simd<float, 8> g = acc[r][c].template select<8, 1>(i * 8);
+              o += xv * (1.0f / (1.0f + esimd::exp(-g)));
+            }
+            esimd::block_store<float, 8>(hmixed + int64_t(row) * S + f0, o * 0.25f);
+            continue;
+          }
+          const esimd::simd<float, 4> iv4 = esimd::block_load<float, 4>(hinv + int64_t(row) * 4);
+          esimd::simd<float, 8> o = 0;
+#pragma unroll
+          for (int c = 0; c < 4; ++c) {
+            const esimd::simd<float, 8> xv = esimd::block_load<float, 8>(hx + int64_t(row) * n + c * S + f0);
+            const esimd::simd<float, 8> gm = esimd::block_load<float, 8>(hgamma + c * S + f0);
+            const esimd::simd<float, 8> g = acc[r][c].template select<8, 1>(i * 8);
+            o += xv * iv4[c] * gm * (1.0f / (1.0f + esimd::exp(-g)));
+          }
+          esimd::block_store<float, 8>(hmixed + int64_t(row) * S + f0, o * 0.25f);
+          continue;
+        }
         if (glu) {
           // Column tiles 0 and 2 are gate, 1 and 3 the matching up (an interleaved repack).
 #pragma unroll
@@ -397,7 +434,7 @@ struct Gemm16Kernel {
 };
 
 template <WeightFormat F>
-void gemm16_f(sycl::queue& q, const Activations& a, const Weight& w, float* out, sycl::half* glu, bool silu) {
+void gemm16_f(sycl::queue& q, const Activations& a, const Weight& w, float* out, sycl::half* glu, bool silu, const HcMixArgs* hc = nullptr) {
   // At 1,024 rows the 256 x 128 tile leaves the narrow matrices (N 3,840) with 4 x 30
   // work-groups, under two waves of the 64 the card holds at once; the 128 x 128 tile doubles
   // the groups with the same per-thread work.
@@ -407,6 +444,8 @@ void gemm16_f(sycl::queue& q, const Activations& a, const Weight& w, float* out,
     if (a.m_pad % (16 * WM) || w.n % (32 * WN)) throw std::runtime_error("xmx: fp16 GEMM tile does not divide the problem");
     Gemm16Kernel<WM, WN, F> k{a.h, w.tiles, w.scales, out, int32_t(a.k / 32), int32_t(w.n / 8), int32_t(a.m), int32_t(w.n), glu};
     k.silu = silu;
+    if (hc) k.hx = hc->x, k.hinv = hc->inv, k.hgamma = hc->gamma, k.hmixed = hc->mixed, k.hxn = hc->xn;
+    if (hc) k.hx = hc->x, k.hinv = hc->inv, k.hgamma = hc->gamma, k.hmixed = hc->mixed, k.hxn = hc->xn;
     q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(a.m_pad / 16), size_t(w.n / 32)), sycl::range<2>(WM, WN)), k);
     return;
   }
@@ -414,7 +453,13 @@ void gemm16_f(sycl::queue& q, const Activations& a, const Weight& w, float* out,
   if (a.m_pad % (16 * WM) || w.n % (32 * WN)) throw std::runtime_error("xmx: fp16 GEMM tile does not divide the problem");
   Gemm16Kernel<WM, WN, F> k{a.h, w.tiles, w.scales, out, int32_t(a.k / 32), int32_t(w.n / 8), int32_t(a.m), int32_t(w.n), glu};
   k.silu = silu;
+  if (hc) k.hx = hc->x, k.hinv = hc->inv, k.hgamma = hc->gamma, k.hmixed = hc->mixed, k.hxn = hc->xn;
   q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(a.m_pad / 16), size_t(w.n / 32)), sycl::range<2>(WM, WN)), k);
+}
+
+// hc's mix: the up matrix (Q8_0I, fp16 activations) with the gate, sigmoid, product and mean over the streams as the epilogue.
+void gemm16_hcmix(sycl::queue& q, const Activations& a, const Weight& w, const HcMixArgs& hc) {
+  gemm16_f<WeightFormat::Q8_0I>(q, a, w, nullptr, nullptr, false, &hc);
 }
 
 void gemm16(sycl::queue& q, const Activations& a, const Weight& w, float* out, sycl::half* glu = nullptr, bool silu = false) {
@@ -630,6 +675,11 @@ void matmul(sycl::queue& q, const Activations& a, const Weight& w, float* out) {
   else gemv_d<4>(T, q, a, w, out);
 }
 
+void matmul_hcmix(sycl::queue& q, const Activations& a, const Weight& w, const HcMixArgs& hc) {
+  if (!a.fp16 || a.k != w.k || w.format != WeightFormat::Q8_0I) throw std::runtime_error("xmx: hc mix epilogue needs fp16 activations and a Q8_0I weight");
+  gemm16_hcmix(q, a, w, hc);
+}
+
 void matmul_geglu(sycl::queue& q, const Activations& a, const Weight& w, Activations& out, float* scratch, Glu act) {
   const int64_t m = a.m, n = w.n / 2;
   // A work-group of 8 work-items covers 64 output columns; the shuffles below only combine the 4
@@ -673,5 +723,68 @@ void geglu_quant(sycl::queue& q, const float* scratch, int64_t m, int64_t n, Act
 }
 
 }  // namespace
+
+}  // namespace eklow::xmx
+
+// ---- fp32 matrices on the matrix units: fp16 hi/lo split of both operands ----------------------------------------------------------------
+
+namespace eklow::xmx {
+
+F32Split alloc_f32_split(sycl::queue& q, int64_t max_rows, int64_t n, int64_t k) {
+  if (n % 128 || k % 32) throw std::runtime_error("xmx: f32 split shape (N a multiple of 128, K of 32)");
+  F32Split s;
+  s.n = n;
+  s.k = k;
+  s.w = Weight{3 * k, n, nullptr, nullptr, WeightFormat::F16};
+  s.w.tiles = sycl::malloc_device<uint8_t>(size_t(n / 8 * (3 * k / 32) * 512), q);
+  s.a.k = 3 * k;
+  s.a.capacity = (max_rows + 255) / 256 * 256 * 3 * k;
+  s.a.h = sycl::malloc_device<sycl::half>(size_t(s.a.capacity), q);
+  if (!s.w.tiles || !s.a.h) throw std::runtime_error("xmx: out of device memory for the f32 split");
+  return s;
+}
+
+void free_f32_split(sycl::queue& q, F32Split& s) {
+  if (s.w.tiles) sycl::free(s.w.tiles, q);
+  if (s.a.h) sycl::free(s.a.h, q);
+  s = F32Split{};
+}
+
+// out[m][n] = x[m][k] . w[n][k]^T in about 22 bits of each operand: with x = xh + xl, w = wh + wl (fp16 high part and fp16 rounding of the rest) the
+// products xh wh + xl wh + xh wl, as one fp16 GEMM over K' = 3 K ([xh | xl | xh] against [wh | wh | wl]), fp32 accumulation. The weight's tiles are
+// rebuilt on every call (n x 3k halves, a few us) so that no layer keeps a copy.
+void matmul_f32_split(sycl::queue& q, F32Split& s, const float* w, const float* x, int64_t m, float* out) {
+  const int64_t n = s.n, k = s.k, kb = 3 * k / 32, kh = 3 * k / 16;
+  uint8_t* tiles = s.w.tiles;
+  q.parallel_for(sycl::range<3>(size_t(n / 8), size_t(k / 32), 8), [=](sycl::id<3> id) {
+    const int64_t g = int64_t(id[0]), b = int64_t(id[1]), c = int64_t(id[2]);
+    const float* row = w + (g * 8 + c) * k + b * 32;
+    for (int part = 0; part < 3; ++part) {
+      sycl::half* t = reinterpret_cast<sycl::half*>(tiles + tile_at(part * (k / 32) + b, g, kb) * 512);
+      for (int kk = 0; kk < 32; ++kk) {
+        const float v = row[kk];
+        const sycl::half hi = sycl::half(v);
+        t[(kk / 16) * 128 + vnni(kk % 16, c)] = part == 2 ? sycl::half(v - float(hi)) : hi;
+      }
+    }
+  });
+  set_rows(s.a, m, 3 * k, true);
+  sycl::half* ah = s.a.h;
+  q.parallel_for(sycl::range<2>(size_t(s.a.m_pad), size_t(k / 16)), [=](sycl::id<2> id) {
+    const int64_t r = int64_t(id[0]), c = int64_t(id[1]);
+    sycl::half hi[16], lo[16];
+    for (int j = 0; j < 16; ++j) {
+      const float v = r < m ? x[r * k + c * 16 + j] : 0.0f;
+      hi[j] = sycl::half(v);
+      lo[j] = sycl::half(v - float(hi[j]));
+    }
+    for (int part = 0; part < 3; ++part) {
+      sycl::half* dst = ah + ((r / 8) * kh + part * (k / 16) + c) * 128 + (r % 8) * 16;
+      const sycl::half* src = part == 1 ? lo : hi;
+      for (int j = 0; j < 16; ++j) dst[j] = src[j];
+    }
+  });
+  gemm16_f<WeightFormat::F16>(q, s.a, s.w, out, nullptr, false);
+}
 
 }  // namespace eklow::xmx

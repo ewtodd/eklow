@@ -28,6 +28,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace eklow::moe {
 
@@ -353,6 +354,18 @@ struct Dec<Format::IQ4_XS> {
     p.c = esimd::block_load<uint8_t, 64>(rec + 32 + 64 * h);
   }
   SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> dequant(Pc& p, uint32_t tab) { return core(p.s, p.c, tab); }
+  // The same with the table in global memory (the GEMM: 512 B of shared local memory more a work-group cost it one of the four
+  // work-groups an Xe-core holds, 33,280 B x 4 > 128 KB); the 512 B stay in L1.
+  SYCL_ESIMD_FUNCTION static esimd::simd<sycl::half, 128> dequant_g(Pc& p, const uint16_t* gtab) {
+    esimd::simd<sycl::half, 8> ds = p.s.template bit_cast_view<sycl::half>();
+    esimd::simd<uint32_t, 64> off = esimd::simd<uint32_t, 64>(p.c) << 1;
+    esimd::simd<uint16_t, 64> w16;
+    w16.template select<32, 1>(0) = esimd::gather<uint16_t, 32>(gtab, off.template select<32, 1>(0));
+    w16.template select<32, 1>(32) = esimd::gather<uint16_t, 32>(gtab, off.template select<32, 1>(32));
+    esimd::simd<int8_t, 128> q8 = w16.template bit_cast_view<int8_t>();
+    esimd::simd<sycl::half, 128> w = q8;
+    return w * vnni_cols(ds);
+  }
 };
 
 template <Format F>
@@ -382,7 +395,9 @@ SYCL_ESIMD_FUNCTION inline esimd::simd<float, 8> situ8(esimd::simd<float, 8> g, 
 //   tl[0] = number of tiles, tl[1] = rows used (segments start at multiples of 8); from tl[4], four ints a tile: expert,
 //   first row, rows holding pairs. An expert's pairs fill its segment in token order (stable, so results do not depend on
 //   scheduling); a segment is cut into tiles of T rows. rop[p] = pair p's row.
-void group(sycl::queue& q, const int32_t* ids, const int32_t* slot_of, int64_t P, int64_t E, int T, int32_t* tl, int32_t* rop) {
+void group(sycl::queue& q, const int32_t* ids, const int32_t* slot_of, int64_t P, int64_t E, int T, int32_t* tl, int32_t* rop, int32_t* src = nullptr, int n_used = 1, bool classes = false) {
+  // classes (T = 128): the tiles come in two runs, tiles of more than 64 rows first (tl[2] of them), then the tails of up to 64 rows (tl[3]),
+  // which the GEMM runs as tiles of 64 rows (a tile costs ~3.6 us of dequantization and 0.1 us a row)
   // 128 items: item i counts the pairs of its contiguous chunk per expert (hist[i][e], 16 bits), item e then turns column e of the
   // table into the chunks' starts within expert e and the expert's count, one item lays out the segments and tiles, and item i
   // places its chunk's pairs: stable, deterministic, no atomics. The table holds 128 experts at a time (up to kMaxExperts experts,
@@ -409,18 +424,34 @@ void group(sycl::queue& q, const int32_t* ids, const int32_t* slot_of, int64_t P
         sycl::group_barrier(it.get_group());
       }
       if (lid == 0) {
-        int nt = 0, row = 0;
+        int nt = 0, row = 0, n_big = 0;
         for (int e = 0; e < e_n; ++e) {
           const int c = cnt[e];
           start[e] = row;
-          for (int t0 = 0; t0 < c; t0 += T) {
-            tl[4 + 4 * nt] = e;
-            tl[5 + 4 * nt] = row + t0;
-            tl[6 + 4 * nt] = sycl::min(T, c - t0);
-            ++nt;
-          }
+          if (!classes)
+            for (int t0 = 0; t0 < c; t0 += T) {
+              tl[4 + 4 * nt] = e;
+              tl[5 + 4 * nt] = row + t0;
+              tl[6 + 4 * nt] = sycl::min(T, c - t0);
+              ++nt;
+            }
           row += (c + 7) / 8 * 8;
         }
+        if (classes)
+          for (int pass = 0; pass < 2; ++pass) {
+            for (int e = 0; e < e_n; ++e)
+              for (int t0 = 0; t0 < cnt[e]; t0 += T) {
+                const int v = sycl::min(T, cnt[e] - t0);
+                if ((v > T / 2 ? 0 : 1) != pass) continue;
+                tl[4 + 4 * nt] = e;
+                tl[5 + 4 * nt] = start[e] + t0;
+                tl[6 + 4 * nt] = v;
+                ++nt;
+              }
+            if (pass == 0) n_big = nt;
+          }
+        tl[2] = n_big;
+        tl[3] = nt - n_big;
         // no tiles: a tile of no rows at index 0, which the GEMM's work-groups fall back on (Gemm: "the last tile")
         if (nt == 0) tl[4] = tl[5] = tl[6] = 0;
         tl[0] = nt;
@@ -449,6 +480,7 @@ void group(sycl::queue& q, const int32_t* ids, const int32_t* slot_of, int64_t P
           const int ee = slot_of ? slot_of[ids[p]] : ids[p], e = ee - base;
           if (e < 0 || e >= kExperts) continue;
           rop[p] = start[ee] + int(hist[lid * kExperts + e]);
+          if (src) src[rop[p]] = p / n_used;  // the row's token (the fused gather)
           hist[lid * kExperts + e] += 1;
         }
         sycl::group_barrier(it.get_group());
@@ -523,6 +555,18 @@ struct Gather {
 #pragma unroll
     for (int i = 0; i < 4; ++i)
       esimd::block_store<sycl::half, 16>(a + act16_index(row, (j * 4 + i) * 16, kh), hv.template select<16, 1>(i * 16));
+  }
+};
+
+// x (fp32 token rows) as fp16 rows, the fused-gather GEMM's operand.
+struct CastRows {
+  const float* x;
+  sycl::half* o;
+  int32_t n;
+  void operator()(sycl::id<2> id) const SYCL_ESIMD_KERNEL {
+    const int64_t t = int64_t(id[0]), j = int64_t(id[1]);
+    esimd::simd<float, 128> v = esimd::block_load<float, 128>(x + t * n + j * 128);
+    esimd::block_store<sycl::half, 128>(o + t * n + j * 128, esimd::simd<sycl::half, 128>(v));
   }
 };
 
@@ -725,6 +769,8 @@ struct Gemm {
   static constexpr int kBPieces = BT * KS, kAPieces = AT * KS;
   static constexpr int BP = kBPieces / NT, AP = kAPieces / NT;  // pieces a thread dequantizes / copies a step
   static constexpr uint32_t kBBuf = kBPieces * 256, kBuf = kBBuf + kAPieces * 256;
+  static constexpr bool kGT = F == Format::IQ4_XS;  // its table in global memory (gtab)
+  static constexpr uint32_t kTab = kGT ? 0 : table_bytes<F>();
   static_assert(kBPieces % NT == 0 && kAPieces % NT == 0, "the pieces of a step split evenly over the threads");
   static_assert(2 * kBuf <= 65536, "two buffers in a work-group's shared memory");
   const sycl::half* a;
@@ -736,18 +782,41 @@ struct Gemm {
   sycl::half* out_y;
   int32_t kst, n_out, n_ff;
   float beta, lb;
+  // GU with `src`: the A operand is gathered from the fp16 token rows `x16` ([token][k]) through src (sorted row -> token)
+  // instead of the sorted act16 copy `a` that the Gather kernel writes.
+  const sycl::half* x16 = nullptr;
+  const int32_t* src = nullptr;
+  int32_t ntok = 0;
+  const uint16_t* gtab = nullptr;  // IQ4_XS: the table in global memory (no shared local memory for it), when set
+  int32_t tbase = 0, tcount = 1;   // the tiles tbase .. tbase + tcount - 1 of the list (the grid has tcount tile rows)
 
   void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
-    esimd::slm_init<2 * kBuf + table_bytes<F>()>();
+    esimd::slm_init<2 * kBuf + kTab>();
     const int tid = int(it.get_local_linear_id()), wi = tid / WN, wj = tid % WN;
     const int tm = int(it.get_group(0)), tn = int(it.get_group(1));
-    const int last = tl[0] - 1, t = tm > last ? (last > 0 ? last : 0) : tm;  // past the list: the last tile again
+    const int last = tcount - 1, t = tbase + (tm > last ? (last > 0 ? last : 0) : tm);  // past the list: the last tile again
     const int e = tl[4 + 4 * t], row0 = tl[5 + 4 * t], valid = tl[6 + 4 * t];
     const int nst = int(kst) * SPR, kh = 4 * int(kst);
     const uint8_t* eb = data + uint64_t(e) * expert_bytes;
     constexpr uint32_t tab = 2 * kBuf;
     typename Dec<F>::Pc R[BP];
     esimd::simd<sycl::half, 128> Araw[AP];
+    // gathered A (GU with src): the token rows of this thread's activation pieces, as element offsets into x16
+    // (one 64-bit gather of 32 lanes a piece: lane 4 j + c is bytes 8 c .. 8 c + 7 of row j's 32 bytes)
+    esimd::simd<uint32_t, 32> lane_off[AP];
+    if constexpr (GU) {
+      if (src) {
+#pragma unroll
+        for (int i = 0; i < AP; ++i) {
+          esimd::simd<uint32_t, 8> tk = esimd::block_load<uint32_t, 8>(reinterpret_cast<const uint32_t*>(src) + row0 + ((tid + i * NT) / KS) * 8);
+          tk = esimd::min<uint32_t>(tk, uint32_t(ntok - 1));
+#pragma unroll
+          for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) lane_off[i][j * 4 + c] = tk[j] * uint32_t(kh) * 32u + uint32_t(c) * 8u;
+        }
+      }
+    }
     // step s: thread t dequantizes pieces t + i NT, column group p / KS of the work-group, K16 piece (s % SPR) KS + p % KS
     // of record s / SPR, and copies activation pieces t + i NT (8-row tile p / KS, the same K16 pieces)
     auto load = [&](int s) SYCL_ESIMD_FUNCTION {
@@ -760,12 +829,22 @@ struct Gemm {
 #pragma unroll
       for (int i = 0; i < AP; ++i) {
         const int p = tid + i * NT;
+        if constexpr (GU) {
+          if (src) {
+            esimd::simd<uint64_t, 32> g8 = esimd::gather<uint64_t, 32>(reinterpret_cast<const uint64_t*>(x16), lane_off[i] + uint32_t(4 * rb + hb + p % KS) * 32u);
+            Araw[i] = g8.template bit_cast_view<sycl::half>();
+            continue;
+          }
+        }
         Araw[i] = esimd::block_load<sycl::half, 128>(a + (int64_t(row0 / 8 + p / KS) * kh + 4 * rb + hb + p % KS) * 128);
       }
     };
     auto store = [&](uint32_t buf) SYCL_ESIMD_FUNCTION {
 #pragma unroll
-      for (int i = 0; i < BP; ++i) esimd::slm_block_store<sycl::half, 128>(buf + (tid + i * NT) * 256, Dec<F>::dequant(R[i], tab));
+      for (int i = 0; i < BP; ++i) {
+        if constexpr (kGT) esimd::slm_block_store<sycl::half, 128>(buf + (tid + i * NT) * 256, Dec<F>::dequant_g(R[i], gtab));
+        else esimd::slm_block_store<sycl::half, 128>(buf + (tid + i * NT) * 256, Dec<F>::dequant(R[i], tab));
+      }
 #pragma unroll
       for (int i = 0; i < AP; ++i) esimd::slm_block_store<sycl::half, 128>(buf + kBBuf + (tid + i * NT) * 256, Araw[i]);
     };
@@ -774,7 +853,7 @@ struct Gemm {
     for (int r = 0; r < 2; ++r)
 #pragma unroll
       for (int c = 0; c < 4; ++c) acc[r][c] = 0;
-    if constexpr (table_bytes<F>() > 0) {
+    if constexpr (kTab > 0) {
       Dec<F>::fill(tid, NT, tab);
       esimd::barrier();
     }
@@ -849,11 +928,11 @@ inline void put_half(uint8_t* p, sycl::half h) {
 }
 
 template <Format F>
-inline void build_record(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o);
+inline void build_record(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0 = 0, int n1 = 8);
 
 template <>
-inline void build_record<Format::NVFP4>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
-  for (int n = 0; n < 8; ++n) {
+inline void build_record<Format::NVFP4>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
+  for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(s) * 36;
     for (int h = 0; h < 4; ++h) {
       o[h * 8 + n] = blk[h] == 0x7f ? 0 : blk[h];
@@ -877,8 +956,8 @@ inline void build_record<Format::NVFP4>(const uint8_t* raw, uint64_t row_bytes, 
 }
 
 template <>
-inline void build_record<Format::Q8_0>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
-  for (int n = 0; n < 8; ++n)
+inline void build_record<Format::Q8_0>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
+  for (int n = n0; n < n1; ++n)
     for (int bb = 0; bb < 2; ++bb) {
       const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(2 * s + bb) * 34;
       o[(bb * 8 + n) * 2] = blk[0];
@@ -890,9 +969,9 @@ inline void build_record<Format::Q8_0>(const uint8_t* raw, uint64_t row_bytes, i
 }
 
 template <>
-inline void build_record<Format::Q5_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
+inline void build_record<Format::Q5_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
   const int sbk = s / 4, j64 = s % 4;
-  for (int n = 0; n < 8; ++n) {
+  for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 176;
     const float d = float(half_of(blk)), dmin = float(half_of(blk + 2));
     const uint8_t *sc = blk + 4, *qh = blk + 16, *qs = blk + 48;
@@ -935,9 +1014,9 @@ inline void scale_min_k4(int j, const uint8_t* sc, int& scv, int& mv) {
 }
 
 template <>
-inline void build_record<Format::Q4_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
+inline void build_record<Format::Q4_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
   const int sbk = s / 4, j64 = s % 4;
-  for (int n = 0; n < 8; ++n) {
+  for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 144;
     const float d = float(half_of(blk)), dmin = float(half_of(blk + 2));
     const uint8_t *sc = blk + 4, *qs = blk + 16;
@@ -968,9 +1047,9 @@ inline int q6_code(const uint8_t* blk, int v) {
 }
 
 template <>
-inline void build_record<Format::Q6_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
+inline void build_record<Format::Q6_K>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
   const int sbk = s / 4, j64 = s % 4;
-  for (int n = 0; n < 8; ++n) {
+  for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 210;
     const float d = float(half_of(blk + 208));
     const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
@@ -993,9 +1072,9 @@ inline void build_record<Format::Q6_K>(const uint8_t* raw, uint64_t row_bytes, i
 }
 
 template <>
-inline void build_record<Format::IQ4_XS>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o) {
+inline void build_record<Format::IQ4_XS>(const uint8_t* raw, uint64_t row_bytes, int64_t row0, int s, uint8_t* o, int n0, int n1) {
   const int sbk = s / 4, j64 = s % 4;
-  for (int n = 0; n < 8; ++n) {
+  for (int n = n0; n < n1; ++n) {
     const uint8_t* blk = raw + uint64_t(row0 + n) * row_bytes + uint64_t(sbk) * 136;
     const float d = float(half_of(blk));
     const uint16_t sh = uint16_t(blk[2] | (blk[3] << 8));
@@ -1019,9 +1098,20 @@ inline void build_record<Format::IQ4_XS>(const uint8_t* raw, uint64_t row_bytes,
 // `count` experts from raw (device, expert x at raw + x * raw_stride) into dst (expert x at dst + x * dst_stride).
 template <Format F>
 void repack_group(sycl::queue& q, const uint8_t* raw, uint64_t raw_stride, uint64_t row_bytes, int64_t k, int64_t n, int cg,
-                  bool interleave, uint8_t* dst, uint64_t dst_stride, int count) {
+                  bool interleave, uint8_t* dst, uint64_t dst_stride, int count, bool by_n = false) {
   const int kst = int(k / kStepK), nrec = int(n / 8) * kst, n_i = int(n);
   constexpr int REC = Fd<F>::REC;
+  if (by_n) {
+    // a work-item a record and output column (the columns write disjoint bytes of the record): the destination is cleared first
+    q.memset(dst, 0, size_t(count) * dst_stride);
+    q.parallel_for(sycl::range<2>(size_t(count), size_t(nrec) * 8), [=](sycl::id<2> id) {
+      const int x = int(id[0]), rec = int(id[1] / 8), col = int(id[1] % 8);
+      const int c = rec % cg, t = rec / cg, s = t % kst, u = t / kst, cgi = u * cg + c;
+      const int64_t row0 = interleave ? (cgi % 2 == 0 ? 8 * (cgi / 2) : n_i / 2 + 8 * (cgi / 2)) : 8 * int64_t(cgi);
+      build_record<F>(raw + uint64_t(x) * raw_stride, row_bytes, row0, s, dst + uint64_t(x) * dst_stride + uint64_t(rec) * REC, col, col + 1);
+    });
+    return;
+  }
   q.parallel_for(sycl::range<2>(size_t(count), size_t(nrec)), [=](sycl::id<2> id) {
     const int x = int(id[0]), rec = int(id[1]);
     const int c = rec % cg, t = rec / cg, s = t % kst, u = t / kst, cgi = u * cg + c;
@@ -1030,6 +1120,18 @@ void repack_group(sycl::queue& q, const uint8_t* raw, uint64_t raw_stride, uint6
     for (int i = 0; i < REC; ++i) o[i] = 0;
     build_record<F>(raw + uint64_t(x) * raw_stride, row_bytes, row0, s, o);
   });
+}
+
+void repack_dispatch(sycl::queue& q, Format f, const uint8_t* raw, uint64_t raw_stride, uint64_t row_bytes, int64_t k, int64_t n, int cg, bool interleave,
+                     uint8_t* dst, uint64_t dst_stride, int count, bool by_n = false) {
+  switch (f) {
+    case Format::NVFP4: return repack_group<Format::NVFP4>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+    case Format::Q5_K: return repack_group<Format::Q5_K>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+    case Format::Q8_0: return repack_group<Format::Q8_0>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+    case Format::Q4_K: return repack_group<Format::Q4_K>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+    case Format::Q6_K: return repack_group<Format::Q6_K>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+    case Format::IQ4_XS: return repack_group<Format::IQ4_XS>(q, raw, raw_stride, row_bytes, k, n, cg, interleave, dst, dst_stride, count, by_n);
+  }
 }
 
 Format format_for(gguf::Type t, bool gate_up) {
@@ -1050,9 +1152,13 @@ struct Scratch {
   int64_t slab = 0, n_used = 0, n_embd = 0, n_ff = 0, rows = 0, max_tiles = 0;
   int32_t* tl = nullptr;
   int32_t* rop = nullptr;
+  int32_t* src = nullptr;  // sorted row -> token (the GEMM's gathered A operand)
   sycl::half* a = nullptr;  // sorted activations, width n_embd, act16 layout
   sycl::half* h = nullptr;  // SITU output, width n_ff
   sycl::half* y = nullptr;  // down's outputs [row][n_embd], fp16: the same memory as `a`, dead once gate_up has read it
+  uint16_t* iq_tab = nullptr;       // IQ4_XS's byte-pair table (256 words) for the GEMM
+  const sycl::half* x16 = nullptr;  // set by ffn for the fused-gather GEMM: the slab's token rows as fp16 (inside `a`)
+  int64_t ntok = 0;
   uint64_t bytes = 0;
 };
 
@@ -1067,7 +1173,7 @@ namespace {
 // `up_raw`, when given, makes gate_up_raw the gate matrix alone (n_ff rows) and up_raw the up matrix (the same shape and format).
 Layer upload_impl(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_up_stride, const ref::Weight* up_raw, uint64_t up_stride,
                   const float* gate_up_scale, const ref::Weight& down_raw, uint64_t down_stride, const float* down_scale, int64_t n_expert,
-                  const std::vector<bool>* hot) {
+                  const std::vector<bool>* hot, bool plan_only = false) {
   const bool split = up_raw != nullptr;
   Layer L;
   L.n_expert = n_expert;
@@ -1110,6 +1216,7 @@ Layer upload_impl(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_
     off = align(off + uint64_t(n_expert) * 4);
   }
   L.bytes = off;
+  if (plan_only) return L;  // the tables' layout only: base stays null until rebase() points the layer at a region of the engine's
   uint8_t* base = sycl::malloc_device<uint8_t>(size_t(std::max<uint64_t>(L.bytes, 256)), q);
   if (!base) throw std::runtime_error("moe: out of device memory for a layer's experts");
   rebase(q, L, base);
@@ -1138,26 +1245,7 @@ Layer upload_impl(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_
       }
       q.wait();
       uint8_t* dst = L.base + t.offset + uint64_t(e0) * t.expert_bytes;
-      switch (t.format) {
-        case Format::NVFP4:
-          repack_group<Format::NVFP4>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
-          break;
-        case Format::Q5_K:
-          repack_group<Format::Q5_K>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
-          break;
-        case Format::Q8_0:
-          repack_group<Format::Q8_0>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
-          break;
-        case Format::Q4_K:
-          repack_group<Format::Q4_K>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
-          break;
-        case Format::Q6_K:
-          repack_group<Format::Q6_K>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
-          break;
-        case Format::IQ4_XS:
-          repack_group<Format::IQ4_XS>(q, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
-          break;
-      }
+      repack_dispatch(q, t.format, stage, stride, raw.row_bytes, t.k, t.n, t.cg, interleave, dst, t.expert_bytes, cnt);
       q.wait();
     }
     sycl::free(stage, q);
@@ -1178,6 +1266,101 @@ Layer upload(sycl::queue& q, const ref::Weight& gate_up_raw, uint64_t gate_up_st
 Layer upload_split(sycl::queue& q, const ref::Weight& gate_raw, uint64_t gate_stride, const ref::Weight& up_raw, uint64_t up_stride,
                    const ref::Weight& down_raw, uint64_t down_stride, int64_t n_expert, const std::vector<bool>* hot) {
   return upload_impl(q, gate_raw, gate_stride, &up_raw, up_stride, nullptr, down_raw, down_stride, nullptr, n_expert, hot);
+}
+
+Layer plan_split(sycl::queue& q, const ref::Weight& gate_raw, const ref::Weight& up_raw, const ref::Weight& down_raw, int64_t n_expert,
+                 const std::vector<bool>& set) {
+  return upload_impl(q, gate_raw, 0, &up_raw, 0, nullptr, down_raw, 0, nullptr, n_expert, &set, true);
+}
+
+struct ColdStager::Impl {
+  sycl::queue q;
+  rt::CopyEngine& ce;
+  int G, R;
+  size_t gu_bytes, slot_bytes;
+  std::vector<uint8_t*> host, dev;
+  std::vector<sycl::event> rep;
+  std::vector<int> fence;
+  Impl(sycl::queue& main_q, rt::CopyEngine& c, int g, int r, size_t gu, size_t dn)
+      : q(main_q.get_context(), main_q.get_device(), sycl::property_list{sycl::property::queue::in_order{}}),
+        ce(c),
+        G(g),
+        R(r),
+        gu_bytes(align(gu * size_t(g))),
+        slot_bytes(align(gu * size_t(g)) + align(dn * size_t(g))),
+        host(size_t(r)),
+        dev(size_t(r)),
+        rep(size_t(r)),
+        fence(size_t(r), -1) {
+    for (int i = 0; i < R; ++i) {
+      host[size_t(i)] = sycl::malloc_host<uint8_t>(slot_bytes, q);
+      dev[size_t(i)] = sycl::malloc_device<uint8_t>(slot_bytes, q);
+      if (!host[size_t(i)] || !dev[size_t(i)]) throw std::runtime_error("moe: out of memory for the cold stager's ring");
+    }
+  }
+  ~Impl() {
+    q.wait();
+    for (int i = 0; i < R; ++i) sycl::free(host[size_t(i)], q), sycl::free(dev[size_t(i)], q);
+  }
+};
+
+ColdStager::ColdStager(sycl::queue& q, rt::CopyEngine& ce, size_t max_gu_stride, size_t max_down_stride, int group, int ring)
+    : p_(std::make_unique<Impl>(q, ce, group, ring, max_gu_stride, max_down_stride)) {}
+ColdStager::~ColdStager() = default;
+uint64_t ColdStager::ring_bytes() const { return uint64_t(p_->slot_bytes) * uint64_t(p_->R); }
+
+sycl::event ColdStager::stage(const Layer& L, uint8_t* dst, const ref::Weight& gate_raw, const ref::Weight& down_raw, uint64_t gate_stride,
+                              uint64_t down_stride, const std::vector<ExpertSrc>& src, const int32_t* slot_of_pinned, sycl::event region_free) {
+  Impl& m = *p_;
+  region_free.wait();
+  static const int skip = env_int("EKLOW_STAGER_SKIP", 0);  // timing only: 1 no host copy, 2 no repack, 4 no DMA
+  static const bool byn = env_int("EKLOW_STAGER_BYN", 1) != 0;
+  if (L.slot_of_offset) m.ce.copy(dst + L.slot_of_offset, slot_of_pinned, size_t(L.n_expert) * 4);
+  const uint64_t gu_stride = 2 * gate_stride;
+  const int64_t n = int64_t(src.size());
+  sycl::event last;
+  int g = 0;
+  for (int64_t e0 = 0; e0 < n; e0 += m.G, ++g) {
+    const int s = g % m.R, cnt = int(std::min<int64_t>(m.G, n - e0));
+    m.rep[size_t(s)].wait();                                     // the device slot's last repack
+    if (m.fence[size_t(s)] >= 0) m.ce.wait(m.fence[size_t(s)]);  // and the host slot's last copy
+    uint8_t* h = m.host[size_t(s)];
+    uint8_t* d = m.dev[size_t(s)];
+    auto task = [&](int lo, int hi) {
+      for (int i = lo; i < hi; ++i) {
+        const ExpertSrc& x = src[size_t(e0 + i)];
+        std::memcpy(h + uint64_t(i) * gu_stride, x.gate, gate_stride);
+        std::memcpy(h + uint64_t(i) * gu_stride + gate_stride, x.up, gate_stride);
+        std::memcpy(h + m.gu_bytes + uint64_t(i) * down_stride, x.down, down_stride);
+      }
+    };
+    if (!(skip & 1)) {
+    const int nt = std::min(cnt, 4);
+    std::vector<std::thread> th;
+    for (int t = 1; t < nt; ++t) th.emplace_back(task, cnt * t / nt, cnt * (t + 1) / nt);
+    task(0, cnt / nt);
+    for (auto& t : th) t.join();
+    }
+    if (!(skip & 4)) {
+      m.ce.copy(d, h, size_t(cnt) * gu_stride);
+      m.ce.copy(d + m.gu_bytes, h + m.gu_bytes, size_t(cnt) * down_stride);
+    }
+    const int f = m.ce.fence();
+    m.fence[size_t(s)] = f;
+    m.q.ext_oneapi_submit_barrier({m.ce.event(f)});
+    if (!(skip & 2)) {
+    repack_dispatch(m.q, L.gate_up.format, d, gu_stride, gate_raw.row_bytes, L.gate_up.k, L.gate_up.n, L.gate_up.cg, true,
+                    dst + L.gate_up.offset + uint64_t(e0) * L.gate_up.expert_bytes, L.gate_up.expert_bytes, cnt, byn);
+    repack_dispatch(m.q, L.down.format, d + m.gu_bytes, down_stride, down_raw.row_bytes, L.down.k, L.down.n, L.down.cg, false,
+                    dst + L.down.offset + uint64_t(e0) * L.down.expert_bytes, L.down.expert_bytes, cnt, byn);
+    }
+    last = m.rep[size_t(s)] = m.q.ext_oneapi_submit_barrier();
+  }
+  if (n == 0) {
+    const int f = m.ce.fence();
+    last = m.q.ext_oneapi_submit_barrier({m.ce.event(f)});
+  }
+  return last;
 }
 
 uint64_t expert_card_bytes(gguf::Type gate_up, gguf::Type down, int64_t n_embd, int64_t n_ff) {
@@ -1210,6 +1393,13 @@ Scratch* reserve(sycl::queue& q, int64_t max_tokens, int64_t n_used, int64_t n_e
   };
   s->tl = static_cast<int32_t*>(dev(size_t(4 + 4 * s->max_tiles) * 4));
   s->rop = static_cast<int32_t*>(dev(size_t(P) * 4));
+  s->src = static_cast<int32_t*>(dev(size_t(s->rows) * 4));
+  s->iq_tab = static_cast<uint16_t*>(dev(512));
+  {
+    uint16_t t[256];
+    for (int b = 0; b < 256; ++b) t[b] = uint16_t(uint8_t(xmx::fmt::kIq4Values[b & 15]) | (uint16_t(uint8_t(xmx::fmt::kIq4Values[b >> 4])) << 8));
+    q.memcpy(s->iq_tab, t, 512).wait();
+  }
   // a and h in one block, which lendable() hands out whole
   s->a = static_cast<sycl::half*>(dev(size_t(s->rows * n_embd + s->rows * n_ff) * 2));
   s->h = s->a + s->rows * n_embd;
@@ -1222,6 +1412,8 @@ void free_scratch(sycl::queue& q, Scratch* s) {
   q.wait();
   sycl::free(s->tl, q);
   sycl::free(s->rop, q);
+  sycl::free(s->src, q);
+  sycl::free(s->iq_tab, q);
   sycl::free(s->a, q);
   delete s;
 }
@@ -1248,18 +1440,34 @@ void gemv_down_s(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles) 
   q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(max_tiles) * S, size_t(units)), sycl::range<2>(S, 1)), k);
 }
 
-// K splits of the GEMVs (threads a work-group): gate_up's K is 36 steps, down's 18 (Q8_0's records are bigger: 3 threads and
-// one column group each). NVFP4 runs scale-after (Gemv::compute); the others dequantize with their scales first.
+// K splits of the GEMVs (threads a work-group): gate_up's K is 36 steps (Inkling) / 32 (Qwen), down's 18 / 8 (Q8_0's records are bigger: 3 threads and
+// one column group each). NVFP4 runs scale-after (Gemv::compute); the others dequantize with their scales first. EKLOW_MOE_GU_S / EKLOW_MOE_DOWN_S
+// (a test of more threads a unit: each thread's chain of record steps is the kernel's latency) pick the split where it divides K.
+inline int env_split(const char* name, int dflt) {
+  const char* e = std::getenv(name);
+  return e ? std::atoi(e) : dflt;
+}
 template <Format F, int CG>
 void gemv_gu(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles, float beta, float lb) {
+  static const int want = env_split("EKLOW_MOE_GU_S", 4);
+  const int kst = int(L.gate_up.k / kStepK);
+  if (want == 16 && kst % 16 == 0) return gemv_gu_s<F, CG, 16, F == Format::NVFP4>(q, L, s, max_tiles, beta, lb);
+  if (want == 8 && kst % 8 == 0) return gemv_gu_s<F, CG, 8, F == Format::NVFP4>(q, L, s, max_tiles, beta, lb);
   gemv_gu_s<F, CG, 4, F == Format::NVFP4>(q, L, s, max_tiles, beta, lb);
 }
 
 // down's K is 18 steps for Inkling (3 threads) and 8 for Qwen (4).
 template <Format F, int CG>
 void gemv_down(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles) {
-  if constexpr (F == Format::NVFP4 || F == Format::Q8_0) gemv_down_s<F, CG, 3, F == Format::NVFP4>(q, L, s, max_tiles);
-  else gemv_down_s<F, CG, 4, false>(q, L, s, max_tiles);
+  static const int want = env_split("EKLOW_MOE_DOWN_S", 4);
+  const int kst = int(L.down.k / kStepK);
+  if constexpr (F == Format::NVFP4 || F == Format::Q8_0) {
+    gemv_down_s<F, CG, 3, F == Format::NVFP4>(q, L, s, max_tiles);
+  } else {
+    if (want == 8 && kst % 8 == 0) return gemv_down_s<F, CG, 8, false>(q, L, s, max_tiles);
+    if (want == 2 && kst % 2 == 0) return gemv_down_s<F, CG, 2, false>(q, L, s, max_tiles);
+    gemv_down_s<F, CG, 4, false>(q, L, s, max_tiles);
+  }
 }
 
 // The formats of a layer's tables, to the kernels.
@@ -1283,18 +1491,18 @@ void run_gemv_down(sycl::queue& q, const Layer& L, Scratch& s, int64_t tiles) {
 }
 
 template <Format F, int CG, int WM, int KS, bool PF>
-void gemm_gu(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles, float beta, float lb) {
+void gemm_gu(sycl::queue& q, const Layer& L, Scratch& s, int64_t tbase, int64_t max_tiles, float beta, float lb) {
   const Table& t = L.gate_up;
   constexpr int WN = 4;
-  Gemm<F, true, WM, WN, CG, KS, PF> k{s.a, L.base + t.offset, t.expert_bytes, s.tl, L.gate_up_scale, s.h, nullptr, int32_t(t.k / kStepK), int32_t(t.n), int32_t(L.n_ff), beta, lb};
+  Gemm<F, true, WM, WN, CG, KS, PF> k{s.a, L.base + t.offset, t.expert_bytes, s.tl, L.gate_up_scale, s.h, nullptr, int32_t(t.k / kStepK), int32_t(t.n), int32_t(L.n_ff), beta, lb, s.x16, s.x16 ? s.src : nullptr, int32_t(s.ntok), s.iq_tab, int32_t(tbase), int32_t(max_tiles)};
   q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(max_tiles) * WM, size_t(t.n / 8 / 4 / WN) * WN), sycl::range<2>(WM, WN)), k);
 }
 
 template <Format F, int CG, int WM, int KS, bool PF>
-void gemm_down(sycl::queue& q, const Layer& L, Scratch& s, int64_t max_tiles) {
+void gemm_down(sycl::queue& q, const Layer& L, Scratch& s, int64_t tbase, int64_t max_tiles) {
   const Table& t = L.down;
   constexpr int WN = 4;
-  Gemm<F, false, WM, WN, CG, KS, PF> k{s.h, L.base + t.offset, t.expert_bytes, s.tl, L.down_scale, nullptr, s.y, int32_t(t.k / kStepK), int32_t(t.n), 0, 0, 0};
+  Gemm<F, false, WM, WN, CG, KS, PF> k{s.h, L.base + t.offset, t.expert_bytes, s.tl, L.down_scale, nullptr, s.y, int32_t(t.k / kStepK), int32_t(t.n), 0, 0, 0, nullptr, nullptr, 0, s.iq_tab, int32_t(tbase), int32_t(max_tiles)};
   q.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(max_tiles) * WM, size_t(t.n / 8 / 4 / WN) * WN), sycl::range<2>(WM, WN)), k);
 }
 
@@ -1304,33 +1512,47 @@ namespace {
 
 // EKLOW_MOE_PROFILE=1: every stage of ffn waits and is timed; profile_print() reports the sums.
 double g_prof[6] = {};
+double g_dev[6] = {};  // the card's time of each stage (queue with profiling), ms
+double g_flops[4] = {};  // useful gate_up, useful down, tile-padded gate_up, tile-padded down (FLOP)
+double g_tiles = 0;
 const char* const kProfNames[6] = {"group", "gather", "gate_up", "down", "combine", "calls"};
 
+// One stage of ffn, timed when profiling: by the host's clock around waits, and, on a queue with profiling enabled, by the card's
+// own timestamps of barriers on either side (g_dev; the stages' waits and launch gaps are not in it).
+template <class F>
+void prof_stage(sycl::queue& q, bool prof, int i, F&& f) {
+  if (!prof) return f();
+  q.wait();
+  const bool dev = q.has_property<sycl::property::queue::enable_profiling>();
+  sycl::event b0;
+  if (dev) b0 = q.ext_oneapi_submit_barrier();
+  const auto t0 = std::chrono::steady_clock::now();
+  f();
+  sycl::event b1;
+  if (dev) b1 = q.ext_oneapi_submit_barrier();
+  q.wait();
+  g_prof[i] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  if (dev) g_dev[i] += double(b1.get_profiling_info<sycl::info::event_profiling::command_end>() - b0.get_profiling_info<sycl::info::event_profiling::command_end>()) * 1e-6;
+}
+
 template <int WM, int KS, bool PF>
-void gemms(sycl::queue& q, const Layer& L, Scratch& s, int64_t tiles, float beta, float lb, bool prof) {
-  auto stage = [&](int i, auto&& f) {
-    if (!prof) return f();
-    q.wait();
-    const auto t0 = std::chrono::steady_clock::now();
-    f();
-    q.wait();
-    g_prof[i] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  };
-  stage(2, [&] {
+void gemms(sycl::queue& q, const Layer& L, Scratch& s, int which, int64_t tbase, int64_t tiles, float beta, float lb, bool prof) {
+  auto stage = [&](int i, auto&& f) { prof_stage(q, prof, i, f); };
+  if (which == 0) stage(2, [&] {
     switch (L.gate_up.format) {
-      case Format::NVFP4: return gemm_gu<Format::NVFP4, 2, WM, KS, PF>(q, L, s, tiles, beta, lb);
-      case Format::Q5_K: return gemm_gu<Format::Q5_K, 2, WM, KS, PF>(q, L, s, tiles, beta, lb);
-      case Format::Q4_K: return gemm_gu<Format::Q4_K, 2, WM, KS, PF>(q, L, s, tiles, beta, lb);
-      case Format::IQ4_XS: return gemm_gu<Format::IQ4_XS, 2, WM, KS, PF>(q, L, s, tiles, beta, lb);
+      case Format::NVFP4: return gemm_gu<Format::NVFP4, 2, WM, KS, PF>(q, L, s, tbase, tiles, beta, lb);
+      case Format::Q5_K: return gemm_gu<Format::Q5_K, 2, WM, KS, PF>(q, L, s, tbase, tiles, beta, lb);
+      case Format::Q4_K: return gemm_gu<Format::Q4_K, 2, WM, KS, PF>(q, L, s, tbase, tiles, beta, lb);
+      case Format::IQ4_XS: return gemm_gu<Format::IQ4_XS, 2, WM, KS, PF>(q, L, s, tbase, tiles, beta, lb);
       default: throw std::runtime_error("moe: gate_up format");
     }
   });
-  stage(3, [&] {
+  if (which == 1) stage(3, [&] {
     switch (L.down.format) {
-      case Format::NVFP4: return gemm_down<Format::NVFP4, 2, WM, KS, PF>(q, L, s, tiles);
-      case Format::Q8_0: return gemm_down<Format::Q8_0, 1, WM, KS, PF>(q, L, s, tiles);
-      case Format::Q5_K: return gemm_down<Format::Q5_K, 2, WM, KS, PF>(q, L, s, tiles);
-      case Format::Q6_K: return gemm_down<Format::Q6_K, 2, WM, KS, PF>(q, L, s, tiles);
+      case Format::NVFP4: return gemm_down<Format::NVFP4, 2, WM, KS, PF>(q, L, s, tbase, tiles);
+      case Format::Q8_0: return gemm_down<Format::Q8_0, 1, WM, KS, PF>(q, L, s, tbase, tiles);
+      case Format::Q5_K: return gemm_down<Format::Q5_K, 2, WM, KS, PF>(q, L, s, tbase, tiles);
+      case Format::Q6_K: return gemm_down<Format::Q6_K, 2, WM, KS, PF>(q, L, s, tbase, tiles);
       default: throw std::runtime_error("moe: down format");
     }
   });
@@ -1340,6 +1562,15 @@ void gemms(sycl::queue& q, const Layer& L, Scratch& s, int64_t tiles, float beta
 
 void profile_print(bool print) {
   for (int i = 0; print && i < 6; ++i) std::printf("    %-8s %9.3f ms\n", kProfNames[i], i == 5 ? g_prof[i] : g_prof[i] / std::max(1.0, g_prof[5]));
+  if (print && g_prof[5] > 0 && g_prof[2] > 0)
+    std::printf("    gate_up %.1f TFLOPS (%.1f over the tiles' padded rows), down %.1f (%.1f), %.0f tiles a call\n", g_flops[0] / g_prof[2] / 1e9, g_flops[2] / g_prof[2] / 1e9,
+                g_flops[1] / g_prof[3] / 1e9, g_flops[3] / g_prof[3] / 1e9, g_tiles / g_prof[5]);
+  if (print && g_dev[2] > 0)
+    std::printf("    on the card (timestamps): group %.3f gather %.3f gate_up %.3f down %.3f combine %.3f ms a call; gate_up %.1f TFLOPS (%.1f padded), down %.1f (%.1f)\n", g_dev[0] / g_prof[5], g_dev[1] / g_prof[5],
+                g_dev[2] / g_prof[5], g_dev[3] / g_prof[5], g_dev[4] / g_prof[5], g_flops[0] / g_dev[2] / 1e9, g_flops[2] / g_dev[2] / 1e9, g_flops[1] / g_dev[3] / 1e9, g_flops[3] / g_dev[3] / 1e9);
+  for (double& v : g_dev) v = 0;
+  for (double& v : g_flops) v = 0;
+  g_tiles = 0;
   for (double& v : g_prof) v = 0;
 }
 
@@ -1348,43 +1579,68 @@ void ffn(sycl::queue& q, const Layer& L, const float* x, int64_t n_tok, const in
   if (n_used != s.n_used || L.n_embd != s.n_embd || L.n_ff != s.n_ff) throw std::runtime_error("moe: scratch shape differs from the layer's");
   // Tokens above which the GEMM beats the GEMVs (measured on layers 6 and 20, DECISIONS 2026-11-24, "Inkling M2: the experts")
   const int64_t gemm_min = env_int("EKLOW_MOE_GEMM_MIN", L.gate_up.format == Format::NVFP4 ? 448 : 256);
-  const int wm = kGemmWM;
+  const int wm = int(env_int("EKLOW_MOE_WM", kGemmWM));  // test hook: the row tile of the GEMM (1, 2, 4 or 8 x 16 rows)
   const bool prof = env_int("EKLOW_MOE_PROFILE", 0) != 0;
-  auto stage = [&](int i, auto&& f) {
-    if (!prof) return f();
-    q.wait();
-    const auto t0 = std::chrono::steady_clock::now();
-    f();
-    q.wait();
-    g_prof[i] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  };
+  auto stage = [&](int i, auto&& f) { prof_stage(q, prof, i, f); };
   for (int64_t t0 = 0; t0 < n_tok; t0 += s.slab) {
     const int64_t tc = std::min(s.slab, n_tok - t0), P = tc * n_used;
     const bool use_gemm = tc > gemm_min;
+    const bool fuse = use_gemm && P > kExperts && env_int("EKLOW_MOE_FUSE", 1) != 0;  // the GEMM gathers its A rows itself
+    const bool classes = use_gemm && P > kExperts && wm == 8 && env_int("EKLOW_MOE_TAILS", 0) != 0;  // tails of up to 64 rows as tiles of 64
+    int64_t n_big = 0, n_tail = 0;
     const int T = use_gemm ? 16 * wm : kGemvRows;
     // at most one partial tile an expert on the card; the work-groups past the list repeat its last tile
     int64_t tiles = std::max<int64_t>(1, std::min<int64_t>(P, (P + T - 1) / T + L.n_hot));
     stage(0, [&] {
       if (P <= kExperts) group_few(q, ids + t0 * n_used, L.slot_of, P, T, s.tl, s.rop);
-      else group(q, ids + t0 * n_used, L.slot_of, P, L.n_hot, T, s.tl, s.rop);
+      else group(q, ids + t0 * n_used, L.slot_of, P, L.n_hot, T, s.tl, s.rop, fuse ? s.src : nullptr, int(n_used), classes);
     });
     // The GEMM's grid is the exact tile count, read back (a wait on the queue a call): work-groups past the list would
     // repeat a tile (Gemm), 20% of the hot experts' work at 4,096 tokens and more of the cold set's, whose bound counts
     // every pair (prefill 1,035 -> 902 tok/s without the read).
     if (use_gemm) {
-      int32_t nt = 0;
-      q.memcpy(&nt, s.tl, 4).wait();
+      int32_t hdr[4] = {};
+      q.memcpy(hdr, s.tl, 16).wait();
+      const int32_t nt = hdr[0];
+      n_big = classes ? hdr[2] : nt;
+      n_tail = classes ? hdr[3] : 0;
       tiles = std::max<int64_t>(1, nt);
+      if (prof) {
+        g_tiles += double(tiles);
+        g_flops[0] += 2.0 * double(P) * double(L.gate_up.k) * double(L.gate_up.n);
+        g_flops[1] += 2.0 * double(P) * double(L.down.k) * double(L.down.n);
+        const double padded = classes ? double(n_big) * T + double(n_tail) * T / 2 : double(tiles) * T;
+        g_flops[2] += 2.0 * padded * double(L.gate_up.k) * double(L.gate_up.n);
+        g_flops[3] += 2.0 * padded * double(L.down.k) * double(L.down.n);
+      }
     }
-    stage(1, [&] {
+    if (fuse) {
+      stage(1, [&] { q.parallel_for(sycl::range<2>(size_t(tc), size_t(L.n_embd / 128)), CastRows{x + t0 * L.n_embd, s.a, int32_t(L.n_embd)}); });
+      s.x16 = s.a;
+      s.ntok = tc;
+    } else stage(1, [&] {
       q.parallel_for(sycl::range<2>(size_t(P), size_t(L.n_embd / 64)), Gather{x + t0 * L.n_embd, s.rop, s.a, int32_t(n_used), int32_t(L.n_embd)});
     });
     if (!use_gemm) {
       stage(2, [&] { run_gemv_gu(q, L, s, tiles, situ_beta, situ_linear_beta); });
       stage(3, [&] { run_gemv_down(q, L, s, tiles); });
     } else {
-      gemms<kGemmWM, 2, true>(q, L, s, tiles, situ_beta, situ_linear_beta, prof);
+      // both gate_up runs before either down run: down's output overwrites the fp16 token rows the gate_up tiles gather from
+      for (int which = 0; which < 2; ++which) {
+        if (classes) {  // the tiles of more than 64 rows, then the tails as tiles of 64 rows
+          if (n_big > 0) gemms<8, 2, true>(q, L, s, which, 0, n_big, situ_beta, situ_linear_beta, prof);
+          if (n_tail > 0) gemms<4, 2, true>(q, L, s, which, n_big, n_tail, situ_beta, situ_linear_beta, prof);
+        } else {
+          switch (wm) {
+            case 1: gemms<1, 2, true>(q, L, s, which, 0, tiles, situ_beta, situ_linear_beta, prof); break;
+            case 2: gemms<2, 2, true>(q, L, s, which, 0, tiles, situ_beta, situ_linear_beta, prof); break;
+            case 4: gemms<4, 2, true>(q, L, s, which, 0, tiles, situ_beta, situ_linear_beta, prof); break;
+            default: gemms<8, 2, true>(q, L, s, which, 0, tiles, situ_beta, situ_linear_beta, prof);
+          }
+        }
+      }
     }
+    s.x16 = nullptr;
     stage(4, [&] {
       q.parallel_for(sycl::range<2>(size_t(tc), size_t(L.n_embd / 128)), Combine{s.y, w + t0 * n_used, s.rop, out + t0 * L.n_embd, cold_rows ? cold_rows + t0 * L.n_embd : nullptr, int32_t(n_used), int32_t(L.n_embd)});
     });

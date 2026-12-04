@@ -90,6 +90,7 @@ add_library(eklow_model STATIC
   src/kernels/dense.cpp
   src/kernels/gdn_seq.cpp
   src/kernels/gdn.cpp
+  src/kernels/gdn_chunk.cpp
   src/kernels/qwen4_fast.cpp
   src/kernels/gemma_fast.cpp
   src/kernels/qwen_fast.cpp
@@ -315,6 +316,7 @@ endif()
 # qwen4.cpp is the host reference (its GGUF set and ggml dequantization); the tests read the real file's tensors through it.
 add_library(eklow_qwen4 STATIC
   src/kernels/hc.cpp
+  src/kernels/hc_gemm.cpp
   src/kernels/ple.cpp
   src/kernels/qsa.cpp
   src/model/ple.cpp
@@ -385,3 +387,7 @@ eklow_sycl(eklow-engine-mtp-qwen4)
 add_executable(eklow-decode-bench tools/decode_bench/main.cpp)
 target_link_libraries(eklow-decode-bench PRIVATE eklow_qwen4_engine eklow_spec eklow_grammar_qwen4)
 eklow_sycl(eklow-decode-bench)
+
+add_executable(eklow-gdn-test tools/qwen4_test/gdn_test.cpp)
+target_link_libraries(eklow-gdn-test PRIVATE eklow_qwen4)
+eklow_sycl(eklow-gdn-test)

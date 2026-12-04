@@ -260,6 +260,7 @@ int main(int argc, char** argv) {
   if (std::getenv("EKLOW_TRACE")) setenv("ZE_ENABLE_TRACING_LAYER", "1", 1);
   std::string model_path, q0_dir, profile, out_dir, band_dir, profile_from, profile_out;
   bool teacher_noattn = false, want_picks = false, use_qsa = false, profile_on = false, teacher_on = false, teacher_attn = false, use_extras = false, verbose = false;
+  int64_t group_n = 0;
   int64_t gen_steps = 0, gen_chunk = 1, gen_both = 0, kv_pool = 70000, prefill_bench = 0, chunk = 512, decode_bench = 0, logits = 0, epl = -1;
   int cpu_threads = 8;
   std::string ab_opts;  // --ab a,b: interleaved rounds of --gen with the named engine options off, then on
@@ -281,6 +282,7 @@ int main(int argc, char** argv) {
     else if (a == "--gen-chunk") gen_chunk = std::atoll(next().c_str());
     else if (a == "--gen-both") gen_both = std::atoll(next().c_str());  // after the prefill: the gen steps one row a step, then (rewound by a snapshot) in chunks of N rows
     else if (a == "--chunk") chunk = std::atoll(next().c_str());
+    else if (a == "--group") group_n = std::atoll(next().c_str());
     else if (a == "--layers") layers = list(next());
     else if (a == "--experts-per-layer") epl = std::atoll(next().c_str());
     else if (a == "--experts") profile = next();
@@ -348,6 +350,7 @@ int main(int argc, char** argv) {
     engine::qwen4::Config cfg;
     cfg.n_slots = 1;
     cfg.max_batch = cfg.max_chunk = std::max<int64_t>(chunk, std::max<int64_t>(gen_both, gen_chunk));
+    cfg.max_group = std::max<int64_t>(group_n, cfg.max_batch);  // --group N: a step is up to N tokens, run layer-major in sub-batches of --chunk
     cfg.expert_profile = profile;
     cfg.experts_per_layer = epl;
     cfg.cpu_threads = cpu_threads;
@@ -562,7 +565,7 @@ int main(int argc, char** argv) {
     double lg_kl = 0;
     for (int64_t s = free_run ? 0 : q0.first_position, step_n = 0; s < N; s += step_n) {
       cur_start = s;
-      cur_n = std::min<int64_t>(chunk, N - s);
+      cur_n = std::min<int64_t>(group_n > 0 ? group_n : chunk, N - s);
       const bool predump = free_run && s < q0.first_position;
       if (predump && !std::getenv("EKLOW_QWEN4_DENSE_ATTN")) cur_n = std::min<int64_t>(cur_n, q0.first_position - s);
       step_n = cur_n;
@@ -576,7 +579,7 @@ int main(int argc, char** argv) {
       const auto ts = std::chrono::steady_clock::now();
       const bool trace_now = std::getenv("EKLOW_TRACE") && s == 4096;  // the second chunk of the prompt (SYCL_UR_USE_LEVEL_ZERO_V2=0)
       if (trace_now) q.wait(), g_tr.names.clear(), g_tr.on = true;
-      const std::vector<float> lg = eng.step({c}, predump ? nullptr : &sink, teacher_on || teacher_attn ? &teacher : nullptr);
+      const std::vector<float> lg = eng.step({c}, (predump || group_n > 0) ? nullptr : &sink, teacher_on || teacher_attn ? &teacher : nullptr);
       if (trace_now) q.wait(), g_tr.on = false, tracer_print();
       if (!lg.empty() && q0.has("result_output")) {
         const int64_t V = mc.n_vocab, R = c.logits_rows;

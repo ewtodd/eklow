@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -50,6 +51,9 @@ struct Config {
   int64_t max_ctx = 262144;  // positions a slot may hold (the K/V pool is the Extras')
   int64_t max_batch = 2048;  // tokens per step
   int64_t max_chunk = 2048;  // tokens per chunk
+  // A step of one chunk of up to this many tokens (no images, no dumps) runs layer-major in sub-batches of max_batch rows: each layer over every sub-batch before the next,
+  // so that a layer's cold set is staged once for the whole chunk (DECISIONS 2026-12-04, qwen4/opt-prefill). 0: max_batch (off). The streams of all its rows live on the card.
+  int64_t max_group = 0;
   int64_t max_logits = 64;   // logits rows per step
   // The routing profile (JSON {"decode": [layer][expert] counts}); empty: every layer's first experts by id, evenly, as many as
   // fit. Experts_per_layer >= 0 (without a profile) puts that many of each layer on the card (-1: as many as fit).
@@ -305,6 +309,12 @@ class Engine {
     moe::Layer experts;                 // the hot experts on the card
     std::vector<int32_t> cold_slot;     // per expert: its index in cold_ref, or -1
     std::vector<cpu::ExpertRef> cold_ref;
+    // prefill's cold set: copied from the GGUF's mapping onto the card for a step (stage_cold_) and run there instead of on the CPU
+    moe::Layer cold_set;                // the tables of the cold experts, laid out for a staging region (base set when a step uses it)
+    std::vector<moe::ExpertSrc> cold_src;
+    int32_t* cold_slot_host = nullptr;  // pinned: the cold set's slot_of
+    ref::Weight gate_w{}, down_w{};
+    uint64_t gate_stride = 0, down_stride = 0;
   };
 
   float* dev(int64_t n);
@@ -364,12 +374,24 @@ class Engine {
   // The DeltaNet state.
   gdn::Cache gcache_;
   gdn::Scratch gscratch_;
+  xmx::F32Split rsplit_;  // the router on the matrix units at prefill rows (fp16 hi/lo split of both operands); n == 0 when off
   std::vector<gdn::SlotBook> gbook_;
 
   // The cold path (pinned host memory the card writes the routing and inputs to, and the cold rows come back through).
   int32_t* hids_ = nullptr;
   float *hw_ = nullptr, *hx_ = nullptr, *hrows_ = nullptr;
   std::vector<float> cold_y_;
+
+  // Prefill's cold experts on the card (DECISIONS 2026-12-04, qwen4/opt-prefill): two regions of the largest cold set, filled a layer ahead by a
+  // worker thread (ColdStager) while the card computes the layer before.
+  static constexpr int kStageGroup = 16, kStageRing = 3;
+  bool stage_cold_ = true;
+  int64_t cold_card_min_ = 1024;  // steps of more tokens run the cold sets on the card
+  uint8_t* staging_[2] = {nullptr, nullptr};
+  std::unique_ptr<rt::CopyEngine> copy_;
+  std::unique_ptr<moe::ColdStager> stager_;
+  sycl::event used_[2];
+  std::future<sycl::event> staged_;  // the layer being staged, joined when its step reaches it
   std::unique_ptr<cpu::Pool> pool_;
 
   // Workspace, sized for max_batch tokens.

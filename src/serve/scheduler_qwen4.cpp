@@ -493,7 +493,9 @@ void Scheduler::step() {
     }
     if (needed(int(s), P) - counted[s] > avail() - reserve) continue;
     const int64_t fed = int64_t(q.fed), at = int64_t(q.tokens.size());
-    int64_t n = std::min<int64_t>({q.req->prefill_only ? c_.prefill_only_chunk : c_.max_chunk, budget, P - fed});
+    // a prefill with the step to itself (no decode rows, no other chunk yet) and no images may run a group: the engine takes the layers over its sub-batches in turn
+    const bool grouped = c_.max_group > c_.max_chunk && items.empty() && !q.req->prefill_only && q.req->images.empty();
+    int64_t n = std::min<int64_t>({q.req->prefill_only ? c_.prefill_only_chunk : (grouped ? c_.max_group : c_.max_chunk), grouped ? c_.max_group : budget, P - fed});
     // A chunk ends at the next snapshot's position: every snapshot_every positions, and the prompt's end less its last token (a
     // retry, or a next turn, resumes there; the token goes in a step of its own for its logits), at the prompt's end for a
     // prefill-only request. Short prompts take none.
