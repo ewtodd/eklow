@@ -5542,3 +5542,10 @@ stream equals whole at temperature 0); all four efforts, minimal/medium/max/bogu
 and streamed with typed arguments, `tool_choice` required and none; the answer after a tool result (321 of 347 prompt tokens from the slot); stop strings; a seed's
 repeat; two at once; a cancelled stream; prefill-only; the end of a turn under the tool grammar x6: all ok. Speed through the server: decode 24-25 tok/s (22 with a
 tool call's grammar), prefill 340 tok/s at 20k depth (the engine measured 797 at short depth), short prompt ttft 0.17-0.2 s.
+
+**The replay through the server, first session (partial).** One 45-minute session with production's side models, profile-q0 placement, no snapshots, and
+before qwen4/qsa-acc's fix of QSA's accuracy (tools' free-running KL is above llama.cpp's band until it lands): `sandbox.py --set 1 -n 6`
+got through 23 episodes of set 1: **23 of 23 pass, no failed request**; episodes took 70-170 s each (a first turn of 10-20k prompt tokens is prefilled in
+35-60 s, and so is every later turn that parts from the slot's sequence). The session's timeout then stopped the server (the harness recorded errors for the
+episodes it was in; resuming with the same `--out` redoes them). The full gate (set 1 x 6, then all moments x 6, target 109/126) waits for q3's snapshots
+(without them ~6 sessions of 45 minutes) and qsa-acc.
