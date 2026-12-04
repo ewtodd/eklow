@@ -57,17 +57,17 @@ long prefill steps copy the busiest cold ones onto the card. Two slots share one
 
 ## How well
 
-Measured on the A770M through the server (DECISIONS 2026-12-04, "Qwen 4 Q4: the functional sign-off through the server" and
-"Q6"), with production's side models loaded and before the optimization work that follows it. These are the sign-off's
-numbers, not a benchmark of this tree.
+Measured on the A770M through the server with production's arguments and side models (DECISIONS 2026-12-04: the functional
+sign-off, the optimization rounds, the group fix), on a quiet fiona; cold prompts are different slices of a document, so nothing is
+cached.
 
 | Qwen 4 35B-A3B | |
 |---|---|
-| decode, plain / with MTP, k = 1 (a long JSON reply) | 23.1 / 35.0 tok/s (1.89 tokens a verify on the replay's traffic, 89% of drafts accepted) |
-| decode over the replay's requests (tool-call turns, grammar on) | median 27 tok/s |
-| prefill of a cold 10-16k tail through the server | 350-380 tok/s (the engine alone: ~800 tok/s at short depth) |
-| short prompt, time to the first token | 0.17-0.2 s |
-| replay through the server, set 1 x 6 (8 moments) | 44 of 48 pass; llama.cpp on the 4090 passed 109 of 126 over all moments |
+| prefill of a cold 12-17k prompt (layer-major groups, the cold experts staged onto the card) | 1,000-2,000 tok/s (most runs 1,300-1,800; the first prompt after a start ~800-1,600, the page cache) |
+| prefill, the same prompts as 4,096-row steps (`--group 4096`) | 840-960 tok/s |
+| decode with the MTP draft, k = 1, house-shaped tool replies at 12k | 36-39 tok/s (1.8-1.9 tokens a verify) |
+| a follow-up turn or a new conversation with the same system prompt | the prefix from a slot or a snapshot, 0.3-0.6 s to the first token at 12k |
+| replay through the server, set 1 x 3 (8 moments) | 19 of 24 pass, every failure the model's (the functional build: 44 of 48 over set 1 x 6; llama.cpp on the 4090: 109 of 126 over all moments) |
 
 93% of the replay's prompt tokens came from a slot or a snapshot. The numbers of the side models, measured beside Bolt
 (2026-11-11, the same kernels):
