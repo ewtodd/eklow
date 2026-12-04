@@ -191,7 +191,7 @@ in
         ];
 
   options.services.eklow = {
-    enable = lib.mkEnableOption "eklow: Inkling 2 Mini or Nemotron-3.5-Bolt-E4B, EmbeddingGemma 2, vega's end-of-turn checker and Qwen3-Reranker on an Intel Arc A770M behind OpenAI-compatible APIs";
+    enable = lib.mkEnableOption "eklow: Qwen 4 35B-A3B, Inkling 2 Mini or Nemotron-3.5-Bolt-E4B, EmbeddingGemma 2, vega's end-of-turn checker and Qwen3-Reranker on an Intel Arc A770M behind OpenAI-compatible APIs";
 
     package = lib.mkOption {
       type = lib.types.package;

@@ -36,6 +36,8 @@ let
       inherit name sha256;
       url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/${qwen4Rev}/UD-Q4_K_M/${name}";
     };
+  qwen4Shard1 = qwen4Shard "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf" "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76";
+  qwen4Shard2 = qwen4Shard "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf" "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4";
   qwen35Rev = "2fc06364715b967f1860aea9cf38778875588b17";
   # What tools/vega/make-reader.sh downloads: the repo's *.json, *.safetensors and *.jinja.
   qwen35Files =
@@ -102,12 +104,10 @@ in
   # finds the second beside it, so `qwen4-35b-a3b` is one directory of symlinks to both, and the module is given
   # `${qwen4-35b-a3b}/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`. Fetching with curl crawls: seed the store from copies fetched with
   # `hf download` (`nix-store --add-fixed sha256 FILE` gives each shard's path). 22 GB and 11.5 GB (the n-gram table).
-  qwen4-35b-a3b-shard1 = qwen4Shard "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf" "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76";
-  qwen4-35b-a3b-shard2 = qwen4Shard "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf" "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4";
   qwen4-35b-a3b = runCommand "Qwen4-35B-A3B-UD-Q4_K_M" { } ''
     mkdir -p $out
-    ln -s ${qwen4-35b-a3b-shard1} $out/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
-    ln -s ${qwen4-35b-a3b-shard2} $out/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf
+    ln -s ${qwen4Shard1} $out/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+    ln -s ${qwen4Shard2} $out/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf
   '';
 
   # Its vision projector (F16), from the same revision; seed the store as above. Not used by the server yet (--mmproj is refused for Qwen 4).
