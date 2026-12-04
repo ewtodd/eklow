@@ -1,5 +1,5 @@
 // eklow-tok: eklow's tokenizers from the command line, for comparison against Hugging Face's. The GGUF decides which:
-// a Qwen3.6 tokenizer (gpt2 model, qwen35 pre-tokenizer), Inkling 2 Mini's (gpt2 model, inkling2 pre-tokenizer) or the
+// a Qwen3.6 or Qwen 4 tokenizer (gpt2 model, qwen35 or qwen4 pre-tokenizer), Inkling 2 Mini's (gpt2 model, inkling2 pre-tokenizer) or the
 // Gemma tokenizer (EmbeddingGemma 2's).
 //
 //   eklow-tok GGUF encode [--no-special] < STRINGS > IDS   STRINGS: NUL-separated; IDS: one line per
@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
     } else if (qwen && mode == "pretok") {
       strings([&](std::string_view s) {
         std::string line;
-        for (auto [b, e] : text::QwenTokenizer::pretokenize(text::unicode::nfc(s)))
+        for (auto [b, e] : text::QwenTokenizer::pretokenize(pre && pre->as_string() == "qwen4" ? std::string(s) : text::unicode::nfc(s)))
           line += (line.empty() ? "" : " ") + std::to_string(e - b);
         std::cout << line << '\n';
       });

@@ -76,6 +76,9 @@ json::Value llama_json(const json::Value& v);
 // in a \u escape) or rounds (a float that overflows), and its numbers are llama_json's. Throws ChatError. A request body
 // should be read with it too.
 json::Value parse_llama_json(std::string_view text);
+// The same checks, but the numbers as nlohmann stores them (an integer above INT64_MAX stays as it is): for requests that use
+// nlohmann's own view as well as the engine's (Qwen 4's tool schemas, llama_json applied by the reader).
+json::Value parse_llama_json_raw(std::string_view text);
 
 // `json.dumps(v, ensure_ascii=False, sort_keys=sort_keys, separators=(",", ":"))`, with llama.cpp's escapes: what
 // the template's tojson writes.

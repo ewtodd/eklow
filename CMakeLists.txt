@@ -44,6 +44,11 @@ endfunction()
 add_library(eklow_text STATIC
   src/text/chat_gemma4.cpp
   src/text/chat_inkling.cpp
+  src/text/chat_qwen4.cpp
+  src/text/peg.cpp
+  src/text/grammar_text_qwen4.cpp
+  src/text/output_parser_qwen4.cpp
+  src/text/tool_schema_qwen4.cpp
   src/text/pyfmt.cpp
   src/text/tokenizer.cpp
   src/text/output_parser_gemma4.cpp
@@ -208,11 +213,17 @@ target_link_libraries(eklow-grammar-test-inkling PRIVATE eklow_grammar_inkling)
 add_executable(eklow-chat-inkling tools/chat_inkling/main.cpp)
 target_link_libraries(eklow-chat-inkling PRIVATE eklow_text)
 
+add_executable(eklow-chat-qwen4 tools/chat_qwen4/main.cpp)
+target_link_libraries(eklow-chat-qwen4 PRIVATE eklow_text)
+
 add_executable(eklow-chat-gemma4 tools/chat_gemma4/main.cpp)
 target_link_libraries(eklow-chat-gemma4 PRIVATE eklow_text)
 
 add_executable(eklow-parse-inkling tools/parse_inkling/main.cpp)
 target_link_libraries(eklow-parse-inkling PRIVATE eklow_text)
+
+add_executable(eklow-parse-qwen4 tools/parse_qwen4/main.cpp)
+target_link_libraries(eklow-parse-qwen4 PRIVATE eklow_text)
 
 add_executable(eklow-parse-gemma4 tools/parse_gemma4/main.cpp)
 target_link_libraries(eklow-parse-gemma4 PRIVATE eklow_text)
@@ -359,3 +370,10 @@ eklow_sycl(eklow-ple-test)
 add_executable(eklow-qsa-test tools/qwen4_test/qsa_test.cpp)
 target_link_libraries(eklow-qsa-test PRIVATE eklow_qwen4)
 eklow_sycl(eklow-qsa-test)
+
+# Qwen 4's tool-call grammar: llama.cpp's grammar sampler on the grammar its Qwen 4 parser builds, token by token.
+add_library(eklow_grammar_qwen4 STATIC src/serve/tool_grammar_qwen4.cpp)
+target_link_libraries(eklow_grammar_qwen4 PUBLIC eklow_text)
+
+add_executable(eklow-grammar-test-qwen4 tools/grammar_test_qwen4/main.cpp)
+target_link_libraries(eklow-grammar-test-qwen4 PRIVATE eklow_grammar_qwen4)
